@@ -1722,6 +1722,57 @@ async fn a_broken_copy_does_not_hold_back_a_healthy_duplicate() {
         .is_none());
 }
 
+/// `content_id` and `blake3` are separate journal fields. A head whose
+/// content id is not its own blake3 (here: undecodable bytes advertising a
+/// healthy original's id) must not be derived from, so it can never plant a
+/// content-wide "cannot be previewed" verdict on someone else's bytes.
+#[tokio::test]
+async fn a_head_advertising_another_originals_content_id_is_not_derived_from() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-ledger-spoof");
+    let client = g.client();
+    let item = rel("ingest/spoof.JPG");
+    let body = b"undecodable bytes claiming someone else's identity".repeat(8);
+    let victim = ContentId::from_bytes(b"a healthy original elsewhere");
+    put_raw(&client, &bucket, &library_key(&item), &body).await;
+
+    let p = dev(DEV_A);
+    let (_pdir, _ppath, p_db) = open_db(&p);
+    let mut record = peer_original_record(&p, &body);
+    record.content_id = Some(victim.clone());
+    p_db.replay_put_item(&item, &record).expect("phone record");
+    let mut orig_put = journal_entry(&p, Op::Put, Kind::Original, library_key(&item));
+    orig_put.vv = vv(&[(&p, 1)]);
+    orig_put.content_id = Some(victim.clone());
+    orig_put.blake3 = Some(Blake3Hex::from_bytes(&body));
+    orig_put.size = Some(body.len() as u64);
+    enqueue_entry(&p_db, &orig_put).expect("enqueue orig");
+    publish_pending(&p_db, &client, &bucket)
+        .await
+        .expect("publish phone segment");
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+    let report = worker::run_cycle(&worker, &pinned(NOW))
+        .await
+        .expect("cycle");
+
+    assert!(
+        report.previews_unsupported.is_empty(),
+        "the inconsistent head was not attempted"
+    );
+    assert!(report.previews_backfilled.is_empty());
+    assert!(
+        worker
+            .db()
+            .get_derivation_outcome(&DerivationKey::Content(victim))
+            .unwrap()
+            .is_none(),
+        "no verdict planted on the victim's content id"
+    );
+}
+
 /// An adoption whose fetch keeps failing (here: over the size cap) backs off
 /// per object, so under a tight budget it cannot sit at the front of every
 /// cycle and starve the originals listed after it.

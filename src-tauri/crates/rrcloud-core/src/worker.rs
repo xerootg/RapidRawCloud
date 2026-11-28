@@ -1032,6 +1032,23 @@ async fn adopt_foreign_originals(
             continue;
         }
 
+        // §6 derivation ledger: a foreign object whose fetch failed (over
+        // the size cap, a transient error) backs off per object and version,
+        // so it neither costs a download every cycle nor sits at the front of
+        // every cycle holding the budget while later originals wait. Checked
+        // before the uploader-tag HEAD below so a backing-off object costs no
+        // request at all (the LIST timestamp already names its version).
+        let source_key = DerivationKey::Source(relkey.clone());
+        let subject = last_modified.clone();
+        let fault = db.get_derivation_outcome(&source_key)?;
+        if fault
+            .as_ref()
+            .is_some_and(|r| source_backoff_active(r, &subject, now_ts))
+        {
+            report.adoptions_deferred += 1;
+            continue;
+        }
+
         // A participant's own upload is not a foreign drop. The ingest dock
         // tags every original it PUTs with UPLOADER_META_KEY and journals a
         // whole card run only when the run ends — hours after its first PUT
@@ -1060,21 +1077,6 @@ async fn adopt_foreign_originals(
             }
         }
 
-        // §6 derivation ledger: a foreign object whose fetch failed (over
-        // the size cap, a transient error) backs off per object and version,
-        // so it neither costs a download every cycle nor sits at the front of
-        // every cycle holding the budget while later originals wait.
-        let source_key = DerivationKey::Source(relkey.clone());
-        let subject = last_modified.clone();
-        let fault = db.get_derivation_outcome(&source_key)?;
-        if fault
-            .as_ref()
-            .is_some_and(|r| source_backoff_active(r, &subject, now_ts))
-        {
-            report.adoptions_deferred += 1;
-            continue;
-        }
-
         // §6 derivation budget: past it, leave the rest for the next cycle
         // (they stay foreign, so the next listing finds them again).
         if !budget.admit(report) {
@@ -1098,7 +1100,7 @@ async fn adopt_foreign_originals(
                     fault.as_ref(),
                     subject,
                     format!("adoption fetch failed: {e}"),
-                    now_ts,
+                    clock.now_server(),
                 );
                 eprintln!(
                     "rrcloud-worker: adoption of {key} failed (attempt {}, retrying after \
@@ -1384,6 +1386,19 @@ async fn backfill_known_previews(
         // Verdicts are per content (every copy of the bytes), faults per
         // source object and head version (a broken copy never holds back a
         // healthy duplicate).
+        // `content_id` and `blake3` arrive as separate journal fields, and
+        // only `blake3` is checked against the fetched bytes below. A head
+        // whose content id is not its own blake3 relabeled could otherwise
+        // write a content-wide verdict (or a preview) under ANOTHER
+        // original's identity; such a head is inconsistent and is not
+        // derived from at all.
+        if record.blake3.as_ref().map(|b| b.as_str()) != Some(content_id.as_str()) {
+            eprintln!(
+                "rrcloud-worker: not backfilling {} (its content_id is not its blake3)",
+                relkey.as_str()
+            );
+            continue;
+        }
         let content_key = DerivationKey::Content(content_id.clone());
         let source_key = DerivationKey::Source(relkey.clone());
         let subject = record.blake3.as_ref().map(|b| b.as_str().to_string());
@@ -1409,7 +1424,7 @@ async fn backfill_known_previews(
                     fault.as_ref(),
                     subject.clone(),
                     format!("fetch failed: {e}"),
-                    now_ts,
+                    clock.now_server(),
                 );
                 eprintln!(
                     "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying \
@@ -1431,7 +1446,7 @@ async fn backfill_known_previews(
                 fault.as_ref(),
                 subject.clone(),
                 "object blake3 does not match the journal-known head".into(),
-                now_ts,
+                clock.now_server(),
             );
             eprintln!(
                 "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying after \
