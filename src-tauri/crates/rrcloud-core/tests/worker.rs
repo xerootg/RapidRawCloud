@@ -1773,6 +1773,51 @@ async fn a_head_advertising_another_originals_content_id_is_not_derived_from() {
     );
 }
 
+/// The uploader-tag HEAD for young dock uploads is bounded by the derivation
+/// budget too: once the budget is spent, the cycle stops instead of probing
+/// every remaining object, and reports a backlog.
+#[tokio::test]
+async fn uploader_tag_probes_stop_at_the_derivation_budget() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-budget-probe");
+    let client = g.client();
+    let first = rel("ingest/aaa.JPG");
+    let tagged = rel("ingest/zzz.NEF");
+    put_raw(&client, &bucket, &library_key(&first), b"foreign drop").await;
+    put_tagged(
+        &client,
+        &bucket,
+        &library_key(&tagged),
+        b"dock upload",
+        &dev(DEV_B),
+    )
+    .await;
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+    let opts = CycleOptions {
+        derive_budget: Some(std::time::Duration::ZERO),
+        ..CycleOptions::default()
+    };
+
+    let report = worker::run_cycle(&worker, &opts).await.expect("cycle 1");
+    assert_eq!(report.adopted, vec![first]);
+    assert!(
+        report.deferred_to_uploader.is_empty(),
+        "no uploader probe after the budget was spent"
+    );
+    assert!(report.backlog);
+
+    let next = worker::run_cycle(&worker, &opts).await.expect("cycle 2");
+    assert_eq!(
+        next.deferred_to_uploader,
+        vec![tagged],
+        "probed on the next cycle"
+    );
+    assert!(!next.backlog);
+}
+
 /// An adoption whose fetch keeps failing (here: over the size cap) backs off
 /// per object, so under a tight budget it cannot sit at the front of every
 /// cycle and starve the originals listed after it.

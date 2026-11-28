@@ -533,6 +533,18 @@ impl DeriveBudget {
         self.started += 1;
         true
     }
+
+    /// Whether the budget is spent (after at least one started item), without
+    /// starting anything. Lets per-object probes that are not themselves an
+    /// item (the uploader-tag HEAD) stop at the budget too; a spent budget
+    /// marks the cycle as leaving a backlog.
+    fn exhausted(&self, report: &mut CycleReport) -> bool {
+        if self.started > 0 && Instant::now() >= self.deadline {
+            report.backlog = true;
+            return true;
+        }
+        false
+    }
 }
 
 /// The [`DerivationKey::Source`] row for a transient failure on `subject`
@@ -1060,6 +1072,12 @@ async fn adopt_foreign_originals(
         // the object reachable (should the entry land after all, the §2.2
         // earliest-mtime rule settles the date). A failed HEAD skips the
         // object this cycle, like a failed adoption GET below.
+        // The uploader-tag probe below is a HEAD per young object; past the
+        // budget it would keep running for every remaining object (a fresh
+        // card run can be thousands), so the cycle stops here as well.
+        if budget.exhausted(report) {
+            break;
+        }
         match awaiting_uploader_journal(s3, bucket, &key, last_modified.as_deref(), now_ts, &device)
             .await
         {
