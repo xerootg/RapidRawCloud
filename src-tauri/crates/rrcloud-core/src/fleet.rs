@@ -135,6 +135,11 @@ pub enum UserOutcome {
 pub struct FleetReport {
     /// One entry per config doc found, in listing order: `(username, outcome)`.
     pub users: Vec<(String, UserOutcome)>,
+    /// At least one user's cycle ran out of derivation budget with work left
+    /// ([`crate::worker::CycleReport::backlog`]); the daemon starts the next
+    /// fleet cycle after [`crate::worker::BACKLOG_PAUSE`] instead of its
+    /// interval.
+    pub backlog: bool,
 }
 
 impl FleetReport {
@@ -304,49 +309,66 @@ pub async fn run_fleet_cycle(
         let Some(username) = username_from_config_key(&obj.key) else {
             continue; // not a per-user config doc (e.g. a nested key)
         };
-        let outcome = run_one_user(fleet, &admin, username, opts).await;
+        let (outcome, backlog) = run_one_user(fleet, &admin, username, opts).await;
+        report.backlog |= backlog;
         report.users.push((username.to_string(), outcome));
     }
     Ok(report)
 }
 
-/// Fetch + parse one user's config doc and run their cycle. Never panics or
+/// Fetch + parse one user's config doc and run their cycle, returning the
+/// outcome and whether the cycle left a derivation backlog. Never panics or
 /// propagates — every failure becomes a [`UserOutcome::Failed`].
 async fn run_one_user(
     fleet: &FleetConfig,
     admin: &S3Client,
     username: &str,
     opts: &CycleOptions,
-) -> UserOutcome {
+) -> (UserOutcome, bool) {
+    match prepare_and_run_user(fleet, admin, username, opts).await {
+        Ok(report) => (UserOutcome::Ran, report.backlog),
+        Err(outcome) => (outcome, false),
+    }
+}
+
+/// [`run_one_user`]'s body: `Err` carries the non-`Ran` outcome.
+async fn prepare_and_run_user(
+    fleet: &FleetConfig,
+    admin: &S3Client,
+    username: &str,
+    opts: &CycleOptions,
+) -> Result<worker::CycleReport, UserOutcome> {
     let key = format!("users/{username}/config.json");
     let bytes = match admin.get_object(&fleet.admin_bucket, &key, None).await {
         Ok(out) => match out.body.collect_capped(CONFIG_DOC_MAX_BYTES).await {
             Ok(b) => b,
-            Err(e) => return UserOutcome::Failed(format!("read config doc: {e}")),
+            Err(e) => return Err(UserOutcome::Failed(format!("read config doc: {e}"))),
         },
-        Err(e) => return UserOutcome::Failed(format!("get config doc: {e}")),
+        Err(e) => return Err(UserOutcome::Failed(format!("get config doc: {e}"))),
     };
     let doc: ConfigDoc = match serde_json::from_slice(&bytes) {
         Ok(d) => d,
-        Err(e) => return UserOutcome::Failed(format!("parse config doc: {e}")),
+        Err(e) => return Err(UserOutcome::Failed(format!("parse config doc: {e}"))),
     };
     if !doc.sync.worker_backfill {
-        return UserOutcome::SkippedOptedOut;
+        return Err(UserOutcome::SkippedOptedOut);
     }
     if doc.sync.endpoint.is_empty()
         || doc.sync.bucket.is_empty()
         || doc.credentials.access_key_id.is_empty()
         || doc.credentials.secret_access_key.is_empty()
     {
-        return UserOutcome::Failed("config doc missing endpoint/bucket/credentials".into());
+        return Err(UserOutcome::Failed(
+            "config doc missing endpoint/bucket/credentials".into(),
+        ));
     }
     // SSRF guard: the endpoint is user-typed and the worker is in-cluster.
     // Reject before anything is built or any state dir is created.
     if let Err(reason) = validate_library_endpoint(&doc.sync.endpoint) {
-        return UserOutcome::Failed(format!(
+        return Err(UserOutcome::Failed(format!(
             "endpoint rejected ({:?}): {reason}",
             doc.sync.endpoint
-        ));
+        )));
     }
 
     let cfg = WorkerConfig {
@@ -363,12 +385,11 @@ async fn run_one_user(
     };
     let worker = match Worker::open(&cfg) {
         Ok(w) => w,
-        Err(e) => return UserOutcome::Failed(format!("open worker: {e}")),
+        Err(e) => return Err(UserOutcome::Failed(format!("open worker: {e}"))),
     };
-    match worker::run_cycle(&worker, opts).await {
-        Ok(_) => UserOutcome::Ran,
-        Err(e) => UserOutcome::Failed(format!("cycle: {e}")),
-    }
+    worker::run_cycle(&worker, opts)
+        .await
+        .map_err(|e| UserOutcome::Failed(format!("cycle: {e}")))
 }
 
 #[cfg(test)]
@@ -578,6 +599,7 @@ mod tests {
                 ("c".into(), UserOutcome::Failed("boom".into())),
                 ("d".into(), UserOutcome::Ran),
             ],
+            backlog: false,
         };
         assert_eq!(report.ran(), 2);
         assert_eq!(report.failed(), 1);
