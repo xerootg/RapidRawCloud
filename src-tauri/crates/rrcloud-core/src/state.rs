@@ -405,6 +405,13 @@ const T_OUTBOUND: TableDefinition<u64, &[u8]> = TableDefinition::new("outbound_e
 /// rows), retained for 12 months after deletion (pruning is the §2.10 GC
 /// unit's concern, like `applied`).
 const T_DELETED: TableDefinition<&str, &[u8]> = TableDefinition::new("deleted_set");
+/// `derivation_outcomes`: content id -> JSON [`DerivationOutcome`] — the
+/// derivation ledger (§6): what happened the last time this device tried to
+/// derive a smart preview for an original's bytes. Local bookkeeping only
+/// (never published), keyed by content so a renamed or re-uploaded copy of
+/// the same bytes shares its row. Losing a row costs one redundant attempt,
+/// never correctness; a successful derivation removes its row.
+const T_DERIVATION: TableDefinition<&str, &[u8]> = TableDefinition::new("derivation_outcomes");
 /// `meta`: string key -> JSON value (device id, schema version, cursors,
 /// counters).
 const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -868,6 +875,42 @@ pub struct DeletedRecord {
     pub server_ts: i64,
 }
 
+/// One row of the derivation ledger (the `derivation_outcomes` table): the
+/// last failed attempt to derive a smart preview for one original's bytes
+/// (§6). The worker consults it before fetching, so an original that cannot
+/// be previewed costs one download per generator version instead of one per
+/// cycle, and a transient failure backs off instead of retrying every cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivationOutcome {
+    /// [`crate::proxy::PROXY_GENERATOR_EPOCH`] of the build that recorded
+    /// the row. A [`DerivationFailure::Unsupported`] verdict holds only for
+    /// the generator that reached it; a newer generator retries.
+    pub epoch: u32,
+    /// Whether the failure is a verdict on the bytes or a transient fault.
+    pub failure: DerivationFailure,
+    /// Human-readable cause, for logs.
+    pub reason: String,
+    /// Consecutive failed attempts (1 on the first failure).
+    pub attempts: u32,
+    /// Server time (unix seconds) before which a
+    /// [`DerivationFailure::Transient`] row is not retried.
+    pub not_before: i64,
+}
+
+/// The two kinds of derivation failure the ledger distinguishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DerivationFailure {
+    /// The generator cannot represent these bytes (no decoder, corrupt
+    /// data). Deterministic for a given generator, so it is not retried
+    /// until the generator epoch changes.
+    Unsupported,
+    /// The attempt failed for a reason that may clear (fetch error, object
+    /// not matching its journal head, over the size cap). Retried with
+    /// exponential backoff.
+    Transient,
+}
+
 /// Which transfer queue (§3.2 `queue_up` / `queue_down`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Queue {
@@ -1174,6 +1217,7 @@ impl SyncDb {
         txn.open_table(T_DCIM_SEEN).map_err(db_err)?;
         txn.open_table(T_OUTBOUND).map_err(db_err)?;
         txn.open_table(T_DELETED).map_err(db_err)?;
+        txn.open_table(T_DERIVATION).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
 
         // First creation: make the new file's directory entry itself
@@ -1822,6 +1866,46 @@ impl SyncDb {
         let txn = self.begin_read()?;
         let deleted = txn.open_table(T_DELETED).map_err(db_err)?;
         read_deleted(&deleted, relkey)
+    }
+
+    /// The derivation-ledger row for `content_id` (`None` when no failed
+    /// attempt is on record).
+    pub fn get_derivation_outcome(
+        &self,
+        content_id: &ContentId,
+    ) -> Result<Option<DerivationOutcome>, StateError> {
+        let txn = self.begin_read()?;
+        let table = txn.open_table(T_DERIVATION).map_err(db_err)?;
+        match table.get(content_id.as_str()).map_err(db_err)? {
+            Some(guard) => Ok(Some(from_json_at(content_id.as_str(), guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Records (or replaces) the derivation-ledger row for `content_id`.
+    pub fn put_derivation_outcome(
+        &self,
+        content_id: &ContentId,
+        outcome: &DerivationOutcome,
+    ) -> Result<(), StateError> {
+        self.with_txn(|t| {
+            let mut table = t.txn.open_table(T_DERIVATION).map_err(db_err)?;
+            let value = to_json(outcome)?;
+            table
+                .insert(content_id.as_str(), value.as_slice())
+                .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Removes the derivation-ledger row for `content_id` (the derivation
+    /// succeeded). `Ok(true)` when a row existed.
+    pub fn remove_derivation_outcome(&self, content_id: &ContentId) -> Result<bool, StateError> {
+        self.with_txn(|t| {
+            let mut table = t.txn.open_table(T_DERIVATION).map_err(db_err)?;
+            let removed = table.remove(content_id.as_str()).map_err(db_err)?.is_some();
+            Ok(removed)
+        })
     }
 
     /// Every deleted-set record, ascending by relkey (the manifest

@@ -63,6 +63,12 @@ pub const THUMB_MEDIUM_EDGE: u32 = 1280;
 /// JPEG quality for both thumbs, matching upstream `encode_thumbnail` (§4.2
 /// step 8).
 pub const THUMB_JPEG_QUALITY: u8 = 75;
+/// Version of what the proxy generator can decode. Bump it whenever a change
+/// could turn a decode failure into a success: a new `rawler` rev (new
+/// cameras or formats) or a new input path in [`generate_proxy_with`]. The
+/// worker's derivation ledger (§6) keys its "cannot be previewed" verdicts
+/// to this value, so a bump makes every such original get one fresh attempt.
+pub const PROXY_GENERATOR_EPOCH: u32 = 1;
 /// DNG `Software` tag marking a RapidRawCloud smart preview. The load path
 /// pins `(apply_ungamma = false, apply_calibration = true)` for proxies
 /// carrying exactly this tag (§4.1 / §4.4).

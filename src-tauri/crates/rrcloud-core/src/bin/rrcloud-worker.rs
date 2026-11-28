@@ -96,24 +96,42 @@ async fn run_fleet(mode: RunMode) -> Result<(), worker::WorkerError> {
             Ok(())
         }
         RunMode::Daemon { interval } => loop {
-            match fleet::run_fleet_cycle(&fleet_cfg, &opts).await {
-                Ok(report) => log_fleet_report(&report),
+            let backlog = match fleet::run_fleet_cycle(&fleet_cfg, &opts).await {
+                Ok(report) => {
+                    log_fleet_report(&report);
+                    report.backlog
+                }
                 // A whole-cycle failure (admin bucket unreachable) is logged,
                 // not fatal: the daemon sleeps and retries next interval
                 // rather than exiting, matching `worker::run`'s daemon loop.
-                Err(e) => eprintln!("rrcloud-worker fleet: cycle failed, will retry: {e}"),
-            }
-            tokio::time::sleep(interval).await;
+                Err(e) => {
+                    eprintln!("rrcloud-worker fleet: cycle failed, will retry: {e}");
+                    false
+                }
+            };
+            // A user's derivation backlog starts the next cycle right away
+            // (same rule as `worker::run`).
+            let pause = if backlog {
+                worker::BACKLOG_PAUSE
+            } else {
+                interval
+            };
+            tokio::time::sleep(pause).await;
         },
     }
 }
 
 fn log_fleet_report(report: &fleet::FleetReport) {
     println!(
-        "rrcloud-worker fleet: {} users ({} ran, {} failed)",
+        "rrcloud-worker fleet: {} users ({} ran, {} failed){}",
         report.users.len(),
         report.ran(),
-        report.failed()
+        report.failed(),
+        if report.backlog {
+            ", backlog remains"
+        } else {
+            ""
+        }
     );
     for (user, outcome) in &report.users {
         if let fleet::UserOutcome::Failed(why) = outcome {

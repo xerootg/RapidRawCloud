@@ -48,10 +48,11 @@ use rrcloud_core::keys::{
     ThumbSize,
 };
 use rrcloud_core::manifest::{build_manifest, get_manifest, put_manifest};
+use rrcloud_core::proxy::PROXY_GENERATOR_EPOCH;
 use rrcloud_core::publisher::{enqueue_entry, publish_pending};
 use rrcloud_core::s3::{PutObjectOptions, S3Client};
 use rrcloud_core::semhash::{Blake3Hex, ContentId};
-use rrcloud_core::state::{DeletedRecord, ItemRecord, ItemState, SyncDb};
+use rrcloud_core::state::{DeletedRecord, DerivationFailure, ItemRecord, ItemState, SyncDb};
 use rrcloud_core::worker::{self, CycleOptions, Worker, WorkerConfig, WorkerError};
 
 // A fixed "server now" so every planted history is deterministic relative
@@ -1494,6 +1495,223 @@ async fn backfills_previews_for_journal_known_originals_without_them() {
         "cycle 2 backfills nothing (preview already present)"
     );
     assert_eq!(second.previews_put, 0, "no duplicate preview PUT");
+}
+
+// ---------------------------------------------------------------------------
+// §6 DERIVATION LEDGER + BUDGET (no download per cycle for what cannot be
+// previewed; bounded cycles that publish as they go)
+// ---------------------------------------------------------------------------
+
+/// A "phone" journals an original with a `content_id` and no preview — the
+/// shape the backfill lane picks up — optionally uploading its bytes.
+async fn journal_phone_original(
+    client: &S3Client,
+    bucket: &str,
+    item: &RelKey,
+    body: &[u8],
+    upload: bool,
+) {
+    if upload {
+        put_raw(client, bucket, &library_key(item), body).await;
+    }
+    let p = dev(DEV_A);
+    let (_pdir, _ppath, p_db) = open_db(&p);
+    p_db.replay_put_item(item, &peer_original_record(&p, body))
+        .expect("phone record");
+    let mut orig_put = journal_entry(&p, Op::Put, Kind::Original, library_key(item));
+    orig_put.vv = vv(&[(&p, 1)]);
+    orig_put.content_id = Some(ContentId::from_bytes(body));
+    orig_put.blake3 = Some(Blake3Hex::from_bytes(body));
+    orig_put.size = Some(body.len() as u64);
+    enqueue_entry(&p_db, &orig_put).expect("enqueue orig");
+    publish_pending(&p_db, client, bucket)
+        .await
+        .expect("publish phone segment");
+}
+
+fn pinned(now: i64) -> CycleOptions {
+    CycleOptions {
+        clock: Some(ServerClock::pinned(now)),
+        ..CycleOptions::default()
+    }
+}
+
+/// A journal-known original the generator cannot preview (a camera JPEG, a
+/// corrupt file) used to be downloaded and re-failed EVERY cycle, forever —
+/// thousands of them made each cycle hours long. The derivation ledger
+/// records the verdict once; later cycles skip it without a fetch, until
+/// `PROXY_GENERATOR_EPOCH` changes, when it gets exactly one fresh attempt.
+#[tokio::test]
+async fn an_unpreviewable_original_is_fetched_once_per_generator_epoch() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-ledger-unsup");
+    let client = g.client();
+    let item = rel("Camera Import/fp/SDIM0001.JPG");
+    let body = b"camera jpeg the RAW proxy generator has no decoder for".repeat(16);
+    journal_phone_original(&client, &bucket, &item, &body, true).await;
+    let cid = ContentId::from_bytes(&body);
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+
+    let first = worker::run_cycle(&worker, &pinned(NOW))
+        .await
+        .expect("cycle 1");
+    assert_eq!(first.previews_unsupported, vec![item.clone()]);
+    assert!(first.previews_backfilled.is_empty());
+    let row = worker
+        .db()
+        .get_derivation_outcome(&cid)
+        .unwrap()
+        .expect("verdict recorded");
+    assert_eq!(row.failure, DerivationFailure::Unsupported);
+    assert_eq!(row.epoch, PROXY_GENERATOR_EPOCH);
+
+    // Same generator: skipped without a fetch, every later cycle.
+    for n in 2..=3 {
+        let again = worker::run_cycle(&worker, &pinned(NOW + n * DAY))
+            .await
+            .expect("later cycle");
+        assert!(
+            again.previews_unsupported.is_empty(),
+            "cycle {n} re-attempted it"
+        );
+        assert_eq!(again.previews_deferred, 1, "cycle {n} defers it");
+        assert_eq!(again.proxies_generated, 0);
+    }
+
+    // A verdict from an older generator does not hold: one fresh attempt,
+    // re-recorded under the current epoch.
+    let mut stale = row.clone();
+    stale.epoch = PROXY_GENERATOR_EPOCH - 1;
+    worker.db().put_derivation_outcome(&cid, &stale).unwrap();
+    let retried = worker::run_cycle(&worker, &pinned(NOW + 4 * DAY))
+        .await
+        .expect("cycle after a generator change");
+    assert_eq!(retried.previews_unsupported, vec![item.clone()]);
+    assert_eq!(retried.previews_deferred, 0);
+    let row = worker.db().get_derivation_outcome(&cid).unwrap().unwrap();
+    assert_eq!(row.epoch, PROXY_GENERATOR_EPOCH);
+    assert_eq!(row.attempts, 2);
+}
+
+/// A transient backfill failure (here: the journaled object is not in the
+/// bucket) backs off exponentially in server time instead of being retried
+/// every cycle, and is retried once the window passes.
+#[tokio::test]
+async fn a_transient_backfill_failure_backs_off_instead_of_retrying_every_cycle() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-ledger-transient");
+    let client = g.client();
+    let item = rel("Camera Import/Z f/_DSC0001.NEF");
+    let body = b"bytes the phone journaled but never uploaded".repeat(8);
+    journal_phone_original(&client, &bucket, &item, &body, false).await;
+    let cid = ContentId::from_bytes(&body);
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+
+    worker::run_cycle(&worker, &pinned(NOW))
+        .await
+        .expect("cycle 1");
+    let row = worker
+        .db()
+        .get_derivation_outcome(&cid)
+        .unwrap()
+        .expect("row");
+    assert_eq!(row.failure, DerivationFailure::Transient);
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.not_before, NOW + 3600, "first retry after one hour");
+
+    let inside = worker::run_cycle(&worker, &pinned(NOW + 600))
+        .await
+        .expect("cycle inside the window");
+    assert_eq!(inside.previews_deferred, 1, "not retried inside the window");
+    assert_eq!(
+        worker
+            .db()
+            .get_derivation_outcome(&cid)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1
+    );
+
+    worker::run_cycle(&worker, &pinned(NOW + 3600))
+        .await
+        .expect("cycle past the window");
+    let row = worker.db().get_derivation_outcome(&cid).unwrap().unwrap();
+    assert_eq!(row.attempts, 2, "retried once the window passed");
+    assert_eq!(row.not_before, NOW + 3600 + 7200, "the delay doubled");
+
+    // Once the bytes arrive, the next attempt clears the row. (They are not
+    // a decodable RAW, so the row turns into an Unsupported verdict rather
+    // than disappearing — either way the transient lane is done.)
+    put_raw(&client, &bucket, &library_key(&item), &body).await;
+    let done = worker::run_cycle(&worker, &pinned(NOW + 3 * DAY))
+        .await
+        .expect("cycle after upload");
+    assert_eq!(done.previews_unsupported, vec![item]);
+    let row = worker.db().get_derivation_outcome(&cid).unwrap().unwrap();
+    assert_eq!(row.failure, DerivationFailure::Unsupported);
+}
+
+/// A large foreign drop is worked through in budgeted cycles: each cycle
+/// stops starting new items once its derivation budget is spent, PUBLISHES
+/// what it adopted (so phones see the import arrive in steps) and reports a
+/// backlog; the next cycle carries on. A zero budget still adopts one item
+/// per cycle (forward progress).
+#[tokio::test]
+async fn a_large_foreign_drop_is_adopted_in_budgeted_cycles_that_publish_as_they_go() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-budget");
+    let client = g.client();
+    let items = [
+        rel("Lightbox/a.ORF"),
+        rel("Lightbox/b.ORF"),
+        rel("Lightbox/c.ORF"),
+    ];
+    for (i, item) in items.iter().enumerate() {
+        put_raw(
+            &client,
+            &bucket,
+            &library_key(item),
+            format!("foreign drop {i} - not decodable").as_bytes(),
+        )
+        .await;
+    }
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+    let opts = CycleOptions {
+        derive_budget: Some(std::time::Duration::ZERO),
+        ..CycleOptions::default()
+    };
+
+    let mut adopted = Vec::new();
+    for n in 1..=3 {
+        let report = worker::run_cycle(&worker, &opts).await.expect("cycle");
+        assert_eq!(report.adopted.len(), 1, "cycle {n} adopts exactly one");
+        assert_eq!(report.backlog, n < 3, "cycle {n} backlog flag");
+        adopted.extend(report.adopted);
+        let published = eh::journal_entries_of(&client, &bucket, worker.device_id())
+            .await
+            .into_iter()
+            .filter(|e| e.op == Op::Put && e.kind == Kind::Original)
+            .count();
+        assert_eq!(
+            published, n,
+            "cycle {n} published its adoption before ending"
+        );
+    }
+    adopted.sort();
+    assert_eq!(adopted, items.to_vec());
+
+    let idle = worker::run_cycle(&worker, &opts).await.expect("idle cycle");
+    assert!(idle.adopted.is_empty() && !idle.backlog);
 }
 
 // ===========================================================================

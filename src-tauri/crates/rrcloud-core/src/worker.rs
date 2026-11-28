@@ -56,7 +56,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
@@ -73,7 +73,7 @@ use crate::keys::{
 };
 use crate::manifest::{get_manifest, merge as merge_manifests, Manifest, ManifestError};
 use crate::mtime::backfill_earliest_mtimes;
-use crate::proxy::{generate_proxy_with, ProxyError, ProxyParams};
+use crate::proxy::{generate_proxy_with, ProxyError, ProxyParams, PROXY_GENERATOR_EPOCH};
 use crate::publisher::{
     enqueue_entry_in, get_device_entry, publish_pending, put_device_entry, DeviceProfile,
     PublisherError,
@@ -83,7 +83,9 @@ use crate::s3::{
     ListObjectsV2Request, ObjectSummary, PutObjectOptions, S3Client, S3Config, S3Error,
 };
 use crate::semhash::{Blake3Hex, ContentId};
-use crate::state::{ItemRecord, ItemState, StateError, SyncDb};
+use crate::state::{
+    DerivationFailure, DerivationOutcome, ItemRecord, ItemState, StateError, SyncDb,
+};
 use crate::transfer::{
     abort_stale_uploads, probe_backend, server_ts_estimate, stored_backend_profile, TransferConfig,
     TransferError,
@@ -113,6 +115,29 @@ pub const ENV_SECRET_KEY: &str = "RRCLOUD_SECRET_KEY";
 /// RAW; a larger object is refused as a hostile/foreign drop rather than
 /// buffered unbounded — the same posture every other fetch lane takes.
 const MAX_ADOPT_ORIGINAL_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Default per-cycle budget for derivation work (§6): adopting foreign
+/// originals and backfilling previews. Each item costs a full GET plus a RAW
+/// develop, so a large drop (a migrated archive, a long-offline card) is far
+/// more work than one cycle should hold: past the budget the cycle stops
+/// starting new items, publishes what it finished, runs hygiene and GC, and
+/// reports a backlog so the daemon starts the next cycle at once. Phones then
+/// see a big import arrive in steps instead of all at the end of a multi-day
+/// cycle.
+pub const DEFAULT_DERIVE_BUDGET: Duration = Duration::from_secs(15 * 60);
+
+/// Pause between cycles while a backlog remains (instead of the daemon's
+/// interval): long enough not to spin on a persistent per-cycle error, short
+/// enough that a backlog drains at the speed of the work itself.
+pub const BACKLOG_PAUSE: Duration = Duration::from_secs(5);
+
+/// First retry delay for a transient derivation failure (§6 derivation
+/// ledger); doubles per consecutive failure up to
+/// [`DERIVE_RETRY_MAX_SECS`].
+const DERIVE_RETRY_BASE_SECS: i64 = 3600;
+
+/// Longest retry delay for a transient derivation failure.
+const DERIVE_RETRY_MAX_SECS: i64 = 7 * 24 * 3600;
 
 /// §2.4 stale-multipart threshold: a multipart upload older than this (by
 /// its creation time) is abandoned and aborted. 24 h is well past any
@@ -388,6 +413,12 @@ pub struct CycleOptions {
     /// bound the adoption buffer below the 2 GiB default, and so tests can
     /// pin a small cap to exercise the per-item isolation lane deterministically.
     pub max_adopt_original_bytes: Option<usize>,
+    /// Wall-clock budget for this cycle's derivation work (adoption and
+    /// preview backfill), or `None` for [`DEFAULT_DERIVE_BUDGET`]. The budget
+    /// is checked before each item, and at least one item is always started,
+    /// so even a zero budget makes forward progress. Work left over sets
+    /// [`CycleReport::backlog`].
+    pub derive_budget: Option<Duration>,
     /// Test-only crash-injection point for the atomic-adoption contract.
     /// Carried **per call** (not a process-global env var) so a fault in one
     /// test can never race another test's adoption in the shared test
@@ -436,6 +467,20 @@ pub struct CycleReport {
     /// original version is published for these — only preview/thumb put
     /// entries — so the uploading client's head is never contended.
     pub previews_backfilled: Vec<RelKey>,
+    /// Journal-known originals this cycle found the generator cannot preview
+    /// (a non-RAW or undecodable original), by item relkey. Each is recorded
+    /// in the derivation ledger and not fetched again until
+    /// [`crate::proxy::PROXY_GENERATOR_EPOCH`] changes.
+    pub previews_unsupported: Vec<RelKey>,
+    /// Originals still lacking a preview that this cycle skipped without
+    /// fetching because the derivation ledger holds a current verdict
+    /// (unsupported at this generator epoch, or a transient failure still in
+    /// its backoff window).
+    pub previews_deferred: usize,
+    /// The derivation budget ran out with work left: some foreign originals
+    /// or preview backfills were not started this cycle. The daemon starts
+    /// the next cycle after [`BACKLOG_PAUSE`] instead of its interval.
+    pub backlog: bool,
     /// Smart previews generated via [`crate::proxy::generate_proxy_with`].
     pub proxies_generated: usize,
     /// Preview objects PUT under `previews/<content_id>`.
@@ -457,6 +502,64 @@ pub struct CycleReport {
     /// `library/` original objects observed, written nowhere. Always `0` for
     /// the journaling role.
     pub foreign_originals_seen: usize,
+}
+
+/// The derivation budget shared by one cycle's adoption and backfill lanes.
+struct DeriveBudget {
+    deadline: Instant,
+    started: usize,
+}
+
+impl DeriveBudget {
+    fn new(opts: &CycleOptions) -> Self {
+        DeriveBudget {
+            deadline: Instant::now() + opts.derive_budget.unwrap_or(DEFAULT_DERIVE_BUDGET),
+            started: 0,
+        }
+    }
+
+    /// Whether to start another item. The first item always starts (forward
+    /// progress under any budget); after that the deadline decides, and a
+    /// refusal marks the cycle as leaving a backlog.
+    fn admit(&mut self, report: &mut CycleReport) -> bool {
+        if self.started > 0 && Instant::now() >= self.deadline {
+            report.backlog = true;
+            return false;
+        }
+        self.started += 1;
+        true
+    }
+}
+
+/// The derivation-ledger row for a transient failure: retried after an
+/// exponential backoff from `now_server`, counting on from `previous`.
+fn transient_outcome(
+    previous: Option<&DerivationOutcome>,
+    reason: String,
+    now_server: i64,
+) -> DerivationOutcome {
+    let attempts = match previous {
+        Some(p) if p.failure == DerivationFailure::Transient => p.attempts.saturating_add(1),
+        _ => 1,
+    };
+    let delay = DERIVE_RETRY_BASE_SECS
+        .saturating_mul(1i64 << attempts.saturating_sub(1).min(20))
+        .min(DERIVE_RETRY_MAX_SECS);
+    DerivationOutcome {
+        epoch: PROXY_GENERATOR_EPOCH,
+        failure: DerivationFailure::Transient,
+        reason,
+        attempts,
+        not_before: now_server.saturating_add(delay),
+    }
+}
+
+/// Whether a ledger row says to skip the item this cycle without fetching.
+fn ledger_defers(outcome: &DerivationOutcome, now_server: i64) -> bool {
+    match outcome.failure {
+        DerivationFailure::Unsupported => outcome.epoch == PROXY_GENERATOR_EPOCH,
+        DerivationFailure::Transient => now_server < outcome.not_before,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -718,12 +821,13 @@ pub async fn run_cycle(worker: &Worker, opts: &CycleOptions) -> Result<CycleRepo
     // (1c) Reconcile: adopt every foreign original that has no journal-known
     // state (staging only — per-item isolated, so one undecodable object
     // never aborts the cycle).
-    adopt_foreign_originals(worker, opts, &clock, &mut report).await?;
+    let mut budget = DeriveBudget::new(opts);
+    adopt_foreign_originals(worker, opts, &clock, &mut budget, &mut report).await?;
 
     // (1c′) §4.3's second generation duty: backfill previews for
     // journal-known originals whose uploading client skipped generation
     // (staging only, same single publish point as adoption).
-    backfill_known_previews(worker, opts, &clock, &mut report).await?;
+    backfill_known_previews(worker, opts, &clock, &mut budget, &mut report).await?;
 
     // (1d) Publish everything staged this cycle (adoptions + resurrections)
     // under our own prefix in one drain — a single publish point, so a poison
@@ -885,6 +989,7 @@ async fn adopt_foreign_originals(
     worker: &Worker,
     opts: &CycleOptions,
     clock: &ServerClock,
+    budget: &mut DeriveBudget,
     report: &mut CycleReport,
 ) -> Result<(), WorkerError> {
     let db = &worker.db;
@@ -937,6 +1042,12 @@ async fn adopt_foreign_originals(
                 );
                 continue;
             }
+        }
+
+        // §6 derivation budget: past it, leave the rest for the next cycle
+        // (they stay foreign, so the next listing finds them again).
+        if !budget.admit(report) {
+            break;
         }
 
         // Foreign original: GET the bytes and derive identity. PER-ITEM
@@ -1198,6 +1309,7 @@ async fn backfill_known_previews(
     worker: &Worker,
     opts: &CycleOptions,
     clock: &ServerClock,
+    budget: &mut DeriveBudget,
     report: &mut CycleReport,
 ) -> Result<(), WorkerError> {
     let db = &worker.db;
@@ -1222,37 +1334,78 @@ async fn backfill_known_previews(
             continue;
         }
 
+        // §6 derivation ledger: an original the generator cannot preview,
+        // or one whose last attempt failed transiently and is still backing
+        // off, is skipped WITHOUT a fetch. Before the ledger every such
+        // original was downloaded again every cycle — thousands of
+        // camera JPEGs made each cycle hours long and grew with the library.
+        let previous = db.get_derivation_outcome(&content_id)?;
+        if previous.as_ref().is_some_and(|o| ledger_defers(o, now_ts)) {
+            report.previews_deferred += 1;
+            continue;
+        }
+        if !budget.admit(report) {
+            break;
+        }
+
         let key = library_key(&relkey);
         let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
             Ok(b) => b,
             Err(e) => {
+                let row =
+                    transient_outcome(previous.as_ref(), format!("fetch failed: {e}"), now_ts);
                 eprintln!(
-                    "rrcloud-worker: skipping preview backfill of {key} this cycle (fetch \
-                     failed, not aborting the cycle): {e}"
+                    "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying \
+                     after server time {}): fetch failed: {e}",
+                    row.attempts, row.not_before
                 );
+                db.put_derivation_outcome(&content_id, &row)?;
                 continue;
             }
         };
         // The journal head names the bytes this preview must render. A
         // mismatch means the object was replaced/corrupted relative to the
         // merged head — backfilling from it would journal a preview for
-        // content the head does not describe.
+        // content the head does not describe. Transient: a newer head (or a
+        // repaired object) may settle it.
         let fetched_blake3 = Blake3Hex::from_bytes(&bytes);
         if record.blake3.as_ref() != Some(&fetched_blake3) {
-            eprintln!(
-                "rrcloud-worker: skipping preview backfill of {key} (object blake3 does not \
-                 match the journal-known head)"
+            let row = transient_outcome(
+                previous.as_ref(),
+                "object blake3 does not match the journal-known head".into(),
+                now_ts,
             );
+            eprintln!(
+                "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying after \
+                 server time {}): {}",
+                row.attempts, row.not_before, row.reason
+            );
+            db.put_derivation_outcome(&content_id, &row)?;
             continue;
         }
 
         let proxy = match generate_proxy_with(&bytes, &opts.proxy) {
             Ok(p) => p,
             Err(e) => {
+                // A verdict on these bytes for this generator: recorded so the
+                // original is not fetched again until the generator changes.
                 eprintln!(
-                    "rrcloud-worker: skipping preview backfill of {key} (preview generation \
-                     failed): {e}"
+                    "rrcloud-worker: {key} cannot be previewed by generator epoch \
+                     {PROXY_GENERATOR_EPOCH}; not retrying until it changes: {e}"
                 );
+                db.put_derivation_outcome(
+                    &content_id,
+                    &DerivationOutcome {
+                        epoch: PROXY_GENERATOR_EPOCH,
+                        failure: DerivationFailure::Unsupported,
+                        reason: e.to_string(),
+                        attempts: previous
+                            .as_ref()
+                            .map_or(1, |p| p.attempts.saturating_add(1)),
+                        not_before: now_ts,
+                    },
+                )?;
+                report.previews_unsupported.push(relkey);
                 continue;
             }
         };
@@ -1345,6 +1498,9 @@ async fn backfill_known_previews(
             t.replay_put_item(&relkey, &updated)?;
             Ok(())
         })?;
+        if previous.is_some() {
+            db.remove_derivation_outcome(&content_id)?;
+        }
         report.previews_backfilled.push(relkey);
     }
 
@@ -1530,11 +1686,17 @@ pub async fn run(worker: &Worker, mode: RunMode, opts: &CycleOptions) -> Result<
             Ok(())
         }
         RunMode::Daemon { interval } => loop {
-            match run_cycle(worker, opts).await {
-                Ok(report) => log_cycle(&report),
-                Err(e) => eprintln!("rrcloud-worker: cycle error (continuing): {e}"),
-            }
-            tokio::time::sleep(interval).await;
+            let backlog = match run_cycle(worker, opts).await {
+                Ok(report) => {
+                    log_cycle(&report);
+                    report.backlog
+                }
+                Err(e) => {
+                    eprintln!("rrcloud-worker: cycle error (continuing): {e}");
+                    false
+                }
+            };
+            tokio::time::sleep(if backlog { BACKLOG_PAUSE } else { interval }).await;
         },
     }
 }
@@ -1543,15 +1705,19 @@ pub async fn run(worker: &Worker, mode: RunMode, opts: &CycleOptions) -> Result<
 fn log_cycle(report: &CycleReport) {
     println!(
         "rrcloud-worker cycle: adopted={} adopted_no_proxy={} deferred_to_uploader={} \
-         mtimes_backfilled={} resurrected={} proxies={} previews_put={} thumbs_put={} \
+         mtimes_backfilled={} resurrected={} proxies={} previews_backfilled={} \
+         previews_unsupported={} previews_deferred={} previews_put={} thumbs_put={} \
          journaled={} aborted_uploads={} gc_destroyed={} gc_retained={} compacted_segments={} \
-         retired={}",
+         retired={} backlog={}",
         report.adopted.len(),
         report.adopted_without_proxy.len(),
         report.deferred_to_uploader.len(),
         report.mtimes_backfilled,
         report.resurrected.len(),
         report.proxies_generated,
+        report.previews_backfilled.len(),
+        report.previews_unsupported.len(),
+        report.previews_deferred,
         report.previews_put,
         report.thumbs_put,
         report.journal_entries_published,
@@ -1560,6 +1726,7 @@ fn log_cycle(report: &CycleReport) {
         report.gc.retained.len(),
         report.compaction.deleted_seqs.len(),
         report.retired.len(),
+        report.backlog,
     );
     for relkey in &report.adopted {
         println!("  adopted {}", relkey.as_str());
