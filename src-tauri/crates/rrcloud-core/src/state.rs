@@ -405,12 +405,10 @@ const T_OUTBOUND: TableDefinition<u64, &[u8]> = TableDefinition::new("outbound_e
 /// rows), retained for 12 months after deletion (pruning is the §2.10 GC
 /// unit's concern, like `applied`).
 const T_DELETED: TableDefinition<&str, &[u8]> = TableDefinition::new("deleted_set");
-/// `derivation_outcomes`: content id -> JSON [`DerivationOutcome`] — the
-/// derivation ledger (§6): what happened the last time this device tried to
-/// derive a smart preview for an original's bytes. Local bookkeeping only
-/// (never published), keyed by content so a renamed or re-uploaded copy of
-/// the same bytes shares its row. Losing a row costs one redundant attempt,
-/// never correctness; a successful derivation removes its row.
+/// `derivation_outcomes`: [`DerivationKey`] -> JSON [`DerivationOutcome`] —
+/// the derivation ledger (§6): the last failed attempt to adopt or preview
+/// an original. Local bookkeeping only (never published). Losing a row costs
+/// one redundant attempt, never correctness; a success removes its rows.
 const T_DERIVATION: TableDefinition<&str, &[u8]> = TableDefinition::new("derivation_outcomes");
 /// `meta`: string key -> JSON value (device id, schema version, cursors,
 /// counters).
@@ -875,11 +873,35 @@ pub struct DeletedRecord {
     pub server_ts: i64,
 }
 
+/// What a derivation-ledger row is about. A verdict on bytes and a fault
+/// fetching one object are scoped differently: an
+/// [`DerivationFailure::Unsupported`] verdict holds for every copy of the
+/// same bytes, while a [`DerivationFailure::Transient`] fault belongs to
+/// one source object — keying it by content would let a broken copy hold
+/// back a healthy duplicate of the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DerivationKey {
+    /// Every copy of these bytes (unsupported verdicts).
+    Content(ContentId),
+    /// One `library/` object, by item relkey (transient faults).
+    Source(RelKey),
+}
+
+impl DerivationKey {
+    fn table_key(&self) -> String {
+        match self {
+            DerivationKey::Content(c) => format!("content:{}", c.as_str()),
+            DerivationKey::Source(r) => format!("source:{}", r.as_str()),
+        }
+    }
+}
+
 /// One row of the derivation ledger (the `derivation_outcomes` table): the
-/// last failed attempt to derive a smart preview for one original's bytes
-/// (§6). The worker consults it before fetching, so an original that cannot
-/// be previewed costs one download per generator version instead of one per
-/// cycle, and a transient failure backs off instead of retrying every cycle.
+/// last failed attempt to adopt or preview an original (§6). The worker
+/// consults it before fetching, so an original that cannot be previewed
+/// costs one download per generator version instead of one per cycle, and a
+/// transient failure backs off instead of being retried — and holding the
+/// cycle's budget — every cycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivationOutcome {
     /// [`crate::proxy::PROXY_GENERATOR_EPOCH`] of the build that recorded
@@ -895,6 +917,12 @@ pub struct DerivationOutcome {
     /// Server time (unix seconds) before which a
     /// [`DerivationFailure::Transient`] row is not retried.
     pub not_before: i64,
+    /// For a [`DerivationKey::Source`] row: which version of the object
+    /// failed (the journal head's blake3 for a backfill, the object's
+    /// `LastModified` for an adoption). A different version is a fresh item
+    /// and is attempted at once; `None` matches only `None`.
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 
 /// The two kinds of derivation failure the ledger distinguishes.
@@ -1868,42 +1896,46 @@ impl SyncDb {
         read_deleted(&deleted, relkey)
     }
 
-    /// The derivation-ledger row for `content_id` (`None` when no failed
-    /// attempt is on record).
+    /// The derivation-ledger row for `key` (`None` when no failed attempt is
+    /// on record).
     pub fn get_derivation_outcome(
         &self,
-        content_id: &ContentId,
+        key: &DerivationKey,
     ) -> Result<Option<DerivationOutcome>, StateError> {
         let txn = self.begin_read()?;
         let table = txn.open_table(T_DERIVATION).map_err(db_err)?;
-        match table.get(content_id.as_str()).map_err(db_err)? {
-            Some(guard) => Ok(Some(from_json_at(content_id.as_str(), guard.value())?)),
+        let k = key.table_key();
+        match table.get(k.as_str()).map_err(db_err)? {
+            Some(guard) => Ok(Some(from_json_at(&k, guard.value())?)),
             None => Ok(None),
         }
     }
 
-    /// Records (or replaces) the derivation-ledger row for `content_id`.
+    /// Records (or replaces) the derivation-ledger row for `key`.
     pub fn put_derivation_outcome(
         &self,
-        content_id: &ContentId,
+        key: &DerivationKey,
         outcome: &DerivationOutcome,
     ) -> Result<(), StateError> {
         self.with_txn(|t| {
             let mut table = t.txn.open_table(T_DERIVATION).map_err(db_err)?;
             let value = to_json(outcome)?;
             table
-                .insert(content_id.as_str(), value.as_slice())
+                .insert(key.table_key().as_str(), value.as_slice())
                 .map_err(db_err)?;
             Ok(())
         })
     }
 
-    /// Removes the derivation-ledger row for `content_id` (the derivation
-    /// succeeded). `Ok(true)` when a row existed.
-    pub fn remove_derivation_outcome(&self, content_id: &ContentId) -> Result<bool, StateError> {
+    /// Removes the derivation-ledger row for `key` (the attempt it records
+    /// has since succeeded). `Ok(true)` when a row existed.
+    pub fn remove_derivation_outcome(&self, key: &DerivationKey) -> Result<bool, StateError> {
         self.with_txn(|t| {
             let mut table = t.txn.open_table(T_DERIVATION).map_err(db_err)?;
-            let removed = table.remove(content_id.as_str()).map_err(db_err)?.is_some();
+            let removed = table
+                .remove(key.table_key().as_str())
+                .map_err(db_err)?
+                .is_some();
             Ok(removed)
         })
     }

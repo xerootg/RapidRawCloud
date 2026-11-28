@@ -52,7 +52,9 @@ use rrcloud_core::proxy::PROXY_GENERATOR_EPOCH;
 use rrcloud_core::publisher::{enqueue_entry, publish_pending};
 use rrcloud_core::s3::{PutObjectOptions, S3Client};
 use rrcloud_core::semhash::{Blake3Hex, ContentId};
-use rrcloud_core::state::{DeletedRecord, DerivationFailure, ItemRecord, ItemState, SyncDb};
+use rrcloud_core::state::{
+    DeletedRecord, DerivationFailure, DerivationKey, ItemRecord, ItemState, SyncDb,
+};
 use rrcloud_core::worker::{self, CycleOptions, Worker, WorkerConfig, WorkerError};
 
 // A fixed "server now" so every planted history is deterministic relative
@@ -1502,8 +1504,33 @@ async fn backfills_previews_for_journal_known_originals_without_them() {
 // previewed; bounded cycles that publish as they go)
 // ---------------------------------------------------------------------------
 
-/// A "phone" journals an original with a `content_id` and no preview — the
-/// shape the backfill lane picks up — optionally uploading its bytes.
+/// A "phone" journals originals with a `content_id` and no preview — the
+/// shape the backfill lane picks up — uploading the bytes of those marked.
+async fn journal_phone_originals(
+    client: &S3Client,
+    bucket: &str,
+    items: &[(&RelKey, &[u8], bool)],
+) {
+    let p = dev(DEV_A);
+    let (_pdir, _ppath, p_db) = open_db(&p);
+    for (item, body, upload) in items {
+        if *upload {
+            put_raw(client, bucket, &library_key(item), body).await;
+        }
+        p_db.replay_put_item(item, &peer_original_record(&p, body))
+            .expect("phone record");
+        let mut orig_put = journal_entry(&p, Op::Put, Kind::Original, library_key(item));
+        orig_put.vv = vv(&[(&p, 1)]);
+        orig_put.content_id = Some(ContentId::from_bytes(body));
+        orig_put.blake3 = Some(Blake3Hex::from_bytes(body));
+        orig_put.size = Some(body.len() as u64);
+        enqueue_entry(&p_db, &orig_put).expect("enqueue orig");
+    }
+    publish_pending(&p_db, client, bucket)
+        .await
+        .expect("publish phone segment");
+}
+
 async fn journal_phone_original(
     client: &S3Client,
     bucket: &str,
@@ -1511,22 +1538,7 @@ async fn journal_phone_original(
     body: &[u8],
     upload: bool,
 ) {
-    if upload {
-        put_raw(client, bucket, &library_key(item), body).await;
-    }
-    let p = dev(DEV_A);
-    let (_pdir, _ppath, p_db) = open_db(&p);
-    p_db.replay_put_item(item, &peer_original_record(&p, body))
-        .expect("phone record");
-    let mut orig_put = journal_entry(&p, Op::Put, Kind::Original, library_key(item));
-    orig_put.vv = vv(&[(&p, 1)]);
-    orig_put.content_id = Some(ContentId::from_bytes(body));
-    orig_put.blake3 = Some(Blake3Hex::from_bytes(body));
-    orig_put.size = Some(body.len() as u64);
-    enqueue_entry(&p_db, &orig_put).expect("enqueue orig");
-    publish_pending(&p_db, client, bucket)
-        .await
-        .expect("publish phone segment");
+    journal_phone_originals(client, bucket, &[(item, body, upload)]).await;
 }
 
 fn pinned(now: i64) -> CycleOptions {
@@ -1549,7 +1561,7 @@ async fn an_unpreviewable_original_is_fetched_once_per_generator_epoch() {
     let item = rel("Camera Import/fp/SDIM0001.JPG");
     let body = b"camera jpeg the RAW proxy generator has no decoder for".repeat(16);
     journal_phone_original(&client, &bucket, &item, &body, true).await;
-    let cid = ContentId::from_bytes(&body);
+    let cid = DerivationKey::Content(ContentId::from_bytes(&body));
 
     let state = tempfile::tempdir().expect("state dir");
     let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
@@ -1607,7 +1619,7 @@ async fn a_transient_backfill_failure_backs_off_instead_of_retrying_every_cycle(
     let item = rel("Camera Import/Z f/_DSC0001.NEF");
     let body = b"bytes the phone journaled but never uploaded".repeat(8);
     journal_phone_original(&client, &bucket, &item, &body, false).await;
-    let cid = ContentId::from_bytes(&body);
+    let cid = DerivationKey::Source(item.clone());
 
     let state = tempfile::tempdir().expect("state dir");
     let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
@@ -1654,8 +1666,106 @@ async fn a_transient_backfill_failure_backs_off_instead_of_retrying_every_cycle(
         .await
         .expect("cycle after upload");
     assert_eq!(done.previews_unsupported, vec![item]);
-    let row = worker.db().get_derivation_outcome(&cid).unwrap().unwrap();
+    assert!(
+        worker.db().get_derivation_outcome(&cid).unwrap().is_none(),
+        "the source fault is cleared"
+    );
+    let verdict = DerivationKey::Content(ContentId::from_bytes(&body));
+    let row = worker
+        .db()
+        .get_derivation_outcome(&verdict)
+        .unwrap()
+        .unwrap();
     assert_eq!(row.failure, DerivationFailure::Unsupported);
+}
+
+/// A transient fault belongs to one source object: a broken first copy
+/// (journaled, never uploaded) must not hold back a healthy duplicate of the
+/// same bytes at another path, now or after its backoff renews.
+#[tokio::test]
+async fn a_broken_copy_does_not_hold_back_a_healthy_duplicate() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-ledger-dup");
+    let client = g.client();
+    let broken = rel("a/IMG_0001.JPG");
+    let healthy = rel("b/IMG_0001.JPG");
+    let body = b"same bytes at two paths, only the second uploaded".repeat(8);
+    journal_phone_originals(
+        &client,
+        &bucket,
+        &[(&broken, &body, false), (&healthy, &body, true)],
+    )
+    .await;
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+
+    let first = worker::run_cycle(&worker, &pinned(NOW))
+        .await
+        .expect("cycle 1");
+    assert_eq!(
+        first.previews_unsupported,
+        vec![healthy.clone()],
+        "the healthy copy was attempted in the same cycle the broken one failed"
+    );
+    let fault = worker
+        .db()
+        .get_derivation_outcome(&DerivationKey::Source(broken.clone()))
+        .unwrap()
+        .expect("broken copy backs off");
+    assert_eq!(fault.failure, DerivationFailure::Transient);
+    assert!(worker
+        .db()
+        .get_derivation_outcome(&DerivationKey::Source(healthy.clone()))
+        .unwrap()
+        .is_none());
+}
+
+/// An adoption whose fetch keeps failing (here: over the size cap) backs off
+/// per object, so under a tight budget it cannot sit at the front of every
+/// cycle and starve the originals listed after it.
+#[tokio::test]
+async fn a_failing_adoption_does_not_starve_later_originals_under_a_budget() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-budget-starve");
+    let client = g.client();
+    let big = rel("ingest/aaa.JPG");
+    let small = rel("ingest/zzz.JPG");
+    put_raw(&client, &bucket, &library_key(&big), &[7u8; 4096]).await;
+    put_raw(
+        &client,
+        &bucket,
+        &library_key(&small),
+        b"small foreign drop",
+    )
+    .await;
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+    let opts = |now| CycleOptions {
+        clock: Some(ServerClock::pinned(now)),
+        derive_budget: Some(std::time::Duration::ZERO),
+        max_adopt_original_bytes: Some(1024),
+        ..CycleOptions::default()
+    };
+
+    let first = worker::run_cycle(&worker, &opts(NOW))
+        .await
+        .expect("cycle 1");
+    assert!(
+        first.adopted.is_empty(),
+        "the over-cap object is not adopted"
+    );
+    assert!(first.backlog, "zzz is left for the next cycle");
+
+    let second = worker::run_cycle(&worker, &opts(NOW + 60))
+        .await
+        .expect("cycle 2");
+    assert_eq!(second.adoptions_deferred, 1, "aaa backs off");
+    assert_eq!(second.adopted, vec![small], "zzz is reached");
+    assert!(!second.backlog);
 }
 
 /// A large foreign drop is worked through in budgeted cycles: each cycle

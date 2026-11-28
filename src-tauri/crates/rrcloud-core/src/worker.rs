@@ -84,7 +84,7 @@ use crate::s3::{
 };
 use crate::semhash::{Blake3Hex, ContentId};
 use crate::state::{
-    DerivationFailure, DerivationOutcome, ItemRecord, ItemState, StateError, SyncDb,
+    DerivationFailure, DerivationKey, DerivationOutcome, ItemRecord, ItemState, StateError, SyncDb,
 };
 use crate::transfer::{
     abort_stale_uploads, probe_backend, server_ts_estimate, stored_backend_profile, TransferConfig,
@@ -477,6 +477,10 @@ pub struct CycleReport {
     /// (unsupported at this generator epoch, or a transient failure still in
     /// its backoff window).
     pub previews_deferred: usize,
+    /// Foreign originals this cycle skipped without fetching because their
+    /// last adoption fetch failed and the retry backoff for that version of
+    /// the object has not passed (§6 derivation ledger).
+    pub adoptions_deferred: usize,
     /// The derivation budget ran out with work left: some foreign originals
     /// or preview backfills were not started this cycle. The daemon starts
     /// the next cycle after [`BACKLOG_PAUSE`] instead of its interval.
@@ -531,15 +535,18 @@ impl DeriveBudget {
     }
 }
 
-/// The derivation-ledger row for a transient failure: retried after an
-/// exponential backoff from `now_server`, counting on from `previous`.
+/// The [`DerivationKey::Source`] row for a transient failure on `subject`
+/// (the version of the object attempted): retried after an exponential
+/// backoff from `now_server`, counting on from `previous` when it recorded
+/// the same version.
 fn transient_outcome(
     previous: Option<&DerivationOutcome>,
+    subject: Option<String>,
     reason: String,
     now_server: i64,
 ) -> DerivationOutcome {
     let attempts = match previous {
-        Some(p) if p.failure == DerivationFailure::Transient => p.attempts.saturating_add(1),
+        Some(p) if p.subject == subject => p.attempts.saturating_add(1),
         _ => 1,
     };
     let delay = DERIVE_RETRY_BASE_SECS
@@ -551,15 +558,24 @@ fn transient_outcome(
         reason,
         attempts,
         not_before: now_server.saturating_add(delay),
+        subject,
     }
 }
 
-/// Whether a ledger row says to skip the item this cycle without fetching.
-fn ledger_defers(outcome: &DerivationOutcome, now_server: i64) -> bool {
-    match outcome.failure {
-        DerivationFailure::Unsupported => outcome.epoch == PROXY_GENERATOR_EPOCH,
-        DerivationFailure::Transient => now_server < outcome.not_before,
-    }
+/// Whether a [`DerivationKey::Source`] row still holds back the same version
+/// of the object at `now_server`.
+fn source_backoff_active(
+    row: &DerivationOutcome,
+    subject: &Option<String>,
+    now_server: i64,
+) -> bool {
+    row.subject == *subject && now_server < row.not_before
+}
+
+/// Whether a [`DerivationKey::Content`] row is a verdict of the current
+/// generator.
+fn content_verdict_current(row: &DerivationOutcome) -> bool {
+    row.failure == DerivationFailure::Unsupported && row.epoch == PROXY_GENERATOR_EPOCH
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1060,21 @@ async fn adopt_foreign_originals(
             }
         }
 
+        // §6 derivation ledger: a foreign object whose fetch failed (over
+        // the size cap, a transient error) backs off per object and version,
+        // so it neither costs a download every cycle nor sits at the front of
+        // every cycle holding the budget while later originals wait.
+        let source_key = DerivationKey::Source(relkey.clone());
+        let subject = last_modified.clone();
+        let fault = db.get_derivation_outcome(&source_key)?;
+        if fault
+            .as_ref()
+            .is_some_and(|r| source_backoff_active(r, &subject, now_ts))
+        {
+            report.adoptions_deferred += 1;
+            continue;
+        }
+
         // §6 derivation budget: past it, leave the rest for the next cycle
         // (they stay foreign, so the next listing finds them again).
         if !budget.admit(report) {
@@ -1063,13 +1094,24 @@ async fn adopt_foreign_originals(
         let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
             Ok(b) => b,
             Err(e) => {
-                eprintln!(
-                    "rrcloud-worker: skipping {key} this cycle (adoption fetch failed, not \
-                     aborting the cycle): {e}"
+                let row = transient_outcome(
+                    fault.as_ref(),
+                    subject,
+                    format!("adoption fetch failed: {e}"),
+                    now_ts,
                 );
+                eprintln!(
+                    "rrcloud-worker: adoption of {key} failed (attempt {}, retrying after \
+                     server time {}, not aborting the cycle): {e}",
+                    row.attempts, row.not_before
+                );
+                db.put_derivation_outcome(&source_key, &row)?;
                 continue;
             }
         };
+        if fault.is_some() {
+            db.remove_derivation_outcome(&source_key)?;
+        }
         let blake3 = Blake3Hex::from_bytes(&bytes);
         let size = bytes.len() as u64;
         // §2.2/§3.5: carry the object's server mtime so phones materialize
@@ -1339,8 +1381,19 @@ async fn backfill_known_previews(
         // off, is skipped WITHOUT a fetch. Before the ledger every such
         // original was downloaded again every cycle — thousands of
         // camera JPEGs made each cycle hours long and grew with the library.
-        let previous = db.get_derivation_outcome(&content_id)?;
-        if previous.as_ref().is_some_and(|o| ledger_defers(o, now_ts)) {
+        // Verdicts are per content (every copy of the bytes), faults per
+        // source object and head version (a broken copy never holds back a
+        // healthy duplicate).
+        let content_key = DerivationKey::Content(content_id.clone());
+        let source_key = DerivationKey::Source(relkey.clone());
+        let subject = record.blake3.as_ref().map(|b| b.as_str().to_string());
+        let verdict = db.get_derivation_outcome(&content_key)?;
+        let fault = db.get_derivation_outcome(&source_key)?;
+        if verdict.as_ref().is_some_and(content_verdict_current)
+            || fault
+                .as_ref()
+                .is_some_and(|r| source_backoff_active(r, &subject, now_ts))
+        {
             report.previews_deferred += 1;
             continue;
         }
@@ -1352,14 +1405,18 @@ async fn backfill_known_previews(
         let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
             Ok(b) => b,
             Err(e) => {
-                let row =
-                    transient_outcome(previous.as_ref(), format!("fetch failed: {e}"), now_ts);
+                let row = transient_outcome(
+                    fault.as_ref(),
+                    subject.clone(),
+                    format!("fetch failed: {e}"),
+                    now_ts,
+                );
                 eprintln!(
                     "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying \
                      after server time {}): fetch failed: {e}",
                     row.attempts, row.not_before
                 );
-                db.put_derivation_outcome(&content_id, &row)?;
+                db.put_derivation_outcome(&source_key, &row)?;
                 continue;
             }
         };
@@ -1371,7 +1428,8 @@ async fn backfill_known_previews(
         let fetched_blake3 = Blake3Hex::from_bytes(&bytes);
         if record.blake3.as_ref() != Some(&fetched_blake3) {
             let row = transient_outcome(
-                previous.as_ref(),
+                fault.as_ref(),
+                subject.clone(),
                 "object blake3 does not match the journal-known head".into(),
                 now_ts,
             );
@@ -1380,7 +1438,7 @@ async fn backfill_known_previews(
                  server time {}): {}",
                 row.attempts, row.not_before, row.reason
             );
-            db.put_derivation_outcome(&content_id, &row)?;
+            db.put_derivation_outcome(&source_key, &row)?;
             continue;
         }
 
@@ -1394,17 +1452,19 @@ async fn backfill_known_previews(
                      {PROXY_GENERATOR_EPOCH}; not retrying until it changes: {e}"
                 );
                 db.put_derivation_outcome(
-                    &content_id,
+                    &content_key,
                     &DerivationOutcome {
                         epoch: PROXY_GENERATOR_EPOCH,
                         failure: DerivationFailure::Unsupported,
                         reason: e.to_string(),
-                        attempts: previous
-                            .as_ref()
-                            .map_or(1, |p| p.attempts.saturating_add(1)),
+                        attempts: verdict.as_ref().map_or(1, |p| p.attempts.saturating_add(1)),
                         not_before: now_ts,
+                        subject: None,
                     },
                 )?;
+                if fault.is_some() {
+                    db.remove_derivation_outcome(&source_key)?;
+                }
                 report.previews_unsupported.push(relkey);
                 continue;
             }
@@ -1498,8 +1558,11 @@ async fn backfill_known_previews(
             t.replay_put_item(&relkey, &updated)?;
             Ok(())
         })?;
-        if previous.is_some() {
-            db.remove_derivation_outcome(&content_id)?;
+        if verdict.is_some() {
+            db.remove_derivation_outcome(&content_key)?;
+        }
+        if fault.is_some() {
+            db.remove_derivation_outcome(&source_key)?;
         }
         report.previews_backfilled.push(relkey);
     }
@@ -1706,7 +1769,8 @@ fn log_cycle(report: &CycleReport) {
     println!(
         "rrcloud-worker cycle: adopted={} adopted_no_proxy={} deferred_to_uploader={} \
          mtimes_backfilled={} resurrected={} proxies={} previews_backfilled={} \
-         previews_unsupported={} previews_deferred={} previews_put={} thumbs_put={} \
+         previews_unsupported={} previews_deferred={} adoptions_deferred={} previews_put={} \
+         thumbs_put={} \
          journaled={} aborted_uploads={} gc_destroyed={} gc_retained={} compacted_segments={} \
          retired={} backlog={}",
         report.adopted.len(),
@@ -1718,6 +1782,7 @@ fn log_cycle(report: &CycleReport) {
         report.previews_backfilled.len(),
         report.previews_unsupported.len(),
         report.previews_deferred,
+        report.adoptions_deferred,
         report.previews_put,
         report.thumbs_put,
         report.journal_entries_published,
