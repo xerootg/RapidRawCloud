@@ -244,6 +244,30 @@ pub fn stub_as_shot(path: &Path) -> Option<crate::decode::as_shot::AsShot> {
     }
 }
 
+/// The white balance a tagged smart-preview proxy should be finished with,
+/// in the slot upstream fills from `cfa_white_balance` for CFA data (§4.1).
+/// A proxy is camera-space linear RGB downscaled from a CFA develop, so it
+/// must take the same `finish_rgb` path as CFA data — upstream's highlight
+/// reconstruction (`develop::cpu::Highlights`), gamut fit and clamp — not
+/// the generic LinearRaw path meant for foreign linear/float DNGs, whose
+/// legacy `recover_clipped_pixel` engages from half of nominal white and
+/// desaturates every bright tone the original never touches. Measured on
+/// the golden corpus after the 2026-11-30 upstream merge: proxy-vs-original
+/// ΔE00 in the 0.6–0.9 band went from ~0.3 to ~5 without this. `None` for
+/// anything that is not a `RapidRawCloud/pxy1` 3-channel LinearRaw file,
+/// and always `None` with sync off (upstream parity).
+pub fn proxy_linear_balance(file_bytes: &[u8], raw_image: &rawler::RawImage) -> Option<[f32; 3]> {
+    #[cfg(feature = "sync")]
+    {
+        imp::proxy_linear_balance(file_bytes, raw_image)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (file_bytes, raw_image);
+        None
+    }
+}
+
 /// The as-shot inputs a smart preview stands in for (§4.4): upstream's own
 /// reader on the proxy bytes (white balance from the original's
 /// `AsShotNeutral` and color matrices, which the proxy carries), with the
@@ -587,6 +611,27 @@ mod imp {
             Some(bytes) => proxy_as_shot(&bytes),
             None => crate::decode::as_shot::AsShot::reference(),
         })
+    }
+
+    pub fn proxy_linear_balance(
+        file_bytes: &[u8],
+        raw_image: &rawler::RawImage,
+    ) -> Option<[f32; 3]> {
+        use rawler::rawimage::RawPhotometricInterpretation;
+        if !matches!(
+            raw_image.photometric,
+            RawPhotometricInterpretation::LinearRaw
+        ) || raw_image.cpp != 3
+        {
+            return None;
+        }
+        let wb = raw_image.wb_coeffs;
+        if wb[..3].iter().any(|c| !c.is_finite() || *c <= 0.0) {
+            return None;
+        }
+        (rrcloud_core::proxy::read_software_tag(file_bytes).as_deref()
+            == Some(rrcloud_core::proxy::PROXY_SOFTWARE_TAG))
+        .then_some([wb[0], wb[1], wb[2]])
     }
 
     pub fn proxy_as_shot(proxy_bytes: &[u8]) -> crate::decode::as_shot::AsShot {

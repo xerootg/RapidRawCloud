@@ -288,7 +288,8 @@ pub fn develop_raw_image(
     let cfa_balance = camera_to_working
         .is_some()
         .then(|| cfa_white_balance(&raw_image))
-        .flatten();
+        .flatten()
+        .or_else(|| crate::sync::hooks::proxy_linear_balance(file_bytes, &raw_image));
     // §4.1/E3: a LinearRaw smart preview takes the non-mosaic path below, where
     // `fast_demosaic` bins nothing but would still clip its >1.0 headroom.
     let is_linear_format = !matches!(raw_image.photometric, RawPhotometricInterpretation::Cfa(_));
