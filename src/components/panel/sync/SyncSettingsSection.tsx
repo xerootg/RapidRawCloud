@@ -10,6 +10,7 @@ import { Invokes } from '../../../types/invokes';
 import { SyncSettings } from '../../../types/sync';
 import DeviceManagementPanel from './DeviceManagementPanel';
 import RecentlyDeletedView from './RecentlyDeletedView';
+import DiagnosticsSection from './DiagnosticsSection';
 
 const DEFAULT_SYNC: SyncSettings = {
   enabled: false,
@@ -317,6 +318,7 @@ export default function SyncSettingsSection() {
 
       <DeviceManagementPanel />
       <RecentlyDeletedView />
+      <DiagnosticsSection />
     </div>
   );
 }

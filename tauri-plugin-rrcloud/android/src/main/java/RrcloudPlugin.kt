@@ -25,6 +25,11 @@ class DockConnectArgs {
 }
 
 @InvokeArg
+class ShareFileArgs {
+    var path: String = ""
+}
+
+@InvokeArg
 class DockRpcArgs {
     var method: String = "GET"
     var path: String = ""
@@ -221,7 +226,56 @@ class RrcloudPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(result)
     }
 
+    /**
+     * Opens the system share sheet for a diagnostics bundle written by the app
+     * crate (`src-tauri/src/sync/diagnostics.rs`). Only files directly inside
+     * `cacheDir/rrcloud-diagnostics/` named `rapidraw-diagnostics-*.txt` are
+     * shared: the path comes over the invoke bridge, so it is canonicalised and
+     * checked rather than trusted. The URI is handed out through the plugin's
+     * non-exported `FileProvider` with a one-shot read grant.
+     */
+    @Command
+    fun shareFile(invoke: Invoke) {
+        val args = invoke.parseArgs(ShareFileArgs::class.java)
+        val dir = java.io.File(activity.cacheDir, DIAGNOSTICS_DIR).canonicalFile
+        val file = try {
+            java.io.File(args.path).canonicalFile
+        } catch (e: java.io.IOException) {
+            invoke.reject("invalid path")
+            return
+        }
+        if (file.parentFile != dir || !file.isFile ||
+            !file.name.startsWith(DIAGNOSTICS_PREFIX) || !file.name.endsWith(".txt")
+        ) {
+            invoke.reject("not a diagnostics bundle")
+            return
+        }
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            activity,
+            activity.packageName + DIAGNOSTICS_AUTHORITY_SUFFIX,
+            file
+        )
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "Share diagnostics").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        activity.startActivity(chooser)
+        val result = JSObject()
+        result.put("shared", true)
+        invoke.resolve(result)
+    }
+
     companion object {
         private const val POST_NOTIFICATIONS_REQUEST_CODE = 9001
+        // Must match `BUNDLE_DIR` / `BUNDLE_PREFIX` in
+        // src-tauri/src/sync/diagnostics.rs and res/xml/rrcloud_diagnostics_paths.xml.
+        private const val DIAGNOSTICS_DIR = "rrcloud-diagnostics"
+        private const val DIAGNOSTICS_PREFIX = "rapidraw-diagnostics-"
+        private const val DIAGNOSTICS_AUTHORITY_SUFFIX = ".rrcloud.diagnostics"
     }
 }

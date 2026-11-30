@@ -32,6 +32,11 @@ impl<R: Runtime> Rrcloud<R> {
         Ok(DcimAccessStatus { partial: false })
     }
 
+    /// Desktop has no share sheet; the frontend reveals the file instead.
+    pub fn share_file(&self, _path: String) -> crate::Result<bool> {
+        Ok(false)
+    }
+
     pub fn dock_scan_start(&self) -> crate::Result<()> {
         Err(crate::Error::DockUnsupported)
     }

@@ -29,6 +29,7 @@ use once_cell::sync::Lazy;
 pub mod commands;
 pub mod credentials;
 pub mod cull;
+pub mod diagnostics;
 pub mod events;
 pub mod headless_gpu;
 pub mod hooks;

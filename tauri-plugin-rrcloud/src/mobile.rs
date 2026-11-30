@@ -25,6 +25,16 @@ struct DockRpcArgs {
     auth: Option<String>,
 }
 
+#[derive(Serialize)]
+struct ShareFileArgs {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct ShareFileRaw {
+    shared: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DockRpcRaw {
@@ -75,6 +85,17 @@ impl<R: Runtime> Rrcloud<R> {
         self.0
             .run_mobile_plugin("checkPartialMediaAccess", ())
             .map_err(Into::into)
+    }
+
+    /// Opens the Android share sheet for a diagnostics bundle the app
+    /// crate wrote under the cache dir's `rrcloud-diagnostics/`
+    /// (`src-tauri/src/sync/diagnostics.rs`). The Kotlin side refuses any
+    /// other path. Not a JS-facing command: only the app crate calls it.
+    pub fn share_file(&self, path: String) -> crate::Result<bool> {
+        let raw: ShareFileRaw = self
+            .0
+            .run_mobile_plugin("shareFile", ShareFileArgs { path })?;
+        Ok(raw.shared)
     }
 
     pub fn dock_scan_start(&self) -> crate::Result<()> {
