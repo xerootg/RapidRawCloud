@@ -884,7 +884,10 @@ fn display_pipelines(
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Display Shader"),
         source: wgpu::ShaderSource::Wgsl(
-            with_shader_prelude(include_str!("../../shaders/display.wgsl")).into(),
+            crate::sync::hooks::wgsl(&with_shader_prelude(include_str!(
+                "../../shaders/display.wgsl"
+            )))
+            .into(),
         ),
     });
 

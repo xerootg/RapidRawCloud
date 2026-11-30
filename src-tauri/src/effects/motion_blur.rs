@@ -914,7 +914,9 @@ impl MotionBlurPipelines {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Motion Blur Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/motion_blur.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sync::hooks::wgsl(include_str!("../shaders/motion_blur.wgsl")).into(),
+            ),
         });
 
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {

@@ -355,6 +355,29 @@ pub fn sync_exit_flush(app: &tauri::AppHandle) {
     }
 }
 
+/// Every WGSL source the app hands to `create_shader_module` passes through
+/// here: functions taking a texture parameter are specialised per global
+/// texture (`sync::wgsl_textures`), the mechanical form of the Mali split
+/// the fork used to hand-edit into upstream's shaders (upstream
+/// CyberTimon/RapidRAW#1954). Same math on every platform, so a desktop
+/// build and upstream's `shaders_compile_on_gpu_backends` test exercise
+/// exactly what ships on Android. Not gated on the `sync` feature: the
+/// hand-split shaders were not either. A rewrite failure (a shader pattern
+/// the scanner does not understand) logs and falls back to the unmodified
+/// source, which `wgsl_textures::validation_tests` turns into a CI failure
+/// before it can reach a phone.
+pub fn wgsl(source: &str) -> String {
+    match crate::sync::wgsl_textures::specialize_texture_params(source) {
+        Ok(rewritten) => rewritten.into_owned(),
+        Err(e) => {
+            log::error!(
+                "[wgsl] texture-parameter rewrite failed, using the shader as written: {e}"
+            );
+            source.to_string()
+        }
+    }
+}
+
 /// Whether the background image preloader may decode `path` right now.
 /// Upstream's preloader sizes its cache check from the *current* image,
 /// so a 100 MP neighbour of a 24 MP photo passes the check and its GPU

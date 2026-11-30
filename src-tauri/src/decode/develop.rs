@@ -131,7 +131,9 @@ impl Kernels {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Develop Shader"),
-            source: wgpu::ShaderSource::Wgsl(with_shader_prelude(SHADER).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sync::hooks::wgsl(&with_shader_prelude(SHADER)).into(),
+            ),
         });
         let pipelines = ENTRIES
             .iter()

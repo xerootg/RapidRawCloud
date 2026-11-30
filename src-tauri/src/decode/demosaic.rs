@@ -223,7 +223,7 @@ impl Kernels {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Demosaic Shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::sync::hooks::wgsl(SHADER).into()),
         });
         let mut pipelines = HashMap::new();
         for pattern in [Pattern::Bayer, Pattern::XTrans] {

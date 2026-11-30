@@ -35,6 +35,7 @@ pub mod hooks;
 pub mod manager;
 #[cfg(feature = "sync")]
 pub mod pairing;
+pub mod wgsl_textures;
 
 pub use credentials::{CredentialStore, Credentials, FileCredentialStore};
 

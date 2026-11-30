@@ -1504,7 +1504,9 @@ impl GpuProcessor {
             });
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("High Precision Image Processing Shader"),
-                source: wgpu::ShaderSource::Wgsl(output_shader_source(precision).into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    crate::sync::hooks::wgsl(&output_shader_source(precision)).into(),
+                ),
             });
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("High Precision Compute Pipeline"),

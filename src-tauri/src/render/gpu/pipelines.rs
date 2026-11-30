@@ -203,7 +203,9 @@ impl GpuPipelines {
 
         let blur_shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Blur Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/blur.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sync::hooks::wgsl(include_str!("../../shaders/blur.wgsl")).into(),
+            ),
         });
 
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -298,7 +300,10 @@ impl GpuPipelines {
         let gf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Guided Filter Shader"),
             source: wgpu::ShaderSource::Wgsl(
-                with_shader_prelude(include_str!("../../shaders/guided.wgsl")).into(),
+                crate::sync::hooks::wgsl(&with_shader_prelude(include_str!(
+                    "../../shaders/guided.wgsl"
+                )))
+                .into(),
             ),
         });
 
@@ -386,7 +391,8 @@ impl GpuPipelines {
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Image Processing Shader"),
             source: wgpu::ShaderSource::Wgsl(
-                output_shader_source(RenderOutputPrecision::EightBit).into(),
+                crate::sync::hooks::wgsl(&output_shader_source(RenderOutputPrecision::EightBit))
+                    .into(),
             ),
         });
 

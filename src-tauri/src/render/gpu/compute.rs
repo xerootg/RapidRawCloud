@@ -449,7 +449,11 @@ impl ComputePipelines {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Compute Shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    with_shader_prelude(&format!("{}\n{}", source, COMMON_SOURCE)).into(),
+                    crate::sync::hooks::wgsl(&with_shader_prelude(&format!(
+                        "{}\n{}",
+                        source, COMMON_SOURCE
+                    )))
+                    .into(),
                 ),
             });
             entries
