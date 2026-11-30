@@ -349,6 +349,35 @@ pub fn preload_fits(path: &Path) -> bool {
     }
 }
 
+/// Upstream's `prepare_base_image` over the editor's loaded base, which in
+/// proxy edit mode (§4.4) is a smart-preview proxy. Cropped AI patches store
+/// their offset/size/bitmaps in ORIGINAL pixel space and upstream scales them
+/// by `base / canonical` dims (it has the same problem with its own reduced
+/// fast-demosaic decode), so the fork only has to pass the ORIGINAL dims,
+/// recovered from `proxy_scale = proxy_long_edge / orig_long_edge`
+/// (`crate::current_proxy_scale`; `1.0` for a full-resolution base, where
+/// this is exactly upstream's call). Always compiled: without sync
+/// `proxy_scale` is never set, so this is upstream's behaviour.
+pub fn prepare_loaded_base<'a>(
+    base_image: &'a image::DynamicImage,
+    path: &str,
+    adjustments: &serde_json::Value,
+    proxy_scale: f32,
+) -> anyhow::Result<std::borrow::Cow<'a, image::DynamicImage>> {
+    use image::GenericImageView;
+    let (w, h) = base_image.dimensions();
+    let full_dims = (
+        (w as f32 / proxy_scale).round() as u32,
+        (h as f32 / proxy_scale).round() as u32,
+    );
+    crate::decode::image_loader::prepare_reduced_base_image(
+        base_image,
+        full_dims,
+        path,
+        adjustments,
+    )
+}
+
 #[cfg(feature = "sync")]
 mod imp {
     use std::path::{Path, PathBuf};
@@ -371,19 +400,15 @@ mod imp {
     }
 
     /// Source pixel count from the file header only. Raws are parsed from
-    /// a *lazy* mapping (`read_file_mapped`: no populate, no `WillNeed`)
+    /// a *lazy* mapping (`RawSource::new_lazy`: no populate, no `WillNeed`)
     /// so only the pages rawler's metadata parse touches are faulted in.
-    /// At the pinned rawler rev the two safe constructors both pull in the
-    /// whole file — `RawSource::new_from_slice` copies it into a `Vec`,
-    /// `RawSource::new` maps it with `populate()` + `WillNeed` — hundreds
-    /// of MB for the very files this guard exists to reject. The dry-run
-    /// `raw_image` parses metadata without decoding pixels.
+    /// The other constructors pull in the whole file — `new_from_slice`
+    /// copies it into a `Vec`, `new` maps it with `populate()` + `WillNeed`
+    /// — hundreds of MB for the very files this guard exists to reject. The
+    /// dry-run `raw_image` parses metadata without decoding pixels.
     fn header_pixel_count(path: &Path) -> Option<u64> {
         if crate::decode::formats::is_raw_file(path) {
-            let mapped = crate::library::file_ops::read_file_mapped(path).ok()?;
-            // SAFETY: `mapped` outlives `source` and `decoder`, which are
-            // the only borrowers and are dropped at the end of this block.
-            let source = unsafe { rawler::rawsource::RawSource::new_from_slice_unchecked(&mapped) };
+            let source = rawler::rawsource::RawSource::new_lazy(path).ok()?;
             let decoder = rawler::get_decoder(&source).ok()?;
             let raw = decoder
                 .raw_image(&source, &rawler::decoders::RawDecodeParams::default(), true)

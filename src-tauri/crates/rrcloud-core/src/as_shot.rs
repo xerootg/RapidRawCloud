@@ -34,15 +34,21 @@
 //! | bytes | content |
 //! |---|---|
 //! | `0..14` | `RapidRawCloud\0` — the null-terminated creator id the DNG spec requires |
-//! | `14` | record version, `1` |
-//! | `15` | flags: bit 0 = `scene_referred` |
-//! | `16..20` | `dng_baseline`, f32 little-endian (EV) |
+//! | `14` | record version, `2` |
+//! | `15` | flags: bit 0 = `scene_referred`, bit 1 = `dng_baseline` present |
+//! | `16..20` | `dng_baseline`, f32 little-endian (EV); `0.0` when absent |
 //! | `20..24` | `highlight_preservation`, f32 little-endian (EV) |
 //!
-//! A proxy without the record (generated before it existed) decodes to
-//! `None`. The record is read back from synced, untrusted bytes, so
-//! [`AsShotExposure::decode`] accepts only that exact layout with finite,
-//! in-range values.
+//! Version `1` (before the upstream merge 2026-11-30) had no bit 1: upstream's
+//! `RawExposure::dng_baseline` was then a plain `f32`, `0.0` for a file
+//! without the DNG tag. Upstream now distinguishes "no tag" (`None`: the
+//! user's baseline amount applies to scene-referred data) from a tag of
+//! `0.0` (`Some(0.0)`: the tag wins), so a v1 record is read as `None` for
+//! `0.0` and `Some(v)` otherwise — exactly what upstream's old formula
+//! rendered for those files. A proxy without the record (generated before
+//! it existed) decodes to `None`. The record is read back from synced,
+//! untrusted bytes, so [`AsShotExposure::decode`] accepts only these exact
+//! layouts with finite, in-range values.
 
 use std::ops::RangeInclusive;
 
@@ -62,10 +68,13 @@ mod upstream;
 /// payload.
 const RECORD_CREATOR: &[u8] = b"RapidRawCloud\0";
 /// Record layout version (see the module table).
-const RECORD_VERSION: u8 = 1;
+const RECORD_VERSION: u8 = 2;
+/// The version without [`FLAG_HAS_DNG_BASELINE`] (see the module docs).
+const RECORD_VERSION_V1: u8 = 1;
 /// Creator id + version + flags + two f32s.
 const RECORD_LEN: usize = RECORD_CREATOR.len() + 2 + 4 + 4;
 const FLAG_SCENE_REFERRED: u8 = 0b1;
+const FLAG_HAS_DNG_BASELINE: u8 = 0b10;
 /// Upstream clamps highlight preservation to this range
 /// (`HIGHLIGHT_BIAS_MIN..=HIGHLIGHT_BIAS_MAX`), so a record outside it was
 /// not written by this module.
@@ -82,8 +91,9 @@ pub struct AsShotExposure {
     /// The data is scene-referred (not monochrome): upstream adds the
     /// user's baseline-exposure amount only when this is set.
     pub scene_referred: bool,
-    /// DNG `BaselineExposure` + `BaselineExposureOffset` (EV).
-    pub dng_baseline: f32,
+    /// DNG `BaselineExposure` + `BaselineExposureOffset` (EV); `None` when
+    /// the file carries neither tag.
+    pub dng_baseline: Option<f32>,
     /// The camera's highlight-preservation bias from the maker notes (EV,
     /// upstream-clamped to `-1..=4`).
     pub highlight_preservation: f32,
@@ -109,12 +119,15 @@ impl AsShotExposure {
         let mut out = Vec::with_capacity(RECORD_LEN);
         out.extend_from_slice(RECORD_CREATOR);
         out.push(RECORD_VERSION);
-        out.push(if self.scene_referred {
-            FLAG_SCENE_REFERRED
-        } else {
-            0
-        });
-        out.extend_from_slice(&self.dng_baseline.to_le_bytes());
+        let mut flags = 0u8;
+        if self.scene_referred {
+            flags |= FLAG_SCENE_REFERRED;
+        }
+        if self.dng_baseline.is_some() {
+            flags |= FLAG_HAS_DNG_BASELINE;
+        }
+        out.push(flags);
+        out.extend_from_slice(&self.dng_baseline.unwrap_or(0.0).to_le_bytes());
         out.extend_from_slice(&self.highlight_preservation.to_le_bytes());
         out
     }
@@ -130,7 +143,12 @@ impl AsShotExposure {
         let rest = data.strip_prefix(RECORD_CREATOR)?;
         let (&version, rest) = rest.split_first()?;
         let (&flags, rest) = rest.split_first()?;
-        if version != RECORD_VERSION || flags & !FLAG_SCENE_REFERRED != 0 {
+        let known_flags = match version {
+            RECORD_VERSION => FLAG_SCENE_REFERRED | FLAG_HAS_DNG_BASELINE,
+            RECORD_VERSION_V1 => FLAG_SCENE_REFERRED,
+            _ => return None,
+        };
+        if flags & !known_flags != 0 {
             return None;
         }
         let dng_baseline = f32::from_le_bytes(rest.get(0..4)?.try_into().ok()?);
@@ -142,9 +160,13 @@ impl AsShotExposure {
         {
             return None;
         }
+        let has_dng_baseline = match version {
+            RECORD_VERSION_V1 => dng_baseline != 0.0,
+            _ => flags & FLAG_HAS_DNG_BASELINE != 0,
+        };
         Some(AsShotExposure {
             scene_referred: flags & FLAG_SCENE_REFERRED != 0,
-            dng_baseline,
+            dng_baseline: has_dng_baseline.then_some(dng_baseline),
             highlight_preservation,
         })
     }
@@ -157,7 +179,7 @@ mod tests {
     fn sample() -> AsShotExposure {
         AsShotExposure {
             scene_referred: true,
-            dng_baseline: -0.35,
+            dng_baseline: Some(-0.35),
             highlight_preservation: 0.66,
         }
     }
@@ -168,12 +190,17 @@ mod tests {
             sample(),
             AsShotExposure {
                 scene_referred: false,
-                dng_baseline: 0.0,
+                dng_baseline: None,
                 highlight_preservation: 0.0,
             },
             AsShotExposure {
                 scene_referred: true,
-                dng_baseline: 16.0,
+                dng_baseline: Some(0.0),
+                highlight_preservation: 0.0,
+            },
+            AsShotExposure {
+                scene_referred: true,
+                dng_baseline: Some(16.0),
                 highlight_preservation: 4.0,
             },
         ] {
@@ -182,6 +209,41 @@ mod tests {
             assert!(bytes.starts_with(b"RapidRawCloud\0"));
             assert_eq!(AsShotExposure::decode(&bytes), Some(e));
         }
+    }
+
+    /// A version-1 record (plain `f32` baseline) reads back as upstream's old
+    /// formula rendered it: `0.0` means "no DNG baseline", anything else is
+    /// the tag's value.
+    #[test]
+    fn v1_record_maps_zero_to_no_dng_baseline() {
+        let v1 = |scene_referred: bool, dng_baseline: f32| {
+            let mut b = RECORD_CREATOR.to_vec();
+            b.push(RECORD_VERSION_V1);
+            b.push(if scene_referred {
+                FLAG_SCENE_REFERRED
+            } else {
+                0
+            });
+            b.extend_from_slice(&dng_baseline.to_le_bytes());
+            b.extend_from_slice(&0.5f32.to_le_bytes());
+            b
+        };
+        assert_eq!(
+            AsShotExposure::decode(&v1(true, 0.0)),
+            Some(AsShotExposure {
+                scene_referred: true,
+                dng_baseline: None,
+                highlight_preservation: 0.5,
+            })
+        );
+        assert_eq!(
+            AsShotExposure::decode(&v1(false, -0.35)),
+            Some(AsShotExposure {
+                scene_referred: false,
+                dng_baseline: Some(-0.35),
+                highlight_preservation: 0.5,
+            })
+        );
     }
 
     /// The record is read from synced bytes: every malformed or foreign
@@ -204,11 +266,15 @@ mod tests {
 
         // Unknown version and unknown flag bits.
         let mut version = good.clone();
-        version[RECORD_CREATOR.len()] = 2;
+        version[RECORD_CREATOR.len()] = 3;
         assert_eq!(AsShotExposure::decode(&version), None);
         let mut flags = good.clone();
-        flags[RECORD_CREATOR.len() + 1] = 0b10;
+        flags[RECORD_CREATOR.len() + 1] = 0b100;
         assert_eq!(AsShotExposure::decode(&flags), None);
+        // Bit 1 is a v2 flag: a v1 record carrying it was not written by us.
+        let mut v1_flags = good.clone();
+        v1_flags[RECORD_CREATOR.len()] = RECORD_VERSION_V1;
+        assert_eq!(AsShotExposure::decode(&v1_flags), None);
 
         // Non-finite and out-of-range values.
         let at = |off: usize, v: f32| {

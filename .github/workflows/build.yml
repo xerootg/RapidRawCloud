@@ -24,13 +24,6 @@ on:
       upload-artifacts:
         required: false
         type: boolean
-      repository:
-        required: false
-        type: string
-      ref:
-        required: false
-        type: string
-        default: ${{ github.ref }}
       mobile:
         required: false
         type: string
@@ -42,15 +35,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-        with:
-          repository: ${{ inputs.repository }}
-          ref: ${{ inputs.ref }}
-          fetch-depth: 0
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ''
+          cache: false
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -156,9 +146,10 @@ jobs:
           link-to-sdk: true
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm ci
 
-      # src-tauri/build.rs downloads the ONNX Runtime library
+      # src-tauri/build.rs downloads the ONNX Runtime library (plus its
+      # WebGPU provider) and the lean FFmpeg bundle
       # (~100-400 MB per platform, from huggingface) into
       # src-tauri/libs/arm64-v8a (android) or src-tauri/resources
       # (desktop) on every uncached run. Restore it from cache before the
@@ -167,8 +158,8 @@ jobs:
       # cannot break the build. Only the downloaded lib files are cached —
       # src-tauri/resources also holds checked-in assets (film_luts,
       # licenses) that must come from the checkout, not a cache.
-      # Keep the version in the key in sync with the onnxruntimes-vX.Y.Z
-      # URL in src-tauri/build.rs. runner.arch is needed because e.g. the
+      # Keep the versions in the key in sync with the onnxruntimes-vX.Y.Z
+      # and ffmpeg-vX.Y.Z URLs in src-tauri/build.rs. runner.arch is needed because e.g. the
       # ubuntu x86_64 and ubuntu arm legs both have inputs.target == ''.
       - name: Restore ONNX Runtime cache
         id: onnx-cache
@@ -177,9 +168,12 @@ jobs:
           path: |
             src-tauri/libs
             src-tauri/resources/libonnxruntime.so
+            src-tauri/resources/libonnxruntime_providers_webgpu.so
             src-tauri/resources/libonnxruntime.dylib
             src-tauri/resources/onnxruntime.dll
-          key: onnxruntime-v1.22.0-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}
+            src-tauri/resources/onnxruntime_providers_webgpu.dll
+            src-tauri/resources/ffmpeg
+          key: onnxruntime-v1.24.4-ffmpeg-v9.0.2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}
 
       - name: Setup Android signing
         if: inputs.mobile == 'android' && github.event_name != 'pull_request'
@@ -231,8 +225,7 @@ jobs:
         env:
           NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ORT_SKIP_DOWNLOAD: '1'
-          ORT_LIB_LOCATION: ${{ format('{0}/src-tauri/libs/arm64-v8a', github.workspace) }}
-          ORT_STRATEGY: manual
+          ORT_LIB_PATH: ${{ format('{0}/src-tauri/libs/arm64-v8a', github.workspace) }}
           # Keep symbols and line tables in the Rust library so native crash
           # backtraces (tombstones) can be symbolized. Gradle still strips the
           # copy it packages into the APK; the unstripped one is published as
@@ -253,8 +246,11 @@ jobs:
           path: |
             src-tauri/libs
             src-tauri/resources/libonnxruntime.so
+            src-tauri/resources/libonnxruntime_providers_webgpu.so
             src-tauri/resources/libonnxruntime.dylib
             src-tauri/resources/onnxruntime.dll
+            src-tauri/resources/onnxruntime_providers_webgpu.dll
+            src-tauri/resources/ffmpeg
           key: ${{ steps.onnx-cache.outputs.cache-primary-key }}
 
       - name: Prepare Android Release Assets

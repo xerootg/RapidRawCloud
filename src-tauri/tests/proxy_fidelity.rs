@@ -23,7 +23,6 @@
 //!     (upstream parity).
 //!   * **(w,h) provenance** — journal dims (proxy record) == develop dims of
 //!     the original == develop dims of the hydrated original.
-//!   * **proxy pin** — `proxy_decode_settings` neutralizes `linear_raw_mode`.
 //!   * **−4 EV shadow-push banding** — the 16-bit linear base keeps far more
 //!     distinct shadow levels than an 8-bit-equivalent base.
 //!   * **GPU confirmation (optional, lavapipe)** — if wgpu inits an adapter,
@@ -40,8 +39,7 @@ use std::path::{Path, PathBuf};
 
 use rapidraw_lib::rrcloud_core::proxy;
 use rapidraw_lib::sync::proxy_support::{
-    develop_raw_image, gpu_adapter_probe, proxy_as_shot, proxy_decode_settings,
-    proxy_reported_dimensions, read_as_shot,
+    develop_raw_image, gpu_adapter_probe, proxy_as_shot, proxy_reported_dimensions, read_as_shot,
 };
 
 const HL: f32 = 2.5;
@@ -122,12 +120,12 @@ fn read(path: &Path) -> Vec<u8> {
 }
 
 /// Develop raw bytes to an interleaved linear RGB buffer (alpha dropped) plus
-/// dimensions. `fast` selects fast demosaic; `linear_mode` pins the proxy
-/// decode (empty string = the `(apply_ungamma=false, apply_calibration=true)`
-/// default arm).
-fn develop_rgb(bytes: &[u8], fast: bool, linear_mode: &str) -> (Vec<f32>, u32, u32) {
-    let img = develop_raw_image(bytes, fast, HL, linear_mode.to_string(), 0.0, 0.0, None)
-        .expect("develop_raw_image");
+/// dimensions. `fast` selects fast demosaic. (Upstream merge 2026-11-30: the
+/// `linear_raw_mode` pin is gone with upstream's setting; no denoise, no
+/// hot-pixel repair, as before.)
+fn develop_rgb(bytes: &[u8], fast: bool) -> (Vec<f32>, u32, u32) {
+    let (img, _capture) =
+        develop_raw_image(bytes, fast, HL, 0.0, false, None).expect("develop_raw_image");
     let (w, h) = (img.width(), img.height());
     let rgba = img.into_rgba32f().into_raw();
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
@@ -264,13 +262,13 @@ fn fidelity_core_delta_e_within_budget() {
 
         // A: full-res original develop base, downscaled (linear Lanczos3) to
         // proxy size with the SAME resampler the proxy uses.
-        let (a_full, aw, ah) = develop_rgb(&bytes, false, "");
+        let (a_full, aw, ah) = develop_rgb(&bytes, false);
         let out = proxy::generate_proxy(&bytes).expect("generate proxy");
         let proxy_long = out.proxy_width.max(out.proxy_height);
         let (a_ds, dw, dh) = proxy::lanczos3_downscale_linear(&a_full, aw, ah, proxy_long);
 
         // B: proxy develop base (LinearRaw branch, pinned decode).
-        let (b, bw, bh) = develop_rgb(&out.dng, false, "");
+        let (b, bw, bh) = develop_rgb(&out.dng, false);
 
         assert_eq!(
             (dw, dh),
@@ -428,13 +426,13 @@ fn clamp_limit_preserves_linear_headroom() {
 
         // Does the ORIGINAL genuinely carry above-nominal-white headroom?
         // (full develop, non-linear path, clamp_limit = safe_highlight_compression)
-        let (orig_full, _, _) = develop_rgb(&bytes, false, "");
+        let (orig_full, _, _) = develop_rgb(&bytes, false);
         let max_orig = orig_full.iter().cloned().fold(0.0f32, f32::max);
 
         // Proxy (LinearRaw) under FAST demosaic: `fast_demosaic && !is_linear`
         // is false for the LinearRaw branch, so the clamp fix leaves the
         // headroom intact. This is the exact code path the fix protects.
-        let (lin_fast, _, _) = develop_rgb(&out.dng, true, "");
+        let (lin_fast, _, _) = develop_rgb(&out.dng, true);
         let max_fast = lin_fast.iter().cloned().fold(0.0f32, f32::max);
 
         eprintln!(
@@ -454,7 +452,7 @@ fn clamp_limit_preserves_linear_headroom() {
 
         // Parity: a NON-linear original under fast demosaic still clamps to
         // 1.0 (upstream behavior, unchanged by the fix — clamp_limit = 1.0).
-        let (nonlin_fast, _, _) = develop_rgb(&bytes, true, "");
+        let (nonlin_fast, _, _) = develop_rgb(&bytes, true);
         let max_nl = nonlin_fast.iter().cloned().fold(0.0f32, f32::max);
         assert!(
             max_nl <= 1.0001,
@@ -479,7 +477,7 @@ fn wh_provenance_matches_develop() {
         let out = proxy::generate_proxy(&bytes).expect("generate proxy");
 
         // The hydrated-original load IS a develop of the original bytes.
-        let (_, ow, oh) = develop_rgb(&bytes, false, "");
+        let (_, ow, oh) = develop_rgb(&bytes, false);
         assert_eq!(
             (out.orig_width, out.orig_height),
             (ow, oh),
@@ -527,7 +525,7 @@ fn proxy_as_shot_matches_the_original() {
             "{fmt}: proxy-mode as-shot WB drifted: original {ow:?}, proxy {pw:?}"
         );
         eprintln!(
-            "{fmt}: highlight preservation {:+.2} EV, DNG baseline {:+.2} EV, \
+            "{fmt}: highlight preservation {:+.2} EV, DNG baseline {:?} EV, \
              WB {:.1} K / {:+.2} (proxy {:.1} K / {:+.2})",
             o.highlight_preservation,
             o.dng_baseline,
@@ -537,20 +535,6 @@ fn proxy_as_shot_matches_the_original() {
             pw.tint
         );
     }
-}
-
-/// The proxy decode pin neutralizes the user's `linear_raw_mode` (§4.1/§4.4).
-#[test]
-fn proxy_decode_settings_pins_linear_mode() {
-    let base = rapidraw_lib::sync::test_seams::AppSettings {
-        linear_raw_mode: "skip_calib".to_string(),
-        ..Default::default()
-    };
-    let pinned = proxy_decode_settings(&base);
-    assert!(
-        pinned.linear_raw_mode.is_empty(),
-        "proxy decode must pin linear_raw_mode to the (ungamma=false, calibrate=true) default arm"
-    );
 }
 
 /// The reported-dimensions invariant is purely the journal dims (no corpus).
@@ -576,7 +560,7 @@ fn shadow_push_banding_16bit_beats_8bit() {
     assert!(!samples.is_empty());
     let (_fmt, path) = &samples[0];
     let bytes = read(path);
-    let (base, _w, _h) = develop_rgb(&bytes, false, "");
+    let (base, _w, _h) = develop_rgb(&bytes, false);
 
     // Look at the darkest decile of the green channel (shadows), push +4 EV
     // (×16), and count distinct quantized levels under 16-bit vs 8-bit.
@@ -641,11 +625,11 @@ fn fidelity_gpu_confirmation_under_aggressive_settings() {
     let context = rapidraw_lib::sync::proxy_support::init_gpu_context_headless()
         .expect("headless GPU context");
 
-    let orig_img =
-        develop_raw_image(&bytes, false, HL, String::new(), 0.0, 0.0, None).expect("develop orig");
+    let (orig_img, _) =
+        develop_raw_image(&bytes, false, HL, 0.0, false, None).expect("develop orig");
     let out = proxy::generate_proxy(&bytes).expect("generate proxy");
-    let proxy_img = develop_raw_image(&out.dng, false, HL, String::new(), 0.0, 0.0, None)
-        .expect("develop proxy");
+    let (proxy_img, _) =
+        develop_raw_image(&out.dng, false, HL, 0.0, false, None).expect("develop proxy");
 
     let rendered_orig = rapidraw_lib::sync::proxy_support::render_adjustments_headless(
         &context,

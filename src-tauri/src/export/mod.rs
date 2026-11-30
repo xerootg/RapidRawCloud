@@ -1,7 +1,9 @@
 pub mod encode;
+pub mod gain_map;
 pub mod geometry;
 pub mod masks;
 pub mod original;
+pub mod records;
 pub mod settings;
 pub mod size_estimate;
 pub mod tasks;
@@ -13,8 +15,8 @@ use std::collections::HashMap;
 #[cfg(not(target_os = "android"))]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use image::{DynamicImage, ImageBuffer, Luma};
 use serde_json::Value;
@@ -27,14 +29,17 @@ use crate::app::settings::load_settings;
 use crate::app::state::AppState;
 use crate::decode::as_shot::as_shot;
 use crate::decode::formats::is_raw_file;
-use crate::decode::image_loader::prepare_base_image_cow;
+use crate::decode::image_loader::prepare_base_image;
 use crate::export::encode::{save_image_with_metadata, set_timestamps_from_exif};
 use crate::export::geometry::apply_export_geometry_and_watermark;
 use crate::export::masks::export_masks_for_image;
 use crate::export::original::{
     load_export_source_image, original_export_adjustments, original_output_path,
 };
-use crate::export::settings::{ExportAdjustmentsMode, ExportSettings, render_output_precision};
+use crate::export::records::ExportRecords;
+use crate::export::settings::{
+    ConflictAction, ExportAdjustmentsMode, ExportSettings, render_output_precision,
+};
 use crate::export::tasks::{
     ExportTaskGuard, ensure_export_not_cancelled, estimate_export_memory, finish_export_task,
     register_export_task,
@@ -50,7 +55,7 @@ use crate::render::adjustment_utils::hydrate_adjustments;
 use crate::render::gpu::context::{GpuContext, get_or_init_gpu_context};
 use crate::render::gpu::output::process_and_get_dynamic_image_with_precision;
 use crate::render::gpu::processor::{RenderOutputPrecision, RenderRequest};
-use crate::render::options::resolve_render_options_from_handle;
+use crate::render::options::RenderOptions;
 use crate::render::preview::cached_patched_image;
 use crate::render::source::{RenderSource, fit_to_gpu, source_id};
 use crate::render::uniforms::get_all_adjustments_from_json;
@@ -100,18 +105,12 @@ fn process_image_for_export_pipeline(
     state: &tauri::State<AppState>,
     is_raw: bool,
     debug_tag: &str,
-    app_handle: &tauri::AppHandle,
-    output_precision: RenderOutputPrecision,
-) -> Result<DynamicImage, String> {
+    renders: &[(RenderOptions, RenderOutputPrecision)],
+    image_id: u64,
+) -> Result<Vec<DynamicImage>, String> {
     let (fitted, fit_scale) = fit_to_gpu(context, base_image);
     let scale = fit_scale * base_scale;
-    let source = RenderSource::edited(
-        &fitted,
-        source_id("export", path, js_adjustments),
-        path,
-        js_adjustments,
-    )
-    .scaled(scale);
+    let source = RenderSource::edited(&fitted, image_id, path, js_adjustments).scaled(scale);
     let crop_offset = source.crop_offset();
     let (img_w, img_h) = source.size();
 
@@ -142,36 +141,45 @@ fn process_image_for_export_pipeline(
         })
         .collect();
 
-    let render = resolve_render_options_from_handle(app_handle, is_raw);
-    let mut all_adjustments =
-        get_all_adjustments_from_json(js_adjustments, is_raw, as_shot(path), render);
-    all_adjustments.global.show_clipping = 0;
-
     let lut_path = js_adjustments["lutPath"].as_str();
     let lut = lut_path.and_then(|p| get_or_load_lut(state, p).ok());
 
-    process_and_get_dynamic_image_with_precision(
-        context,
-        state,
-        &source,
-        RenderRequest {
-            adjustments: all_adjustments,
-            mask_bitmaps: &mask_bitmaps,
-            mask_cache_key: None,
-            lut,
-            roi: None,
-            hsl_probe: false,
-            motion_blur: crate::effects::motion_blur::MotionBlurs::new(
-                path,
-                js_adjustments,
-                (img_w, img_h),
-                crop_offset,
-                base_image.width().max(base_image.height()) as f32 * fit_scale,
-            ),
-        },
-        debug_tag,
-        output_precision,
-    )
+    renders
+        .iter()
+        .map(|(render, output_precision)| {
+            let mut all_adjustments =
+                get_all_adjustments_from_json(js_adjustments, is_raw, as_shot(path), *render);
+            all_adjustments.global.show_clipping = 0;
+
+            process_and_get_dynamic_image_with_precision(
+                context,
+                state,
+                &source,
+                RenderRequest {
+                    adjustments: all_adjustments,
+                    mask_bitmaps: &mask_bitmaps,
+                    mask_cache_key: None,
+                    lut: lut.clone(),
+                    roi: None,
+                    hsl_probe: false,
+                    motion_blur: crate::effects::motion_blur::MotionBlurs::new(
+                        path,
+                        js_adjustments,
+                        (img_w, img_h),
+                        crop_offset,
+                        base_image.width().max(base_image.height()) as f32 * fit_scale,
+                    ),
+                },
+                debug_tag,
+                *output_precision,
+            )
+        })
+        .collect()
+}
+
+struct ExportImage {
+    image: DynamicImage,
+    hdr: Option<DynamicImage>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,21 +194,125 @@ fn process_image_for_export(
     is_raw: bool,
     app_handle: &tauri::AppHandle,
     output_format: &str,
-) -> Result<DynamicImage, String> {
-    let processed_image = process_image_for_export_pipeline(
-        path,
-        base_image,
-        base_scale,
-        js_adjustments,
-        context,
-        state,
-        is_raw,
-        "process_image_for_export",
-        app_handle,
+) -> Result<ExportImage, String> {
+    let settings = load_settings(app_handle.clone()).unwrap_or_default();
+    let color_space = export_settings.color_space_for(output_format);
+    let mut renders = vec![(
+        export_settings.render_options(output_format, &settings, is_raw),
         render_output_precision(output_format, export_settings),
-    )?;
+    )];
+    renders.extend(
+        export_settings
+            .gain_map_render_options(output_format, &settings, is_raw)
+            .map(|options| (options, RenderOutputPrecision::Float)),
+    );
 
-    apply_export_geometry_and_watermark(processed_image, export_settings).map(|(image, _)| image)
+    let gains: Vec<_> = renders
+        .iter()
+        .map(|(options, _)| {
+            crate::decode::image_loader::gain_layer_for(path, &settings, options.headroom)
+        })
+        .collect();
+    let rendered = if gains.iter().all(Option::is_none) {
+        process_image_for_export_pipeline(
+            path,
+            base_image,
+            base_scale,
+            js_adjustments,
+            context,
+            state,
+            is_raw,
+            "process_image_for_export",
+            &renders,
+            source_id("export", path, js_adjustments),
+        )?
+    } else {
+        let mut rendered = Vec::with_capacity(renders.len());
+        for (render, gain) in renders.iter().zip(&gains) {
+            let gained = gain
+                .as_ref()
+                .and_then(|(layer, weight)| layer.apply(base_image, *weight));
+            rendered.extend(process_image_for_export_pipeline(
+                path,
+                gained.as_ref().unwrap_or(base_image),
+                base_scale,
+                js_adjustments,
+                context,
+                state,
+                is_raw,
+                "process_image_for_export",
+                std::slice::from_ref(render),
+                source_id("export", path, js_adjustments),
+            )?);
+        }
+        rendered
+    };
+    let mut images = rendered.into_iter().map(|image| {
+        apply_export_geometry_and_watermark(image, export_settings, color_space)
+            .map(|(image, _)| image)
+    });
+
+    Ok(ExportImage {
+        image: images.next().ok_or("Export produced no image")??,
+        hdr: images.next().transpose()?,
+    })
+}
+
+struct PathTurn {
+    turn: Arc<(Mutex<usize>, Condvar)>,
+    index: usize,
+}
+
+impl PathTurn {
+    fn lock_turn(&self) -> MutexGuard<'_, usize> {
+        let (lock, cvar) = &*self.turn;
+        cvar.wait_while(
+            lock.lock().unwrap_or_else(PoisonError::into_inner),
+            |current| *current != self.index,
+        )
+        .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait(&self) {
+        drop(self.lock_turn());
+    }
+}
+
+impl Drop for PathTurn {
+    fn drop(&mut self) {
+        *self.lock_turn() += 1;
+        self.turn.1.notify_all();
+    }
+}
+
+fn wait_for_ai_bases(
+    app_handle: &tauri::AppHandle,
+    path: &str,
+    base: &DynamicImage,
+    adjustments: &Value,
+    cancellation_token: &AtomicBool,
+) -> Result<(), String> {
+    let generate = || -> Result<bool, String> {
+        if crate::ai::denoise::is_enabled(adjustments)
+            && !crate::ai::denoise::generate_for_base(
+                app_handle,
+                path,
+                base,
+                crate::ai::denoise::DenoiseMethod::from_adjustments(adjustments),
+            )?
+        {
+            return Ok(false);
+        }
+        Ok(!crate::ai::upscale::is_enabled(adjustments)
+            || crate::ai::upscale::generate_for_base(app_handle, path, base, adjustments)?)
+    };
+    loop {
+        ensure_export_not_cancelled(cancellation_token)?;
+        if generate().map_err(|e| format!("Failed to generate AI results for export: {}", e))? {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -214,7 +326,7 @@ pub(crate) async fn export_images_impl(
     adjustments_mode: ExportAdjustmentsMode,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
-    completion_tx: Option<tokio::sync::oneshot::Sender<Result<(), usize>>>,
+    completion_tx: Option<tokio::sync::oneshot::Sender<Result<usize, usize>>>,
 ) -> Result<(), String> {
     let cancellation_token = register_export_task(&state.export_task_token)?;
     clear_watermark_cache();
@@ -241,6 +353,7 @@ pub(crate) async fn export_images_impl(
 
     let context = Arc::new(context);
     let progress_counter = Arc::new(AtomicUsize::new(0));
+    let skipped_counter = Arc::new(AtomicUsize::new(0));
 
     let available_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -281,42 +394,29 @@ pub(crate) async fn export_images_impl(
         let total_paths = paths.len();
         let settings = load_settings(app_handle.clone()).unwrap_or_default();
 
-        let mut base_path_counts: HashMap<String, usize> = HashMap::new();
-        let mut export_items = Vec::with_capacity(total_paths);
-
-        for (i, path_str) in paths.into_iter().enumerate() {
-            let (source_path, _) = parse_virtual_path(&path_str);
-            let source_str = source_path.to_string_lossy().to_string();
-            let count = base_path_counts.entry(source_str.clone()).or_insert(0);
-            *count += 1;
-
-            let mut explicit_vc = None;
-            if let Some(idx) = path_str.rfind("vc=") {
-                let id_str = path_str[idx + 3..].split('&').next().unwrap_or("");
-                if let Ok(id) = id_str.parse::<u32>() {
-                    explicit_vc = Some(id);
-                }
-            }
-            if explicit_vc.is_none() {
-                let lower = path_str.to_lowercase();
-                if let Some(idx) = lower.rfind("_vc") {
-                    let id_str: String = lower[idx + 3..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    if let Ok(id) = id_str.parse::<u32>() {
-                        explicit_vc = Some(id);
-                    }
-                }
-            }
-            export_items.push((i, path_str, *count, explicit_vc));
-        }
+        let mut copy_counts: HashMap<PathBuf, usize> = HashMap::new();
+        let export_items: Vec<_> = paths
+            .into_iter()
+            .enumerate()
+            .map(|(i, path_str)| {
+                let copy_number = path_str.contains("?vc=").then(|| {
+                    let count = copy_counts
+                        .entry(parse_virtual_path(&path_str).0)
+                        .or_default();
+                    *count += 1;
+                    *count
+                });
+                (i, path_str, copy_number)
+            })
+            .collect();
 
         let used_paths = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let path_turn = Arc::new((Mutex::new(0), Condvar::new()));
+        let export_records = Arc::new(ExportRecords::load(&app_handle));
         let semaphore = Arc::new(tokio::sync::Semaphore::new(num_threads));
         let mut join_handles = Vec::new();
 
-        for (global_index, image_path_str, appearance_count, explicit_vc) in export_items {
+        for (global_index, image_path_str, copy_number) in export_items {
             if cancellation_token.load(Ordering::SeqCst) {
                 break;
             }
@@ -329,6 +429,7 @@ pub(crate) async fn export_images_impl(
             let app_handle_clone = app_handle.clone();
             let context_clone = Arc::clone(&context);
             let progress_counter_clone = Arc::clone(&progress_counter);
+            let skipped_counter_clone = Arc::clone(&skipped_counter);
             let output_folder_path = output_folder_path.to_path_buf();
             let base_origin_folders = base_origin_folders.clone();
             let export_settings = export_settings.clone();
@@ -337,6 +438,11 @@ pub(crate) async fn export_images_impl(
             let cancellation_token_clone = Arc::clone(&cancellation_token);
             let adjustments_mode = adjustments_mode.clone();
             let used_paths_clone = Arc::clone(&used_paths);
+            let export_records = Arc::clone(&export_records);
+            let path_turn = PathTurn {
+                turn: Arc::clone(&path_turn),
+                index: global_index,
+            };
             let memory_budget = Arc::clone(&memory_budget);
 
             let handle = tokio::task::spawn_blocking(move || {
@@ -362,68 +468,13 @@ pub(crate) async fn export_images_impl(
                     ExportAdjustmentsMode::GlobalOverride(_) => false,
                 };
 
-                if !is_current_edit
-                    && matches!(adjustments_mode, ExportAdjustmentsMode::UseSidecars { .. })
-                {
-                    crate::ai::jobs::ensure_ready(&app_handle_clone, &image_path_str)
-                        .map_err(|e| format!("Failed to generate AI results for export: {}", e))?;
-                }
-
-                let sidecar = crate::metadata::sidecar::load_sidecar(&sidecar_path);
-                let export_xmp =
-                    crate::metadata::export_metadata::ExportXmp::from_metadata(&sidecar);
-
-                let mut js_adjustments = match &adjustments_mode {
-                    ExportAdjustmentsMode::UseSidecars {
-                        active_adjustments, ..
-                    } => {
-                        if is_current_edit {
-                            if let Some(adj) = active_adjustments {
-                                adj.clone()
-                            } else {
-                                develop_defaults::resolve(&sidecar.adjustments, &source_path)
-                                    .into_owned()
-                            }
-                        } else {
-                            develop_defaults::resolve(&sidecar.adjustments, &source_path)
-                                .into_owned()
-                        }
-                    }
-                    ExportAdjustmentsMode::GlobalOverride(adj) => {
-                        let mut adj = adj.clone();
-                        crate::ai::jobs::resolve_detached(
-                            &app_handle_clone,
-                            &image_path_str,
-                            &mut adj,
-                        )
-                        .map_err(|e| format!("Failed to generate AI results for export: {}", e))?;
-                        adj
-                    }
-                };
-
-                hydrate_adjustments(&state, &mut js_adjustments);
-                let is_raw = is_raw_file(&source_path_str);
-                let original_path = std::path::Path::new(&source_path_str);
-                let file_date = exif_processing::get_creation_date_from_path(original_path);
-
-                let filename_template = export_settings
-                    .filename_template
-                    .as_deref()
-                    .unwrap_or("{original_filename}_edited");
-
-                let mut new_stem = generate_filename_from_template(
-                    filename_template,
-                    original_path,
+                let new_stem = export_file_stem(
+                    export_settings.filename_template.as_deref(),
+                    &source_path,
                     global_index + 1,
                     total_paths,
-                    &file_date,
+                    copy_number,
                 );
-
-                if let Some(vc_id) = explicit_vc {
-                    new_stem = format!("{}_VC{:02}", new_stem, vc_id);
-                } else if appearance_count > 1 {
-                    new_stem = format!("{}_VC{:02}", new_stem, appearance_count - 1);
-                }
 
                 let new_filename = format!("{}.{}", new_stem, output_format);
 
@@ -479,22 +530,39 @@ pub(crate) async fn export_images_impl(
 
                 let extension = output_format.to_lowercase();
 
-                if !(is_explicit_file_path && total_paths == 1) {
+                let on_conflict = export_settings.on_conflict.unwrap_or(
+                    if is_explicit_file_path && total_paths == 1 {
+                        ConflictAction::Overwrite
+                    } else {
+                        ConflictAction::CreateUnique
+                    },
+                );
+                let export_original = export_settings.export_original.is_some();
+                path_turn.wait();
+                {
                     let mut used = used_paths_clone.lock().unwrap();
                     let parent_dir = output_path
                         .parent()
                         .unwrap_or(std::path::Path::new(""))
                         .to_path_buf();
+                    let stem = output_path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| new_stem.clone());
+                    let output_extension = output_path
+                        .extension()
+                        .map(|ext| ext.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| extension.clone());
                     let mut counter = 1;
-                    let export_original = export_settings.export_original.is_some();
-                    let is_taken = |path: &PathBuf| path.exists() || used.contains(path);
+                    let avoid_existing = on_conflict == ConflictAction::CreateUnique;
+                    let is_taken =
+                        |path: &PathBuf| used.contains(path) || (avoid_existing && path.exists());
 
                     while is_taken(&output_path)
                         || (export_original && is_taken(&original_output_path(&output_path)))
                     {
-                        let incremented_filename =
-                            format!("{}_{}.{}", new_stem, counter, extension);
-                        output_path = parent_dir.join(&incremented_filename);
+                        output_path =
+                            parent_dir.join(format!("{}_{}.{}", stem, counter, output_extension));
                         counter += 1;
                     }
                     if export_original {
@@ -502,6 +570,106 @@ pub(crate) async fn export_images_impl(
                     }
                     used.insert(output_path.clone());
                 }
+                drop(path_turn);
+                let outputs_exist = output_path.exists()
+                    && (!export_original || original_output_path(&output_path).exists());
+
+                let report_progress = || {
+                    if !cancellation_token_clone.load(Ordering::SeqCst) {
+                        let current_progress =
+                            progress_counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = app_handle_clone.emit(
+                            "batch-export-progress",
+                            serde_json::json!({
+                                "current": current_progress,
+                                "total": total_paths,
+                                "path": &image_path_str
+                            }),
+                        );
+                    }
+                };
+                let skip = || {
+                    skipped_counter_clone.fetch_add(1, Ordering::SeqCst);
+                    report_progress();
+                    ensure_export_not_cancelled(&cancellation_token_clone)
+                };
+                if on_conflict == ConflictAction::Skip && outputs_exist {
+                    return skip();
+                }
+
+                let is_raw = is_raw_file(&source_path_str);
+                let load_adjustments = || -> Result<_, String> {
+                    let sidecar = crate::metadata::sidecar::load_sidecar(&sidecar_path);
+                    let mut js_adjustments = match &adjustments_mode {
+                        ExportAdjustmentsMode::UseSidecars {
+                            active_adjustments, ..
+                        } => match active_adjustments.as_ref().filter(|_| is_current_edit) {
+                            Some(adj) => adj.clone(),
+                            None => develop_defaults::resolve(&sidecar.adjustments, &source_path)
+                                .into_owned(),
+                        },
+                        ExportAdjustmentsMode::GlobalOverride(adj) => {
+                            let mut adj = adj.clone();
+                            crate::ai::jobs::resolve_detached(
+                                &app_handle_clone,
+                                &image_path_str,
+                                &mut adj,
+                            )
+                            .map_err(|e| {
+                                format!("Failed to generate AI results for export: {}", e)
+                            })?;
+                            adj
+                        }
+                    };
+                    hydrate_adjustments(&state, &mut js_adjustments);
+                    let fingerprint =
+                        (on_conflict == ConflictAction::OverwriteIfChanged).then(|| {
+                            export_records.fingerprint(
+                                &source_path,
+                                &js_adjustments,
+                                &output_format,
+                                &export_settings,
+                                &settings,
+                                is_raw,
+                            )
+                        });
+                    Ok((sidecar, js_adjustments, fingerprint))
+                };
+
+                let is_unchanged = |fingerprint: &Option<String>| {
+                    outputs_exist
+                        && fingerprint.as_ref().is_some_and(|fingerprint| {
+                            export_records.is_current(&output_path, fingerprint)
+                        })
+                };
+
+                let mut loaded = None;
+                if outputs_exist && on_conflict == ConflictAction::OverwriteIfChanged {
+                    let prepared = load_adjustments()?;
+                    if is_unchanged(&prepared.2) {
+                        return skip();
+                    }
+                    loaded = Some(prepared);
+                }
+
+                if !is_current_edit
+                    && matches!(adjustments_mode, ExportAdjustmentsMode::UseSidecars { .. })
+                {
+                    crate::ai::jobs::ensure_ready(&app_handle_clone, &image_path_str)
+                        .map_err(|e| format!("Failed to generate AI results for export: {}", e))?;
+                    loaded = None;
+                }
+
+                let (sidecar, js_adjustments, fingerprint) = match loaded {
+                    Some(prepared) => prepared,
+                    None => load_adjustments()?,
+                };
+                if is_unchanged(&fingerprint) {
+                    return skip();
+                }
+
+                let export_xmp =
+                    crate::metadata::export_metadata::ExportXmp::from_metadata(&sidecar);
 
                 let result: Result<(), String> = (|| {
                     if extension == "cube" {
@@ -560,6 +728,7 @@ pub(crate) async fn export_images_impl(
                         loaded_image
                             .as_ref()
                             .map(|loaded| (loaded.image.width(), loaded.image.height())),
+                        crate::export::geometry::upscale_factor(&js_adjustments),
                         js_adjustments["masks"].as_array().map_or(0, |m| m.len()),
                         &output_format,
                         export_settings.jpeg_quality,
@@ -576,10 +745,6 @@ pub(crate) async fn export_images_impl(
                         return Err("Export cancelled".to_string());
                     };
 
-                    let cached_patched = loaded_image.as_ref().and_then(|loaded_image| {
-                        cached_patched_image(&state, &loaded_image.image, &js_adjustments)
-                    });
-
                     let (source_image, source_image_path) = match &loaded_image {
                         Some(loaded_image) => {
                             (Arc::clone(&loaded_image.image), loaded_image.path.as_str())
@@ -589,8 +754,21 @@ pub(crate) async fn export_images_impl(
                             source_path_str.as_str(),
                         ),
                     };
+                    if is_current_edit {
+                        wait_for_ai_bases(
+                            &app_handle_clone,
+                            &image_path_str,
+                            &source_image,
+                            &js_adjustments,
+                            &cancellation_token_clone,
+                        )?;
+                    }
+
+                    let cached_patched = loaded_image.as_ref().and_then(|loaded_image| {
+                        cached_patched_image(&state, &loaded_image.image, &js_adjustments)
+                    });
                     let prepare_base = |adjustments: &Value| -> Result<Arc<DynamicImage>, String> {
-                        match prepare_base_image_cow(&source_image, source_image_path, adjustments)
+                        match prepare_base_image(&source_image, source_image_path, adjustments)
                             .map_err(|e| format!("Failed to composite AI patches: {}", e))?
                         {
                             Cow::Owned(prepared) => Ok(Arc::new(prepared)),
@@ -647,7 +825,8 @@ pub(crate) async fn export_images_impl(
                     }
                     ensure_export_not_cancelled(&cancellation_token_clone)?;
                     save_image_with_metadata(
-                        &final_image,
+                        &final_image.image,
+                        final_image.hdr.as_ref(),
                         &output_path,
                         &source_path_str,
                         &export_xmp,
@@ -679,7 +858,8 @@ pub(crate) async fn export_images_impl(
                         ensure_export_not_cancelled(&cancellation_token_clone)?;
                         let original_path = original_output_path(&output_path);
                         save_image_with_metadata(
-                            &original_image,
+                            &original_image.image,
+                            original_image.hdr.as_ref(),
                             &original_path,
                             &source_path_str,
                             &export_xmp,
@@ -717,18 +897,13 @@ pub(crate) async fn export_images_impl(
                     )
                 })();
 
-                if !cancellation_token_clone.load(Ordering::SeqCst) {
-                    let current_progress =
-                        progress_counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _ = app_handle_clone.emit(
-                        "batch-export-progress",
-                        serde_json::json!({
-                            "current": current_progress,
-                            "total": total_paths,
-                            "path": &image_path_str
-                        }),
-                    );
+                if result.is_ok() {
+                    match fingerprint {
+                        Some(fingerprint) => export_records.record(&output_path, fingerprint),
+                        None => export_records.forget(&output_path),
+                    }
                 }
+                report_progress();
 
                 drop(permit);
                 if cancellation_token_clone.load(Ordering::SeqCst) {
@@ -749,8 +924,12 @@ pub(crate) async fn export_images_impl(
             }
         }
 
+        let records = Arc::clone(&export_records);
+        let _ = tokio::task::spawn_blocking(move || records.save()).await;
+
         let errors: Vec<String> = results.into_iter().filter_map(Result::err).collect();
         let error_count = errors.len();
+        let skipped_count = skipped_counter.load(Ordering::SeqCst);
         let export_state = app_handle.state::<AppState>();
         let finalized = finish_export_task(
             &export_state.export_task_token,
@@ -779,7 +958,13 @@ pub(crate) async fn export_images_impl(
                         "batch-export-progress",
                         serde_json::json!({ "current": total_paths, "total": total_paths, "path": "" }),
                     );
-                    let _ = app_handle.emit("export-complete", ());
+                    let _ = app_handle.emit(
+                        "export-complete",
+                        serde_json::json!({
+                            "exported": total_paths.saturating_sub(skipped_count),
+                            "skipped": skipped_count,
+                        }),
+                    );
                 }
             },
         );
@@ -792,7 +977,7 @@ pub(crate) async fn export_images_impl(
             if error_count > 0 {
                 let _ = tx.send(Err(error_count));
             } else {
-                let _ = tx.send(Ok(()));
+                let _ = tx.send(Ok(skipped_count));
             }
         }
     });
@@ -811,7 +996,7 @@ pub(crate) async fn export_images_and_wait(
     adjustments_mode: ExportAdjustmentsMode,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     export_images_impl(
         paths,
@@ -828,10 +1013,43 @@ pub(crate) async fn export_images_and_wait(
     .await?;
 
     match rx.await {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(skipped)) => Ok(skipped),
         Ok(Err(errors)) => Err(format!("Export completed with {} errors.", errors)),
         Err(_) => Err("Export task panicked or was cancelled.".to_string()),
     }
+}
+
+fn export_file_stem(
+    filename_template: Option<&str>,
+    source_path: &std::path::Path,
+    sequence: usize,
+    total: usize,
+    copy_number: Option<usize>,
+) -> String {
+    let file_date = exif_processing::get_creation_date_from_path(source_path);
+    let stem = generate_filename_from_template(
+        filename_template.unwrap_or("{original_filename}_edited"),
+        source_path,
+        sequence,
+        total,
+        &file_date,
+    );
+    match copy_number {
+        Some(copy_number) => format!("{}_VC{:02}", stem, copy_number),
+        None => stem,
+    }
+}
+
+#[tauri::command]
+pub async fn resolve_export_file_stem(path: String, filename_template: Option<String>) -> String {
+    let (source_path, _) = parse_virtual_path(&path);
+    export_file_stem(
+        filename_template.as_deref(),
+        &source_path,
+        1,
+        1,
+        path.contains("?vc=").then_some(1),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -913,6 +1131,9 @@ pub async fn run_headless_export(
     let export_settings = ExportSettings {
         jpeg_quality: session.quality,
         tiff_bit_depth: session.tiff_bit_depth,
+        color_space: session.color_space,
+        hdr: session.hdr,
+        hdr_headroom: session.hdr_headroom,
         resize: None,
         border: None,
         pad: None,
@@ -926,6 +1147,7 @@ pub async fn run_headless_export(
         destination_type: None,
         subfolder: None,
         dpi: None,
+        on_conflict: session.on_conflict,
         export_original: session.export_original,
     };
 
@@ -951,7 +1173,8 @@ pub async fn run_headless_export(
         }
     };
 
-    export_images_and_wait(
+    let total = paths.len();
+    let skipped = export_images_and_wait(
         paths,
         session.output,
         is_explicit_file_path,
@@ -962,7 +1185,15 @@ pub async fn run_headless_export(
         state.clone(),
         app_handle.clone(),
     )
-    .await
+    .await?;
+    if skipped > 0 {
+        cli_println!(
+            "Skipped {} of {} images because their output files already exist.",
+            skipped,
+            total
+        );
+    }
+    Ok(())
 }
 
 fn relative_dir_is_safe(rel_dir: &Path) -> bool {

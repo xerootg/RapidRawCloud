@@ -19,9 +19,8 @@
 //! This module is **feature-independent** inside `rrcloud-core`: both the
 //! importing client (via the app) and the headless worker (P4) call it. It
 //! is built directly against the pinned rawler
-//! (`CyberTimon/RapidRAW-DngLab` @ `934af4b`) — no rawler fork or port.
+//! (`dnglab/dnglab` @ `e3f7cde`, see `Cargo.toml`) — no rawler fork or port.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::io::Cursor;
 
@@ -29,11 +28,12 @@ use image::codecs::jpeg::JpegEncoder;
 use image::DynamicImage;
 use rawler::decoders::{Orientation, RawDecodeParams};
 use rawler::dng::writer::DngWriter;
-use rawler::dng::{CropMode, DngCompression, DngPhotometricConversion, DNG_VERSION_V1_6};
+use rawler::dng::{
+    CompressionParams, CropMode, DngCompression, DngPhotometricConversion, DNG_VERSION_V1_6,
+};
 use rawler::formats::tiff::reader::{GenericTiffReader, TiffReader};
 use rawler::formats::tiff::Value;
-use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
-use rawler::imgop::xyz::{FlatColorMatrix, Illuminant};
+use rawler::imgop::develop::{ProcessingStep, RawDevelop};
 use rawler::pixarray::PixU16;
 use rawler::rawimage::{BlackLevel, RawImage, RawPhotometricInterpretation, WhiteLevel};
 use rawler::rawsource::RawSource;
@@ -68,7 +68,9 @@ pub const THUMB_JPEG_QUALITY: u8 = 75;
 /// cameras or formats) or a new input path in [`generate_proxy_with`]. The
 /// worker's derivation ledger (§6) keys its "cannot be previewed" verdicts
 /// to this value, so a bump makes every such original get one fresh attempt.
-pub const PROXY_GENERATOR_EPOCH: u32 = 1;
+/// History: 1 = `CyberTimon/RapidRAW-DngLab` @ b1d102a; 2 = `dnglab/dnglab`
+/// @ e3f7cde (upstream merge 2026-11-30).
+pub const PROXY_GENERATOR_EPOCH: u32 = 2;
 /// DNG `Software` tag marking a RapidRawCloud smart preview. The load path
 /// pins `(apply_ungamma = false, apply_calibration = true)` for proxies
 /// carrying exactly this tag (§4.1 / §4.4).
@@ -229,8 +231,15 @@ pub fn generate_proxy_with(
     let as_shot_exposure = AsShotExposure::from_original(decoder.as_ref(), raw_bytes, &raw_image);
 
     // The original decode facts the proxy must carry verbatim (§4.2 step 7).
+    // rawler 0.8 keeps the color matrices in DNG-shaped camera profiles (one
+    // per `ColorMatrix1..3` slot set, plus the per-unit `CameraCalibration`),
+    // which its writer emits as-is, so the proxy carries the original's
+    // profiles rather than a selection of matrices.
     let orig_wb = raw_image.wb_coeffs;
-    let orig_color_matrix = raw_image.color_matrix.clone();
+    let orig_profiles = raw_image.camera_profiles.clone();
+    let orig_calibration = raw_image.camera_calibration.clone();
+    let orig_analog_balance = raw_image.analog_balance.clone();
+    let orig_as_shot_profile_name = raw_image.as_shot_profile_name.clone();
     let orig_camera = raw_image.camera.clone();
 
     // Original displayed dimensions come from the develop, after orientation
@@ -239,7 +248,7 @@ pub fn generate_proxy_with(
     let orientation = metadata
         .exif
         .orientation
-        .map(Orientation::from_u16)
+        .and_then(Orientation::from_u16)
         .unwrap_or(Orientation::Normal);
 
     // Levels captured BEFORE the `u32::MAX` trick, exactly as
@@ -263,7 +272,7 @@ pub fn generate_proxy_with(
     // (cheap); fall back to a full default develop.
     let display_image = decoder.full_image(&source, &rd).ok().flatten().or_else(|| {
         RawDevelop::default()
-            .develop_intermediate(&raw_image)
+            .develop_image(raw_image.clone())
             .ok()
             .and_then(|i| i.to_dynamic_image())
     });
@@ -274,20 +283,18 @@ pub fn generate_proxy_with(
     }
 
     // 3. Develop to camera-space RGB: Rescale + Demosaic + the crops, but NO
-    //    WhiteBalance, NO Calibrate, NO SRgb (FujiRotate does not exist in this
-    //    rawler rev; the Fuji crop is handled by CropActiveArea/CropDefault).
-    let mut developer = RawDevelop::default();
-    developer.steps.retain(|&step| {
-        matches!(
-            step,
-            ProcessingStep::Rescale
-                | ProcessingStep::Demosaic
-                | ProcessingStep::CropActiveArea
-                | ProcessingStep::CropDefault
-        )
-    });
+    //    WhiteBalance, NO Calibrate, NO SRgb and NO FujiRotate (the app's own
+    //    decode does not rotate X-Trans either; the Fuji crop is handled by
+    //    CropActiveArea/CropDefault). `develop_image` consumes the RawImage;
+    //    everything the proxy needs from it was captured above.
+    let developer = RawDevelop::new_with(&[
+        ProcessingStep::Rescale,
+        ProcessingStep::Demosaic,
+        ProcessingStep::CropActiveArea,
+        ProcessingStep::CropDefault,
+    ]);
     let intermediate = developer
-        .develop_intermediate(&raw_image)
+        .develop_image(raw_image)
         .map_err(|e| ProxyError::Develop(e.to_string()))?;
 
     let dim = intermediate.dim();
@@ -303,11 +310,12 @@ pub fn generate_proxy_with(
     //    stored 0.5 back to nominal white = 1.0.
     let denom = (orig_white - orig_black).max(1.0);
     let rescale_gen = 0.5 * (u32::MAX as f32 - orig_black) / denom;
-    let cam_rgb: Vec<f32> = match intermediate {
-        Intermediate::ThreeColor(px) => {
-            let mut out = vec![0.0f32; px.data.len() * 3];
+    let pixels = (cam_w as usize) * (cam_h as usize);
+    let cam_rgb: Vec<f32> = match intermediate.channels {
+        3 => {
+            let mut out = vec![0.0f32; pixels * 3];
             out.par_chunks_exact_mut(3)
-                .zip(px.data.par_iter())
+                .zip(intermediate.data.par_chunks_exact(3))
                 .for_each(|(dst, p)| {
                     for c in 0..3 {
                         dst[c] = (p[c].max(0.0) * rescale_gen).clamp(0.0, 1.0);
@@ -315,10 +323,10 @@ pub fn generate_proxy_with(
                 });
             out
         }
-        Intermediate::Monochrome(px) => {
-            let mut out = vec![0.0f32; px.data.len() * 3];
+        1 => {
+            let mut out = vec![0.0f32; pixels * 3];
             out.par_chunks_exact_mut(3)
-                .zip(px.data.par_iter())
+                .zip(intermediate.data.par_iter())
                 .for_each(|(dst, &v)| {
                     let x = (v.max(0.0) * rescale_gen).clamp(0.0, 1.0);
                     dst[0] = x;
@@ -327,10 +335,10 @@ pub fn generate_proxy_with(
                 });
             out
         }
-        Intermediate::FourColor(_) => {
-            return Err(ProxyError::Unsupported(
-                "4-color (CMYG) sensors are not supported by the proxy pipeline".into(),
-            ));
+        channels => {
+            return Err(ProxyError::Unsupported(format!(
+                "{channels}-channel (e.g. CMYG) sensors are not supported by the proxy pipeline"
+            )));
         }
     };
 
@@ -379,7 +387,10 @@ pub fn generate_proxy_with(
         1,
         3,
     );
-    proxy_raw.color_matrix = orig_color_matrix;
+    proxy_raw.camera_profiles = orig_profiles;
+    proxy_raw.camera_calibration = orig_calibration;
+    proxy_raw.analog_balance = orig_analog_balance;
+    proxy_raw.as_shot_profile_name = orig_as_shot_profile_name;
     proxy_raw.active_area = None;
     proxy_raw.crop_area = None;
     proxy_raw.blackareas = Vec::new();
@@ -452,7 +463,9 @@ fn write_proxy_dng(
     {
         let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_6)
             .map_err(|e| ProxyError::Write(e.to_string()))?;
-        let predictor = 1u8;
+        // LJPEG-92 predictor 1 (the writer's default), as before rawler 0.8
+        // took the parameters as a struct.
+        let compression = CompressionParams::default();
         {
             let mut raw = dng.subframe(0);
             raw.raw_image(
@@ -460,7 +473,7 @@ fn write_proxy_dng(
                 CropMode::None,
                 DngCompression::Lossless,
                 DngPhotometricConversion::Original,
-                predictor,
+                &compression,
             )
             .map_err(|e| ProxyError::Write(e.to_string()))?;
             raw.finalize()
@@ -468,7 +481,7 @@ fn write_proxy_dng(
         }
         if let Some(img) = preview {
             let mut pv = dng.subframe(1);
-            pv.preview(img, 0.75)
+            pv.preview(img, 0.75, None)
                 .map_err(|e| ProxyError::Write(e.to_string()))?;
             pv.finalize()
                 .map_err(|e| ProxyError::Write(e.to_string()))?;
@@ -661,9 +674,9 @@ pub struct DecodedMatrices {
     /// `AsShotNeutral` → `wb_coeffs` (4 entries; index 3 is 0 or NaN-free
     /// padding depending on cpp).
     pub wb_coeffs: [f32; 4],
-    /// The `color_matrix` map as `(illuminant_debug, flat_matrix)` pairs,
-    /// sorted by illuminant for a stable compare. `flat_matrix` is the
-    /// row-major `FlatColorMatrix` values.
+    /// The as-shot camera profile's `ColorMatrix1..3` as `(illuminant_debug,
+    /// flat_matrix)` pairs in slot order. `flat_matrix` is the row-major
+    /// `FlatMatrix` values.
     pub color_matrix: Vec<(String, Vec<f32>)>,
     /// `whitelevel` entries as decoded (pre the `u32::MAX` trick).
     pub white_level: Vec<u32>,
@@ -708,27 +721,27 @@ pub fn decode_matrices(raw_bytes: &[u8]) -> Result<DecodedMatrices, ProxyError> 
         w
     };
 
-    let color_matrix: Vec<(String, Vec<f32>)> = if is_proxy {
-        let mut v: Vec<(String, Vec<f32>)> = raw
-            .color_matrix
-            .iter()
-            .map(|(illu, m)| (format!("{illu:?}"), m.clone()))
-            .collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
-        v
-    } else {
-        let mut v: Vec<(String, Vec<f32>)> = select_writer_matrices(&raw.color_matrix)
-            .into_iter()
-            .map(|(illu, m)| {
-                (
-                    format!("{illu:?}"),
-                    m.iter().map(|&c| requantize_color_matrix(c)).collect(),
-                )
-            })
-            .collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
-        v
-    };
+    // The as-shot camera profile's calibration slots, in slot order
+    // (`ColorMatrix1..3`). The proxy carries the original's profiles verbatim,
+    // so both sides enumerate the same slots.
+    let slots = raw
+        .as_shot_camera_profile()
+        .map(|profile| profile.unpack(Some(&raw.camera_calibration)))
+        .unwrap_or_default();
+    let color_matrix: Vec<(String, Vec<f32>)> = slots
+        .iter()
+        .map(|slot| {
+            let matrix = if is_proxy {
+                slot.color_matrix.clone()
+            } else {
+                slot.color_matrix
+                    .iter()
+                    .map(|&c| requantize_color_matrix(c))
+                    .collect()
+            };
+            (format!("{:?}", slot.illuminant), matrix)
+        })
+        .collect();
 
     Ok(DecodedMatrices {
         wb_coeffs,
@@ -754,42 +767,12 @@ fn requantize_as_shot(w: f32) -> f32 {
     1.0 / (n as f32 / AS_SHOT_DENOM)
 }
 
-/// The DNG writer's `ColorMatrix` round-trip applied to one matrix entry:
-/// `SRational::new((c * 10000) as i32, 10000)` stored, read back as `n / 10000`.
+/// The DNG writer's `ColorMatrix` round-trip applied to one matrix entry
+/// (rawler `camera_profile_tags::srationals`): `SRational::new((c * 10000)
+/// .round() as i32, 10000)` stored, read back as `n / 10000`.
 #[inline]
 fn requantize_color_matrix(c: f32) -> f32 {
-    ((c * COLOR_MATRIX_DENOM) as i32) as f32 / COLOR_MATRIX_DENOM
-}
-
-/// Replicate the rawler writer's matrix selection (`write_rawimage`): slot 1 is
-/// the `A` illuminant when present (else the lowest-keyed matrix), slot 2 is
-/// `D65` then `D50`. This is exactly the (at most two) matrices a generated
-/// proxy carries, so an original's reported set matches the proxy's on
-/// read-back (§4.1/E4b). Deterministic — the writer's `keys().next()` fallback
-/// is only reached for a >1-matrix set with no `A`, which the golden corpus
-/// never hits; the lowest-keyed choice keeps this stable regardless.
-fn select_writer_matrices(
-    map: &HashMap<Illuminant, FlatColorMatrix>,
-) -> Vec<(Illuminant, FlatColorMatrix)> {
-    let mut avail = map.clone();
-    let mut out = Vec::new();
-    if avail.is_empty() {
-        return out;
-    }
-    let first = if avail.contains_key(&Illuminant::A) {
-        Illuminant::A
-    } else {
-        *avail.keys().min().expect("non-empty map has a min key")
-    };
-    if let Some(m) = avail.remove(&first) {
-        out.push((first, m));
-    }
-    if let Some(m) = avail.remove(&Illuminant::D65) {
-        out.push((Illuminant::D65, m));
-    } else if let Some(m) = avail.remove(&Illuminant::D50) {
-        out.push((Illuminant::D50, m));
-    }
-    out
+    (c * COLOR_MATRIX_DENOM).round() / COLOR_MATRIX_DENOM
 }
 
 /// Read a DNG's TIFF `Software` (tag 305) string, if present. Used by the
@@ -879,7 +862,7 @@ mod tests {
     fn as_shot_exposure_round_trips_through_the_dng_writer() {
         let exposure = AsShotExposure {
             scene_referred: true,
-            dng_baseline: 0.5,
+            dng_baseline: Some(0.5),
             highlight_preservation: 0.66,
         };
         let dng = synthetic_proxy_dng(&exposure);
@@ -893,7 +876,7 @@ mod tests {
     fn foreign_private_data_or_garbage_yields_no_as_shot_exposure() {
         let exposure = AsShotExposure {
             scene_referred: true,
-            dng_baseline: 0.0,
+            dng_baseline: None,
             highlight_preservation: 1.0,
         };
         let mut dng = synthetic_proxy_dng(&exposure);

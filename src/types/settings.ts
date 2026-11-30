@@ -4,6 +4,7 @@ import type { ExportPreset } from './export';
 import type { FilterCriteria, SortCriteria, SortDirection } from './library';
 import type { SyncSettings } from './sync';
 import type { CollapsibleSectionsState, Panel, PanelRegion, UiVisibility } from './ui';
+import type { MediaPoolView, VideoExportSettings } from './video';
 
 export enum ExifOverlay {
   Off = 'off',
@@ -43,6 +44,12 @@ export interface WorkspaceState {
   panelLayout: Record<PanelRegion, Panel[]>;
   activePanels: Record<PanelRegion, Panel | null>;
   panelSwitcherPlacement: Record<PanelRegion, 'left' | 'right' | 'top' | 'bottom'>;
+  filmstripColumns: number;
+  filmstripShowFileInfo: boolean;
+  timelineHeight?: number;
+  timelineCollapsed?: boolean;
+  viewerWidth?: number | null;
+  portraitSplit?: number;
 }
 
 export interface CustomAspectRatio {
@@ -95,6 +102,7 @@ export interface AppSettings {
   aiMapsCacheLimitGb?: number;
   aiUpscaleCacheLimitGb?: number;
   thumbnailCacheLimitGb?: number;
+  videoCacheLimitGb?: number;
   aiConnectorAddress?: string;
   aiGpuAcceleration?: boolean;
   aiProvider?: string;
@@ -126,6 +134,7 @@ export interface AppSettings {
   uiVisibility?: UiVisibility;
   rawHighlightCompression?: number;
   processingBackend?: string;
+  rawDecoding?: string;
   linuxGpuOptimization?: boolean;
   exportPresets?: ExportPreset[];
   myLenses?: any;
@@ -134,7 +143,7 @@ export interface AppSettings {
   adjustmentLayout?: AdjustmentLayout;
   enableFolderImageCounts?: boolean;
   displayEditIcon?: boolean;
-  linearRawMode?: string;
+  removeHotPixels?: boolean;
   enableXmpSync?: boolean;
   createXmpIfMissing?: boolean;
   isWaveformVisible?: boolean;
@@ -152,6 +161,11 @@ export interface AppSettings {
   enableBaselineExposure?: boolean;
   baselineExposure?: number;
   compensateHighlightPreservation?: boolean;
+  hdrDisplay?: boolean;
+  gainMapMode?: 'auto' | 'never';
+  displayColorMode?: 'auto' | 'off' | 'custom';
+  displayIccProfile?: string | null;
+  wideGamutPreview?: boolean;
   tonemapperOverrideEnabled?: boolean;
   defaultRawTonemapper?: string;
   defaultNonRawTonemapper?: string;
@@ -177,6 +191,11 @@ export interface AppSettings {
   workspace?: WorkspaceState;
   // Cloud sync settings (ARCHITECTURE.md §3.6). Credentials are never here.
   sync?: SyncSettings;
+  videoWorkspace?: WorkspaceState;
+  videoPortraitWorkspace?: WorkspaceState;
+  videoLayout?: 'landscape' | 'portrait';
+  videoExport?: VideoExportSettings;
+  videoMediaPool?: Partial<MediaPoolView>;
   immich?: ImmichSettings;
 }
 
@@ -192,10 +211,22 @@ export enum LibraryDisplayMode {
 }
 
 export enum ThumbnailSize {
+  ExtraLarge = 'extraLarge',
   Large = 'large',
   Medium = 'medium',
+  SmallMedium = 'smallMedium',
   Small = 'small',
+  ExtraSmall = 'extraSmall',
 }
+
+export const THUMBNAIL_SIZE_STEPS: Array<{ id: ThumbnailSize; size: number }> = [
+  { id: ThumbnailSize.ExtraSmall, size: 120 },
+  { id: ThumbnailSize.Small, size: 160 },
+  { id: ThumbnailSize.SmallMedium, size: 200 },
+  { id: ThumbnailSize.Medium, size: 240 },
+  { id: ThumbnailSize.Large, size: 320 },
+  { id: ThumbnailSize.ExtraLarge, size: 400 },
+];
 
 export interface AdjustmentLayout {
   collapsedTools?: string[];
