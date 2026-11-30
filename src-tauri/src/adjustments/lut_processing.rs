@@ -858,12 +858,15 @@ pub fn remove_lut(app_handle: AppHandle, path: String) -> Result<Vec<LutEntry>, 
     } else {
         return Err("LUT file not found".to_string());
     }
-    let state = app_handle.state::<AppState>();
-    for cache in [&state.lut_cache, &state.swatch_lut_cache] {
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&path);
+    // `try_state`: the fork's command-level harness (`remove_lut_traversal_tests`) runs this
+    // without a managed `AppState`; the app always has one, so this is behaviour-neutral.
+    if let Some(state) = app_handle.try_state::<AppState>() {
+        for cache in [&state.lut_cache, &state.swatch_lut_cache] {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&path);
+        }
     }
 
     list_luts(app_handle)

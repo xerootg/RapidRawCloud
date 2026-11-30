@@ -1996,7 +1996,9 @@ mod proxy_patch_tests {
     }
 
     /// A fully-opaque solid-red cropped patch at ORIGINAL offset (ox, oy) of
-    /// size (pw, ph). `isSrgbEncoded=false` so red decodes to linear (1,0,0).
+    /// size (pw, ph). Working-space primaries + `isSrgbEncoded=false` so red
+    /// is taken verbatim as linear (1,0,0) (upstream converts sRGB patches
+    /// into the working space otherwise).
     fn cropped_red_patch(ox: u32, oy: u32, pw: u32, ph: u32) -> Value {
         serde_json::json!({
             "aiPatches": [{
@@ -2006,6 +2008,7 @@ mod proxy_patch_tests {
                     "offsetY": oy,
                     "width": pw,
                     "height": ph,
+                    "primaries": PATCH_PRIMARIES,
                     "isSrgbEncoded": false,
                     "color": png_b64_rgb(pw, ph, [255, 0, 0]),
                     "mask": png_b64_mask(pw, ph, 255),
