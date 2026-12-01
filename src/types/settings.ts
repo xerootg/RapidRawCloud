@@ -4,7 +4,7 @@ import type { ExportPreset } from './export';
 import type { FilterCriteria, SortCriteria, SortDirection } from './library';
 import type { SyncSettings } from './sync';
 import type { CollapsibleSectionsState, Panel, PanelRegion, UiVisibility } from './ui';
-import type { MediaPoolView, VideoExportSettings } from './video';
+import type { CustomVideoExportPreset, MediaPoolView, SavedVideoExport } from './video';
 
 export enum ExifOverlay {
   Off = 'off',
@@ -194,7 +194,8 @@ export interface AppSettings {
   videoWorkspace?: WorkspaceState;
   videoPortraitWorkspace?: WorkspaceState;
   videoLayout?: 'landscape' | 'portrait';
-  videoExport?: VideoExportSettings;
+  videoExport?: Partial<SavedVideoExport>;
+  videoExportPresets?: Array<CustomVideoExportPreset>;
   videoMediaPool?: Partial<MediaPoolView>;
   immich?: ImmichSettings;
 }
