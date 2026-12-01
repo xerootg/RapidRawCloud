@@ -44,5 +44,17 @@
             android:name="com.plugin.rrcloud.SyncForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- "Share diagnostics" (RrcloudPlugin.shareFile): read-only, one-shot
+             grants for the redacted bundle under cacheDir/rrcloud-diagnostics/. -->
+        <provider
+            android:name="com.plugin.rrcloud.DiagnosticsFileProvider"
+            android:authorities="${applicationId}.rrcloud.diagnostics"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/rrcloud_diagnostics_paths" />
+        </provider>
     </application>
 </manifest>

@@ -938,6 +938,8 @@ pub fn run() {
             sync::commands::sync_retire_device,
             #[cfg(feature = "sync")]
             sync::commands::sync_verify_library,
+            #[cfg(feature = "sync")]
+            sync::diagnostics::sync_diagnostics_share,
             sync::cull::cull_apply,
             sync::cull::cull_preview,
             integrations::immich::commands::immich_get_api_key,
