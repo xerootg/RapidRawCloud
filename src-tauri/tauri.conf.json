@@ -1,12 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "identifier": "io.github.CyberTimon.RapidRAW",
-  "plugins": {
-    "deep-link": {
-      "mobile": [{ "scheme": ["rapidraw"], "host": "auth-callback" }],
-      "desktop": { "schemes": ["rapidraw"] }
-    }
-  },
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -29,6 +23,7 @@
     ],
     "security": {
       "csp": null,
+      "capabilities": ["default", "desktop-cloud", "viewer"],
       "assetProtocol": {
         "enable": true,
         "scope": ["$APPCACHE/thumbnails/*"]
@@ -236,5 +231,5 @@
       }
     }
   },
-  "version": "1.7.1"
+  "version": "1.7.2"
 }

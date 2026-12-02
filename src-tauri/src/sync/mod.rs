@@ -36,6 +36,7 @@ pub mod hooks;
 pub mod manager;
 #[cfg(feature = "sync")]
 pub mod pairing;
+pub mod wgsl_textures;
 
 pub use credentials::{CredentialStore, Credentials, FileCredentialStore};
 
@@ -77,9 +78,7 @@ pub use crate::library::{
 /// `ProxyHandle` type only.
 #[doc(hidden)]
 pub mod proxy_support {
-    pub use crate::decode::image_loader::{
-        load_image_with_orientation, proxy_decode_settings, proxy_reported_dimensions,
-    };
+    pub use crate::decode::image_loader::{load_image_with_orientation, proxy_reported_dimensions};
     pub use crate::decode::raw_processing::{develop_raw_image, read_as_shot};
     pub use crate::render::gpu::context::GpuContext;
     pub use crate::render::image_processing::{apply_srgb_to_linear, downscale_f32_image};

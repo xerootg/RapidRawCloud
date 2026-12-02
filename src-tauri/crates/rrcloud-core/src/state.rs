@@ -2249,6 +2249,28 @@ impl SyncDb {
         self.with_txn(|t| t.remove_dcim_seen(path))
     }
 
+    /// Every `dcim_seen` row as `(path, size, mtime_unix, content_id)`, in
+    /// key order. Used by the one-time merge of the pre-fix Android worker
+    /// database into the shared one (`crate::legacy_state`), which must
+    /// carry the camera-roll dedupe cache across or every already-imported
+    /// photo would be imported again.
+    pub fn iter_dcim_seen(&self) -> Result<Vec<(String, u64, i64, ContentId)>, StateError> {
+        let txn = self.begin_read()?;
+        let seen = txn.open_table(T_DCIM_SEEN).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in seen.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            let (path, size, mtime_unix) = key.value();
+            out.push((
+                path.to_string(),
+                size,
+                mtime_unix,
+                from_stored_str(value.value())?,
+            ));
+        }
+        Ok(out)
+    }
+
     // -- meta --------------------------------------------------------------
 
     /// The persisted server-time offset in milliseconds (server minus

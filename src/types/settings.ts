@@ -4,6 +4,7 @@ import type { ExportPreset } from './export';
 import type { FilterCriteria, SortCriteria, SortDirection } from './library';
 import type { SyncSettings } from './sync';
 import type { CollapsibleSectionsState, Panel, PanelRegion, UiVisibility } from './ui';
+import type { CustomVideoExportPreset, MediaPoolView, SavedVideoExport } from './video';
 
 export enum ExifOverlay {
   Off = 'off',
@@ -45,6 +46,10 @@ export interface WorkspaceState {
   panelSwitcherPlacement: Record<PanelRegion, 'left' | 'right' | 'top' | 'bottom'>;
   filmstripColumns: number;
   filmstripShowFileInfo: boolean;
+  timelineHeight?: number;
+  timelineCollapsed?: boolean;
+  viewerWidth?: number | null;
+  portraitSplit?: number;
 }
 
 export interface CustomAspectRatio {
@@ -97,6 +102,7 @@ export interface AppSettings {
   aiMapsCacheLimitGb?: number;
   aiUpscaleCacheLimitGb?: number;
   thumbnailCacheLimitGb?: number;
+  videoCacheLimitGb?: number;
   aiConnectorAddress?: string;
   aiGpuAcceleration?: boolean;
   aiProvider?: string;
@@ -128,6 +134,7 @@ export interface AppSettings {
   uiVisibility?: UiVisibility;
   rawHighlightCompression?: number;
   processingBackend?: string;
+  rawDecoding?: string;
   linuxGpuOptimization?: boolean;
   exportPresets?: ExportPreset[];
   myLenses?: any;
@@ -136,7 +143,7 @@ export interface AppSettings {
   adjustmentLayout?: AdjustmentLayout;
   enableFolderImageCounts?: boolean;
   displayEditIcon?: boolean;
-  linearRawMode?: string;
+  removeHotPixels?: boolean;
   enableXmpSync?: boolean;
   createXmpIfMissing?: boolean;
   isWaveformVisible?: boolean;
@@ -154,6 +161,11 @@ export interface AppSettings {
   enableBaselineExposure?: boolean;
   baselineExposure?: number;
   compensateHighlightPreservation?: boolean;
+  hdrDisplay?: boolean;
+  gainMapMode?: 'auto' | 'never';
+  displayColorMode?: 'auto' | 'off' | 'custom';
+  displayIccProfile?: string | null;
+  wideGamutPreview?: boolean;
   tonemapperOverrideEnabled?: boolean;
   defaultRawTonemapper?: string;
   defaultNonRawTonemapper?: string;
@@ -179,6 +191,12 @@ export interface AppSettings {
   workspace?: WorkspaceState;
   // Cloud sync settings (ARCHITECTURE.md §3.6). Credentials are never here.
   sync?: SyncSettings;
+  videoWorkspace?: WorkspaceState;
+  videoPortraitWorkspace?: WorkspaceState;
+  videoLayout?: 'landscape' | 'portrait';
+  videoExport?: Partial<SavedVideoExport>;
+  videoExportPresets?: Array<CustomVideoExportPreset>;
+  videoMediaPool?: Partial<MediaPoolView>;
   immich?: ImmichSettings;
 }
 

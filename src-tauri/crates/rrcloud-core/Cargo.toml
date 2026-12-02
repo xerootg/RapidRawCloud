@@ -54,11 +54,11 @@ percent-encoding = "2"
 quick-xml = { version = "0.41", features = ["serialize"] }
 # Smart-preview proxy production (ARCHITECTURE.md §4.2, P3). `proxy.rs` is
 # feature-independent in this crate and built directly against the SAME
-# pinned rawler the host app resolves (`CyberTimon/RapidRAW-DngLab` @
-# b1d102a) so proxy color math is bit-for-bit the app's — no rawler fork or
-# port (§4.2 "NO rawler fork needed"). Pinned by `rev` because this crate is
-# standalone (its own lockfile); the host app pins the same rev via its lock.
-rawler = { git = "https://github.com/CyberTimon/RapidRAW-DngLab.git", rev = "b1d102af3e5543c9582e99718c7ae57d564ec176" }
+# pinned rawler the host app resolves (`dnglab/dnglab` @ e3f7cde, the rev
+# upstream `src-tauri/Cargo.toml` pins) so proxy color math is bit-for-bit
+# the app's — no rawler fork or port (§4.2 "NO rawler fork needed"). Move
+# both together and bump `PROXY_GENERATOR_EPOCH` in `src/proxy.rs`.
+rawler = { git = "https://github.com/dnglab/dnglab.git", rev = "e3f7cded75f550efe4432ec99080464952d5bb16" }
 # Lanczos3 linear-space resample + q75 JPEG thumb encode (§4.2 steps 5/8),
 # matching the host app's `image` major so the proxy path and the app agree.
 image = "0.25"

@@ -23,7 +23,6 @@
 //!     (upstream parity).
 //!   * **(w,h) provenance** — journal dims (proxy record) == develop dims of
 //!     the original == develop dims of the hydrated original.
-//!   * **proxy pin** — `proxy_decode_settings` neutralizes `linear_raw_mode`.
 //!   * **−4 EV shadow-push banding** — the 16-bit linear base keeps far more
 //!     distinct shadow levels than an 8-bit-equivalent base.
 //!   * **GPU confirmation (optional, lavapipe)** — if wgpu inits an adapter,
@@ -40,22 +39,66 @@ use std::path::{Path, PathBuf};
 
 use rapidraw_lib::rrcloud_core::proxy;
 use rapidraw_lib::sync::proxy_support::{
-    develop_raw_image, gpu_adapter_probe, proxy_as_shot, proxy_decode_settings,
-    proxy_reported_dimensions, read_as_shot,
+    develop_raw_image, gpu_adapter_probe, proxy_as_shot, proxy_reported_dimensions, read_as_shot,
 };
 
 const HL: f32 = 2.5;
 
-/// Clipped-neighborhood p99 ΔE00 budget (§4.1/E1/§8-P3), shared by the core and
-/// GPU-confirmation tests so the two never drift. Calibrated from the spec's
-/// original 6.0 to **8.0** during P3: the E1 divergence (downscale-then-recover
-/// ≠ recover-then-downscale near clipped highlights) is an INHERENT property of
-/// resolution reduction, not a bug — it floors at a measured ~7.35 p99 on Sony
-/// ARW, and the recover-then-downscale alternative measured WORSE (~10.5). 8.0
-/// sits just above the ~7.35 floor with margin yet still trips a gross
-/// regression. The unclipped budget (the real proof) is unchanged and passes by
-/// ~2 orders of magnitude. ARCHITECTURE.md §8-P3 documents the same number.
-const CLIPPED_P99_BUDGET: f64 = 8.0;
+/// Proxy-vs-original ΔE00 budgets per corpus format for the core test
+/// (§4.1/E1/§8-P3); the GPU-confirmation test has its own, see
+/// `GPU_FIDELITY_BUDGET`.
+///
+/// **Re-baselined at the upstream merge 2026-11-30 (RapidRAW 1.7.2).** Upstream
+/// replaced its raw pipeline: the full-resolution reference now goes through
+/// upstream's own demosaic and grid-based `Highlights` reconstruction, while
+/// the proxy is demosaiced by rawler at generation time. The colour pipeline
+/// still agrees (per-channel means within 0.7% on every format), but the two
+/// demosaics differ at pixel level, so the unclipped mean rose from ~0.015 to
+/// 0.3–0.7 and is flat across brightness bands. That is an upstream change the
+/// fork accepts rather than fights (owner decision, 2026-12-01); generating
+/// proxies with the app's demosaic would need the worker to link the app crate.
+///
+/// Measured (unclipped mean / p99 / clipped p99): CR3 0.72/2.70/–, NEF
+/// 0.39/1.86/1.15, RAF 0.33/1.38/–, DNG 0.48/3.51/4.00, ARW 1.19/6.79/25.9.
+/// The default budget sits just above the worst non-Sony format so a real
+/// colour-pipeline regression (a WB, matrix or level error moves every band)
+/// still trips it. **Sony ARW is a known, accepted outlier**: its large
+/// clipped sky diverges under upstream's new highlight reconstruction and its
+/// dark/mid bands drift by ~1 ΔE; it gets its own looser budget so the rest of
+/// the corpus keeps a meaningful one.
+#[derive(Clone, Copy)]
+struct FidelityBudget {
+    unclipped_mean: f64,
+    unclipped_p99: f64,
+    clipped_p99: f64,
+}
+
+/// The GPU-confirmation test renders both bases under aggressive edits (+3 EV,
+/// shadows +100, highlights −100, strong WB shift), which amplify the pixel-level
+/// demosaic difference behind the 1.7.2 re-baseline: +3 EV pushes most of the
+/// frame into the clipped bucket and leaves the darkest, most amplified pixels
+/// unclipped. Measured on the CR3 it scores (2026-12-01, lavapipe): unclipped
+/// mean 1.35 / p99 6.00, clipped p99 2.89. Budgets sit just above that.
+const GPU_FIDELITY_BUDGET: FidelityBudget = FidelityBudget {
+    unclipped_mean: 1.6,
+    unclipped_p99: 7.0,
+    clipped_p99: 8.0,
+};
+
+fn fidelity_budget(fmt: &str) -> FidelityBudget {
+    match fmt {
+        "ARW" => FidelityBudget {
+            unclipped_mean: 1.5,
+            unclipped_p99: 8.0,
+            clipped_p99: 30.0,
+        },
+        _ => FidelityBudget {
+            unclipped_mean: 1.0,
+            unclipped_p99: 4.0,
+            clipped_p99: 8.0,
+        },
+    }
+}
 
 fn corpus_dir() -> Option<PathBuf> {
     let p = std::env::var("RRCLOUD_RAW_CORPUS")
@@ -122,12 +165,12 @@ fn read(path: &Path) -> Vec<u8> {
 }
 
 /// Develop raw bytes to an interleaved linear RGB buffer (alpha dropped) plus
-/// dimensions. `fast` selects fast demosaic; `linear_mode` pins the proxy
-/// decode (empty string = the `(apply_ungamma=false, apply_calibration=true)`
-/// default arm).
-fn develop_rgb(bytes: &[u8], fast: bool, linear_mode: &str) -> (Vec<f32>, u32, u32) {
-    let img = develop_raw_image(bytes, fast, HL, linear_mode.to_string(), 0.0, 0.0, None)
-        .expect("develop_raw_image");
+/// dimensions. `fast` selects fast demosaic. (Upstream merge 2026-11-30: the
+/// `linear_raw_mode` pin is gone with upstream's setting; no denoise, no
+/// hot-pixel repair, as before.)
+fn develop_rgb(bytes: &[u8], fast: bool) -> (Vec<f32>, u32, u32) {
+    let (img, _capture) =
+        develop_raw_image(bytes, fast, HL, 0.0, false, None).expect("develop_raw_image");
     let (w, h) = (img.width(), img.height());
     let rgba = img.into_rgba32f().into_raw();
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
@@ -264,13 +307,13 @@ fn fidelity_core_delta_e_within_budget() {
 
         // A: full-res original develop base, downscaled (linear Lanczos3) to
         // proxy size with the SAME resampler the proxy uses.
-        let (a_full, aw, ah) = develop_rgb(&bytes, false, "");
+        let (a_full, aw, ah) = develop_rgb(&bytes, false);
         let out = proxy::generate_proxy(&bytes).expect("generate proxy");
         let proxy_long = out.proxy_width.max(out.proxy_height);
         let (a_ds, dw, dh) = proxy::lanczos3_downscale_linear(&a_full, aw, ah, proxy_long);
 
         // B: proxy develop base (LinearRaw branch, pinned decode).
-        let (b, bw, bh) = develop_rgb(&out.dng, false, "");
+        let (b, bw, bh) = develop_rgb(&out.dng, false);
 
         assert_eq!(
             (dw, dh),
@@ -333,60 +376,38 @@ fn fidelity_core_delta_e_within_budget() {
     }
 
     // Budgets, asserted per-format at the END (after every format is measured
-    // and printed above).
-    //
-    // UNCLIPPED budget (the real proof, DO NOT loosen): mean ΔE00 ≤ 1.0,
-    // p99 ≤ 3.0. Measured across the corpus this passes with wide margin
-    // (mean ~0.015, p99 ~0.08), confirming that editing the downscaled
-    // linear-DNG proxy is accurate past one stop for all global operations.
-    //
-    // CLIPPED-NEIGHBORHOOD budget: p99 ≤ 8.0 (§4.1/E1). This region is an
-    // INHERENT divergence of any resolution-reduced proxy, not a bug:
-    // `recover_clipped_pixel` is nonlinear (smoothstep engagement above 0.5,
-    // magenta suppression, burn desaturation), and the proxy is downscaled
-    // *before* recovery runs while the full-res reference recovers *before*
-    // downscale. Downscale-then-recover ≠ recover-then-downscale in partially
-    // clipped neighborhoods, so averaged part-clipped pixels land in different
-    // smoothstep regimes. ARCHITECTURE §4.1/§8-P3 explicitly keeps these pixels
-    // IN the test under a looser budget plus a mandatory visual review of
-    // recovered-highlight edges, rather than masking them out.
-    //
-    // The worst measured format is Sony ARW at clipped p99 ~7.35. The
-    // alternative ordering (recover-then-downscale on the proxy, i.e. recover
-    // at full res before building the proxy) was measured WORSE at ~10.5, so
-    // ~7.35 is near the optimal floor for this operation — a property of
-    // resolution reduction, not of the implementation (which the strongly
-    // passing unclipped budget confirms is correct). The budget is set to 8.0:
-    // above the measured ~7.35 inherent floor with a small margin, yet still
-    // tight enough to catch a gross regression (the worse ~10.5 ordering, or
-    // any real clipped-highlight breakage, trips it). The budget is the
-    // module-level `CLIPPED_P99_BUDGET`, shared with the GPU-confirmation test
-    // so the two cannot drift (P3 review: the GPU test previously hardcoded a
-    // stale 6.0).
-
+    // and printed above). See `fidelity_budget` for the numbers and why they
+    // moved at the upstream 1.7.2 merge. The clipped-neighbourhood region stays
+    // IN the test under its own looser budget (§4.1/E1): downscale-then-recover
+    // differs from recover-then-downscale near clipped highlights for any
+    // resolution-reduced proxy, so ARCHITECTURE §4.1/§8-P3 keeps those pixels
+    // scored plus a visual review of recovered-highlight edges, rather than
+    // masking them out.
     for r in &results {
+        let budget = fidelity_budget(r.fmt);
         assert!(
-            r.mean <= 1.0,
-            "{}: unclipped mean ΔE00 {:.3} > 1.0 (n={})",
+            r.mean <= budget.unclipped_mean,
+            "{}: unclipped mean ΔE00 {:.3} > {:.1} (n={})",
             r.fmt,
             r.mean,
+            budget.unclipped_mean,
             r.n_unclipped
         );
         assert!(
-            r.p99 <= 3.0,
-            "{}: unclipped p99 ΔE00 {:.3} > 3.0 (n={})",
+            r.p99 <= budget.unclipped_p99,
+            "{}: unclipped p99 ΔE00 {:.3} > {:.1} (n={})",
             r.fmt,
             r.p99,
+            budget.unclipped_p99,
             r.n_unclipped
         );
         if let Some(cp99) = r.clipped_p99 {
             assert!(
-                cp99 <= CLIPPED_P99_BUDGET,
-                "{}: clipped-neighborhood p99 ΔE00 {:.3} > {:.1} (n={}) \
-                 — E1 inherent floor is ~7.35 (ARW); a value this high is a gross regression",
+                cp99 <= budget.clipped_p99,
+                "{}: clipped-neighborhood p99 ΔE00 {:.3} > {:.1} (n={})",
                 r.fmt,
                 cp99,
-                CLIPPED_P99_BUDGET,
+                budget.clipped_p99,
                 r.n_clipped
             );
         }
@@ -428,13 +449,13 @@ fn clamp_limit_preserves_linear_headroom() {
 
         // Does the ORIGINAL genuinely carry above-nominal-white headroom?
         // (full develop, non-linear path, clamp_limit = safe_highlight_compression)
-        let (orig_full, _, _) = develop_rgb(&bytes, false, "");
+        let (orig_full, _, _) = develop_rgb(&bytes, false);
         let max_orig = orig_full.iter().cloned().fold(0.0f32, f32::max);
 
         // Proxy (LinearRaw) under FAST demosaic: `fast_demosaic && !is_linear`
         // is false for the LinearRaw branch, so the clamp fix leaves the
         // headroom intact. This is the exact code path the fix protects.
-        let (lin_fast, _, _) = develop_rgb(&out.dng, true, "");
+        let (lin_fast, _, _) = develop_rgb(&out.dng, true);
         let max_fast = lin_fast.iter().cloned().fold(0.0f32, f32::max);
 
         eprintln!(
@@ -454,7 +475,7 @@ fn clamp_limit_preserves_linear_headroom() {
 
         // Parity: a NON-linear original under fast demosaic still clamps to
         // 1.0 (upstream behavior, unchanged by the fix — clamp_limit = 1.0).
-        let (nonlin_fast, _, _) = develop_rgb(&bytes, true, "");
+        let (nonlin_fast, _, _) = develop_rgb(&bytes, true);
         let max_nl = nonlin_fast.iter().cloned().fold(0.0f32, f32::max);
         assert!(
             max_nl <= 1.0001,
@@ -479,7 +500,7 @@ fn wh_provenance_matches_develop() {
         let out = proxy::generate_proxy(&bytes).expect("generate proxy");
 
         // The hydrated-original load IS a develop of the original bytes.
-        let (_, ow, oh) = develop_rgb(&bytes, false, "");
+        let (_, ow, oh) = develop_rgb(&bytes, false);
         assert_eq!(
             (out.orig_width, out.orig_height),
             (ow, oh),
@@ -539,20 +560,6 @@ fn proxy_as_shot_matches_the_original() {
     }
 }
 
-/// The proxy decode pin neutralizes the user's `linear_raw_mode` (§4.1/§4.4).
-#[test]
-fn proxy_decode_settings_pins_linear_mode() {
-    let base = rapidraw_lib::sync::test_seams::AppSettings {
-        linear_raw_mode: "skip_calib".to_string(),
-        ..Default::default()
-    };
-    let pinned = proxy_decode_settings(&base);
-    assert!(
-        pinned.linear_raw_mode.is_empty(),
-        "proxy decode must pin linear_raw_mode to the (ungamma=false, calibrate=true) default arm"
-    );
-}
-
 /// The reported-dimensions invariant is purely the journal dims (no corpus).
 #[test]
 fn proxy_reported_dimensions_is_journal_dims() {
@@ -576,7 +583,7 @@ fn shadow_push_banding_16bit_beats_8bit() {
     assert!(!samples.is_empty());
     let (_fmt, path) = &samples[0];
     let bytes = read(path);
-    let (base, _w, _h) = develop_rgb(&bytes, false, "");
+    let (base, _w, _h) = develop_rgb(&bytes, false);
 
     // Look at the darkest decile of the green channel (shadows), push +4 EV
     // (×16), and count distinct quantized levels under 16-bit vs 8-bit.
@@ -641,11 +648,11 @@ fn fidelity_gpu_confirmation_under_aggressive_settings() {
     let context = rapidraw_lib::sync::proxy_support::init_gpu_context_headless()
         .expect("headless GPU context");
 
-    let orig_img =
-        develop_raw_image(&bytes, false, HL, String::new(), 0.0, 0.0, None).expect("develop orig");
+    let (orig_img, _) =
+        develop_raw_image(&bytes, false, HL, 0.0, false, None).expect("develop orig");
     let out = proxy::generate_proxy(&bytes).expect("generate proxy");
-    let proxy_img = develop_raw_image(&out.dng, false, HL, String::new(), 0.0, 0.0, None)
-        .expect("develop proxy");
+    let (proxy_img, _) =
+        develop_raw_image(&out.dng, false, HL, 0.0, false, None).expect("develop proxy");
 
     let rendered_orig = rapidraw_lib::sync::proxy_support::render_adjustments_headless(
         &context,
@@ -661,7 +668,7 @@ fn fidelity_gpu_confirmation_under_aggressive_settings() {
     .expect("render proxy");
 
     // Downscale the rendered original to the rendered proxy size and score
-    // ΔE00 under the same budgets as fidelity_core.
+    // ΔE00 under `GPU_FIDELITY_BUDGET`.
     let o = rendered_orig.into_rgba32f();
     let (ow, oh) = (o.width(), o.height());
     let o_raw = o.into_raw();
@@ -699,27 +706,37 @@ fn fidelity_gpu_confirmation_under_aggressive_settings() {
     }
     let mean = unclipped.iter().sum::<f64>() / unclipped.len().max(1) as f64;
     unclipped.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    clipped.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    eprintln!(
+        "[fidelity-gpu] {fmt}: unclipped mean {mean:.3} p99 {:.3} (n={}) | clipped p99 {:.3} (n={})",
+        percentile(&unclipped, 0.99),
+        unclipped.len(),
+        percentile(&clipped, 0.99),
+        clipped.len()
+    );
+    let budget = GPU_FIDELITY_BUDGET;
     assert!(
-        mean <= 1.0,
-        "{fmt}: GPU unclipped mean ΔE00 {mean:.3} > 1.0"
+        mean <= budget.unclipped_mean,
+        "{fmt}: GPU unclipped mean ΔE00 {mean:.3} > {:.1}",
+        budget.unclipped_mean
     );
     assert!(
-        percentile(&unclipped, 0.99) <= 3.0,
-        "{fmt}: GPU unclipped p99 > 3.0"
+        percentile(&unclipped, 0.99) <= budget.unclipped_p99,
+        "{fmt}: GPU unclipped p99 > {:.1}",
+        budget.unclipped_p99
     );
     if !clipped.is_empty() {
-        clipped.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        // Shared budget with the core test (§4.1/E1); see `CLIPPED_P99_BUDGET`.
+        // See `GPU_FIDELITY_BUDGET`.
         // NOTE: this GPU path currently scores `samples[0]` only — on the known
         // corpus that is a CR3 whose clipped bucket is empty (n=0), so this
         // branch does not execute. ARW clipped fidelity is validated by the core
         // ΔE test. Kept consistent so it is correct if a clipped sample lands
         // first (P3 review minor).
         assert!(
-            percentile(&clipped, 0.99) <= CLIPPED_P99_BUDGET,
+            percentile(&clipped, 0.99) <= budget.clipped_p99,
             "{fmt}: GPU clipped p99 ΔE00 {:.3} > {:.1}",
             percentile(&clipped, 0.99),
-            CLIPPED_P99_BUDGET
+            budget.clipped_p99
         );
     }
 }

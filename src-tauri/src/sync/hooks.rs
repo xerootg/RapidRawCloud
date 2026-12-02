@@ -244,6 +244,30 @@ pub fn stub_as_shot(path: &Path) -> Option<crate::decode::as_shot::AsShot> {
     }
 }
 
+/// The white balance a tagged smart-preview proxy should be finished with,
+/// in the slot upstream fills from `cfa_white_balance` for CFA data (§4.1).
+/// A proxy is camera-space linear RGB downscaled from a CFA develop, so it
+/// must take the same `finish_rgb` path as CFA data — upstream's highlight
+/// reconstruction (`develop::cpu::Highlights`), gamut fit and clamp — not
+/// the generic LinearRaw path meant for foreign linear/float DNGs, whose
+/// legacy `recover_clipped_pixel` engages from half of nominal white and
+/// desaturates every bright tone the original never touches. Measured on
+/// the golden corpus after the 2026-11-30 upstream merge: proxy-vs-original
+/// ΔE00 in the 0.6–0.9 band went from ~0.3 to ~5 without this. `None` for
+/// anything that is not a `RapidRawCloud/pxy1` 3-channel LinearRaw file,
+/// and always `None` with sync off (upstream parity).
+pub fn proxy_linear_balance(file_bytes: &[u8], raw_image: &rawler::RawImage) -> Option<[f32; 3]> {
+    #[cfg(feature = "sync")]
+    {
+        imp::proxy_linear_balance(file_bytes, raw_image)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (file_bytes, raw_image);
+        None
+    }
+}
+
 /// The as-shot inputs a smart preview stands in for (§4.4): upstream's own
 /// reader on the proxy bytes (white balance from the original's
 /// `AsShotNeutral` and color matrices, which the proxy carries), with the
@@ -331,6 +355,29 @@ pub fn sync_exit_flush(app: &tauri::AppHandle) {
     }
 }
 
+/// Every WGSL source the app hands to `create_shader_module` passes through
+/// here: functions taking a texture parameter are specialised per global
+/// texture (`sync::wgsl_textures`), the mechanical form of the Mali split
+/// the fork used to hand-edit into upstream's shaders (upstream
+/// CyberTimon/RapidRAW#1954). Same math on every platform, so a desktop
+/// build and upstream's `shaders_compile_on_gpu_backends` test exercise
+/// exactly what ships on Android. Not gated on the `sync` feature: the
+/// hand-split shaders were not either. A rewrite failure (a shader pattern
+/// the scanner does not understand) logs and falls back to the unmodified
+/// source, which `wgsl_textures::validation_tests` turns into a CI failure
+/// before it can reach a phone.
+pub fn wgsl(source: &str) -> String {
+    match crate::sync::wgsl_textures::specialize_texture_params(source) {
+        Ok(rewritten) => rewritten.into_owned(),
+        Err(e) => {
+            log::error!(
+                "[wgsl] texture-parameter rewrite failed, using the shader as written: {e}"
+            );
+            source.to_string()
+        }
+    }
+}
+
 /// Whether the background image preloader may decode `path` right now.
 /// Upstream's preloader sizes its cache check from the *current* image,
 /// so a 100 MP neighbour of a 24 MP photo passes the check and its GPU
@@ -347,6 +394,35 @@ pub fn preload_fits(path: &Path) -> bool {
         let _ = path;
         true
     }
+}
+
+/// Upstream's `prepare_base_image` over the editor's loaded base, which in
+/// proxy edit mode (§4.4) is a smart-preview proxy. Cropped AI patches store
+/// their offset/size/bitmaps in ORIGINAL pixel space and upstream scales them
+/// by `base / canonical` dims (it has the same problem with its own reduced
+/// fast-demosaic decode), so the fork only has to pass the ORIGINAL dims,
+/// recovered from `proxy_scale = proxy_long_edge / orig_long_edge`
+/// (`crate::current_proxy_scale`; `1.0` for a full-resolution base, where
+/// this is exactly upstream's call). Always compiled: without sync
+/// `proxy_scale` is never set, so this is upstream's behaviour.
+pub fn prepare_loaded_base<'a>(
+    base_image: &'a image::DynamicImage,
+    path: &str,
+    adjustments: &serde_json::Value,
+    proxy_scale: f32,
+) -> anyhow::Result<std::borrow::Cow<'a, image::DynamicImage>> {
+    use image::GenericImageView;
+    let (w, h) = base_image.dimensions();
+    let full_dims = (
+        (w as f32 / proxy_scale).round() as u32,
+        (h as f32 / proxy_scale).round() as u32,
+    );
+    crate::decode::image_loader::prepare_reduced_base_image(
+        base_image,
+        full_dims,
+        path,
+        adjustments,
+    )
 }
 
 #[cfg(feature = "sync")]
@@ -371,19 +447,15 @@ mod imp {
     }
 
     /// Source pixel count from the file header only. Raws are parsed from
-    /// a *lazy* mapping (`read_file_mapped`: no populate, no `WillNeed`)
+    /// a *lazy* mapping (`RawSource::new_lazy`: no populate, no `WillNeed`)
     /// so only the pages rawler's metadata parse touches are faulted in.
-    /// At the pinned rawler rev the two safe constructors both pull in the
-    /// whole file — `RawSource::new_from_slice` copies it into a `Vec`,
-    /// `RawSource::new` maps it with `populate()` + `WillNeed` — hundreds
-    /// of MB for the very files this guard exists to reject. The dry-run
-    /// `raw_image` parses metadata without decoding pixels.
+    /// The other constructors pull in the whole file — `new_from_slice`
+    /// copies it into a `Vec`, `new` maps it with `populate()` + `WillNeed`
+    /// — hundreds of MB for the very files this guard exists to reject. The
+    /// dry-run `raw_image` parses metadata without decoding pixels.
     fn header_pixel_count(path: &Path) -> Option<u64> {
         if crate::decode::formats::is_raw_file(path) {
-            let mapped = crate::library::file_ops::read_file_mapped(path).ok()?;
-            // SAFETY: `mapped` outlives `source` and `decoder`, which are
-            // the only borrowers and are dropped at the end of this block.
-            let source = unsafe { rawler::rawsource::RawSource::new_from_slice_unchecked(&mapped) };
+            let source = rawler::rawsource::RawSource::new_lazy(path).ok()?;
             let decoder = rawler::get_decoder(&source).ok()?;
             let raw = decoder
                 .raw_image(&source, &rawler::decoders::RawDecodeParams::default(), true)
@@ -562,6 +634,27 @@ mod imp {
             Some(bytes) => proxy_as_shot(&bytes),
             None => crate::decode::as_shot::AsShot::reference(),
         })
+    }
+
+    pub fn proxy_linear_balance(
+        file_bytes: &[u8],
+        raw_image: &rawler::RawImage,
+    ) -> Option<[f32; 3]> {
+        use rawler::rawimage::RawPhotometricInterpretation;
+        if !matches!(
+            raw_image.photometric,
+            RawPhotometricInterpretation::LinearRaw
+        ) || raw_image.cpp != 3
+        {
+            return None;
+        }
+        let wb = raw_image.wb_coeffs;
+        if wb[..3].iter().any(|c| !c.is_finite() || *c <= 0.0) {
+            return None;
+        }
+        (rrcloud_core::proxy::read_software_tag(file_bytes).as_deref()
+            == Some(rrcloud_core::proxy::PROXY_SOFTWARE_TAG))
+        .then_some([wb[0], wb[1], wb[2]])
     }
 
     pub fn proxy_as_shot(proxy_bytes: &[u8]) -> crate::decode::as_shot::AsShot {

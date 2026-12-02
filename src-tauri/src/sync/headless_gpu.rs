@@ -15,7 +15,7 @@ use crate::app::state::GpuImageEntry;
 use crate::render::gpu::context::GpuContext;
 use crate::render::gpu::display::align_texture_dimension;
 use crate::render::gpu::processor::{
-    GpuProcessor, RenderOutputPrecision, RenderRequest, RenderedPixels,
+    GpuProcessor, GuidedNeeds, RenderOutputPrecision, RenderRequest, RenderedPixels,
 };
 use crate::render::source::RenderSource;
 
@@ -90,16 +90,19 @@ pub fn init_gpu_context_headless() -> Result<GpuContext, String> {
         log::error!("[wgpu-error][headless] {}", err);
     }));
 
+    let backend = adapter.get_info().backend;
     Ok(GpuContext {
         instance,
         adapter,
         device: Arc::new(device),
         queue: Arc::new(queue),
         limits,
+        backend,
         display: Arc::new(std::sync::Mutex::new(None)),
         viewer_display: Arc::new(std::sync::Mutex::new(None)),
         pipelines: Arc::new(OnceLock::new()),
         compute: Arc::new(OnceLock::new()),
+        motion_blur: Arc::new(OnceLock::new()),
     })
 }
 
@@ -133,11 +136,7 @@ pub fn render_adjustments_headless(
     // Upload the linear base exactly as the editor's input path does, through
     // an identity `RenderSource` (no crop/warp/effects).
     let source = RenderSource::plain(base_image);
-    let slot = crate::render::gpu::compute::upload_image(
-        context,
-        (width, height),
-        &crate::render::gpu::compute::rgba_halves(base_image),
-    );
+    let slot = crate::render::gpu::compute::upload_image(context, base_image);
     let input = source.render(context, &slot)?;
 
     // Raw-mode adjustments (the proxy and original develop bases are both raw
@@ -152,7 +151,8 @@ pub fn render_adjustments_headless(
         crate::render::options::RenderOptions::default(),
     );
     let is_raw = all_adjustments.global.is_raw_image;
-    let guided = processor.build_guided_coeffs(&input.view, width, height, is_raw);
+    let guided =
+        processor.build_guided_coeffs(&input.view, width, height, is_raw, false, GuidedNeeds::ALL);
     let entry = GpuImageEntry {
         id: 0,
         texture: input.texture,
@@ -166,6 +166,8 @@ pub fn render_adjustments_headless(
         height,
         transform_key: source.key(),
         source_identity: source.identity(),
+        footage: false,
+        needs: GuidedNeeds::ALL,
     };
     let mask_view = processor.mask_view(&[], width, height, None);
     let request = RenderRequest {
