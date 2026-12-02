@@ -266,7 +266,14 @@ impl SyncManager {
     /// configure has ever succeeded in this process — e.g. the first one at
     /// launch lost the shared redb lock to a background cycle (§5.1).
     pub fn has_configured_once(&self) -> bool {
-        self.last_config.lock().is_ok_and(|c| c.is_some())
+        #[cfg(feature = "sync")]
+        {
+            self.last_config.lock().is_ok_and(|c| c.is_some())
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            false
+        }
     }
 
     /// Emits `sync-error {path?, message}` through the app handle stored in
