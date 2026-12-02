@@ -250,6 +250,16 @@ pub fn sync_run_cycle(state: State<'_, AppState>, app: AppHandle) -> Result<Sync
     // the cycle emits live `sync-*` events as it progresses, so the webview
     // updates without this call blocking on uploads/downloads. The guard inside
     // `spawn_foreground_cycle` coalesces overlapping pokes into one cycle.
+    //
+    // The webview's one `sync_ensure_configured` at launch can lose the
+    // shared redb lock to a WorkManager cycle that is mid-run (§5.1: the
+    // bridge and this manager open the same store). Retry it here until a
+    // configure has succeeded once; after that a parked engine is
+    // `reacquire_after_foreground`'s job, so a background webview timer never
+    // takes the lock back from the worker.
+    if !state.sync_manager.has_configured_once() {
+        let _ = sync_ensure_configured(state.clone(), app.clone());
+    }
     state.sync_manager.spawn_foreground_cycle();
     let store = credential_store(&app)?;
     let creds = credentials_configured_core(&*store);

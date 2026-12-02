@@ -60,6 +60,7 @@ pub mod engine;
 pub mod fleet;
 pub mod journal;
 pub mod keys;
+pub mod legacy_state;
 pub mod manifest;
 pub mod meta;
 pub mod mtime;

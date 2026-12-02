@@ -164,12 +164,31 @@ mod imp {
         Some(java_str.into())
     }
 
-    /// `ctx.getFilesDir().getAbsolutePath()` — the Android analogue of
-    /// desktop's `app_data_dir` (`app_settings::get_settings_path` and
-    /// `sync::commands::credential_store` both root under it on desktop),
-    /// so `state_dir` below ends up at the same `<app_data_dir>/rrcloud`
-    /// desktop uses, and `loadSyncSettingsJson`'s Kotlin implementation can
-    /// locate the exact `settings.json` the app itself writes.
+    /// `Context.getDataDir()` — the directory Tauri's Android `app_data_dir`
+    /// resolves to, so `<dataDir>/rrcloud/state.redb` is the ONE state store
+    /// the app's `SyncManager` also opens (ARCHITECTURE.md §3, §5.1). Every
+    /// entry point here resolved it through [`files_dir`] until 2026-12-02,
+    /// which silently ran a second engine with its own store and device id
+    /// on the same library (`crate::legacy_state` has the full story and the
+    /// one-time merge).
+    fn data_dir(env: &mut JNIEnv, ctx: &JObject) -> Result<PathBuf, String> {
+        let dir = env
+            .call_method(ctx, "getDataDir", "()Ljava/io/File;", &[])
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                clear_exception(env);
+                format!("getDataDir: {e}")
+            })?;
+        absolute_path(env, &dir)
+    }
+
+    /// The shared state directory, `<dataDir>/rrcloud` (see [`data_dir`]).
+    fn state_dir(env: &mut JNIEnv, ctx: &JObject) -> Result<PathBuf, String> {
+        Ok(data_dir(env, ctx)?.join("rrcloud"))
+    }
+
+    /// `Context.getFilesDir()`. Only used to find the pre-2026-12-02 worker
+    /// store (`<filesDir>/rrcloud`) for [`crate::legacy_state`].
     fn files_dir(env: &mut JNIEnv, ctx: &JObject) -> Result<PathBuf, String> {
         let dir = env
             .call_method(ctx, "getFilesDir", "()Ljava/io/File;", &[])
@@ -251,6 +270,39 @@ mod imp {
         Opened(SyncDb),
         Locked,
         Failed(String),
+    }
+
+    /// [`open_state_db`] on the shared store, then — once, cheaply a `stat`
+    /// after that — merge and retire the pre-fix worker store at
+    /// `<filesDir>/rrcloud` (`crate::legacy_state`). Every entry point opens
+    /// through here, so the camera-roll dedupe cache is carried over before
+    /// the first `dcimScanDecisions` can decide against an empty one.
+    /// A migration problem is logged and retried on the next open; it never
+    /// fails the caller.
+    fn open_shared_state_db(
+        env: &mut JNIEnv,
+        ctx: &JObject,
+        state_dir: &std::path::Path,
+    ) -> OpenOutcome {
+        let db = match open_state_db(state_dir) {
+            OpenOutcome::Opened(db) => db,
+            other => return other,
+        };
+        let legacy = files_dir(env, ctx).map(|d| d.join("rrcloud"));
+        let root = sync_root_dir(env, ctx);
+        match (legacy, root) {
+            (Ok(legacy), Ok(root)) if legacy != state_dir => {
+                match crate::legacy_state::migrate_legacy_worker_dir(&db, &legacy, &root) {
+                    crate::legacy_state::LegacyMigration::NotPresent => {}
+                    outcome => eprintln!("rrcloud bridge: legacy worker store: {outcome:?}"),
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("rrcloud bridge: legacy worker store check skipped: {e}")
+            }
+            _ => {}
+        }
+        OpenOutcome::Opened(db)
     }
 
     fn open_state_db(state_dir: &std::path::Path) -> OpenOutcome {
@@ -564,8 +616,8 @@ mod imp {
             return BridgeResult::FailureNotConfigured.to_code();
         };
 
-        let state_dir = match files_dir(&mut env, &ctx) {
-            Ok(p) => p.join("rrcloud"),
+        let state_dir = match state_dir(&mut env, &ctx) {
+            Ok(p) => p,
             Err(e) => {
                 eprintln!("rrcloud bridge: {e}");
                 return BridgeResult::FailurePermanent.to_code();
@@ -583,7 +635,7 @@ mod imp {
             }
         };
 
-        let db = match open_state_db(&state_dir) {
+        let db = match open_shared_state_db(&mut env, &ctx, &state_dir) {
             OpenOutcome::Opened(db) => db,
             OpenOutcome::Locked => return BridgeResult::RetryLockHeld.to_code(),
             OpenOutcome::Failed(e) => {
@@ -694,8 +746,8 @@ mod imp {
             }
         };
 
-        let state_dir = match files_dir(&mut env, &ctx) {
-            Ok(p) => p.join("rrcloud"),
+        let state_dir = match state_dir(&mut env, &ctx) {
+            Ok(p) => p,
             Err(e) => {
                 eprintln!("rrcloud bridge: {e}");
                 return null;
@@ -704,7 +756,7 @@ mod imp {
         // `DcimScanWorker` can run before `SyncCycleWorker` ever has in this
         // process/device's lifetime (independent periodic schedules, no
         // ordering guarantee) — confirmed on-device: a fresh install's
-        // first-ever scan hit `open_state_db` before `<filesDir>/rrcloud`
+        // first-ever scan hit `open_state_db` before the state directory
         // existed at all, since only `runSyncCycle` created it. Every
         // bridge entry point that touches the state db must ensure this
         // directory exists itself, not assume another entry point already
@@ -713,7 +765,7 @@ mod imp {
             eprintln!("rrcloud bridge: dcimScanDecisions: create state dir: {e}");
             return null;
         }
-        let db = match open_state_db(&state_dir) {
+        let db = match open_shared_state_db(&mut env, &ctx, &state_dir) {
             OpenOutcome::Opened(db) => db,
             OpenOutcome::Locked => {
                 eprintln!("rrcloud bridge: dcimScanDecisions: state db locked");
@@ -829,8 +881,8 @@ mod imp {
         };
         let final_path = PathBuf::from(final_path);
 
-        let state_dir = match files_dir(&mut env, &ctx) {
-            Ok(p) => p.join("rrcloud"),
+        let state_dir = match state_dir(&mut env, &ctx) {
+            Ok(p) => p,
             Err(e) => {
                 eprintln!("rrcloud bridge: {e}");
                 return BridgeResult::FailurePermanent.to_code();
@@ -849,7 +901,7 @@ mod imp {
                 return BridgeResult::FailurePermanent.to_code();
             }
         };
-        let db = match open_state_db(&state_dir) {
+        let db = match open_shared_state_db(&mut env, &ctx, &state_dir) {
             OpenOutcome::Opened(db) => db,
             OpenOutcome::Locked => return BridgeResult::RetryLockHeld.to_code(),
             OpenOutcome::Failed(e) => {
@@ -931,8 +983,8 @@ mod imp {
         _class: JClass<'local>,
         ctx: JObject<'local>,
     ) -> jint {
-        let state_dir = match files_dir(&mut env, &ctx) {
-            Ok(p) => p.join("rrcloud"),
+        let state_dir = match state_dir(&mut env, &ctx) {
+            Ok(p) => p,
             Err(e) => {
                 eprintln!("rrcloud bridge: dirtyUnbackedCount: {e}");
                 return -1;
@@ -944,7 +996,7 @@ mod imp {
             eprintln!("rrcloud bridge: dirtyUnbackedCount: create state dir: {e}");
             return -1;
         }
-        let db = match open_state_db(&state_dir) {
+        let db = match open_shared_state_db(&mut env, &ctx, &state_dir) {
             OpenOutcome::Opened(db) => db,
             OpenOutcome::Locked => return -1,
             OpenOutcome::Failed(e) => {
