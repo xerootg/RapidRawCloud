@@ -150,11 +150,28 @@ fn at_scale_one_the_patch_sits_at_its_original_coordinates() {
 }
 
 #[test]
-fn original_dims_undo_the_proxy_downscale() {
+fn a_registered_proxy_reports_the_originals_exact_dims() {
+    use crate::sync::hooks::{loaded_original_dims, register_proxy_base};
+    // 6000x4000 -> 2560x1707: dividing back gives 4001, the journal says 4000.
     assert_eq!(
         original_dims_for((2560, 1707), 2560.0 / 6000.0),
-        (6000, 4000)
+        (6000, 4001)
     );
+    let proxy = std::sync::Arc::new(black(8));
+    register_proxy_base(&proxy, (6000, 4000));
+    assert_eq!(loaded_original_dims(&proxy), (6000, 4000));
+    // Any other image (a full-resolution load) reports its own size.
+    let original = black(16);
+    assert_eq!(loaded_original_dims(&original), (16, 16));
+    // Once the proxy is gone, nothing stale can match.
+    drop(proxy);
+    let fresh = black(8);
+    assert_eq!(loaded_original_dims(&fresh), (8, 8));
+}
+
+#[test]
+fn original_dims_fallback_inverts_the_downscale() {
+    assert_eq!(original_dims_for((3000, 2000), 0.5), (6000, 4000));
     assert_eq!(original_dims_for((6000, 4000), 1.0), (6000, 4000));
     assert_eq!(
         original_dims_for((640, 480), 0.0),

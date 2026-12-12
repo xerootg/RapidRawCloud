@@ -392,22 +392,48 @@ pub fn loaded_proxy_scale() -> f32 {
         .map_or(1.0, |app| crate::current_proxy_scale(&app.state()))
 }
 
-/// The ORIGINAL pixel size of the image loaded in the editor: `image`'s own
-/// size, or for a smart-preview proxy (§4.4) that size scaled back up by
-/// [`loaded_proxy_scale`]. Upstream's anchor resolver
-/// (`masks::anchor`) builds its rotation/lens geometry from this size and
-/// moves stored original-space mask and patch coordinates with it; the
-/// result can be saved back into the sidecar, so a proxy-sized geometry would
-/// write wrong positions every device then sees.
-pub fn loaded_original_dims(image: &image::DynamicImage) -> (u32, u32) {
-    original_dims_for(
-        image::GenericImageView::dimensions(image),
-        loaded_proxy_scale(),
-    )
+/// The smart-preview proxy currently loaded as the editor base, with the
+/// ORIGINAL's exact journal dimensions (§2.2), registered by the proxy load
+/// path. A `Weak` so a later load (or the image being dropped) can never
+/// match a stale entry.
+static PROXY_BASE: std::sync::Mutex<Option<(std::sync::Weak<image::DynamicImage>, (u32, u32))>> =
+    std::sync::Mutex::new(None);
+
+/// Records `image` as the loaded smart-preview base whose original is
+/// `original_dims` (§4.4). Called by the proxy load path only.
+pub fn register_proxy_base(image: &std::sync::Arc<image::DynamicImage>, original_dims: (u32, u32)) {
+    *PROXY_BASE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((std::sync::Arc::downgrade(image), original_dims));
 }
 
-/// `dims / proxy_scale`, rounded (the inverse of the proxy downscale);
-/// identity at `1.0`.
+/// The ORIGINAL pixel size of the image loaded in the editor: `image`'s own
+/// size, or for a registered smart-preview proxy (§4.4) the original's exact
+/// journal dimensions (dividing by `proxy_scale` can be a pixel off, since
+/// the proxy's size was rounded when it was generated). Upstream's anchor
+/// resolver (`masks::anchor`) builds its rotation/lens geometry from this
+/// size and moves stored original-space mask and patch coordinates with it;
+/// the result can be saved back into the sidecar, so a proxy-sized geometry
+/// would write wrong positions every device then sees.
+pub fn loaded_original_dims(image: &image::DynamicImage) -> (u32, u32) {
+    let registered = PROXY_BASE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|(weak, dims)| {
+            let base = weak.upgrade()?;
+            std::ptr::eq(std::sync::Arc::as_ptr(&base), image).then_some(*dims)
+        });
+    registered.unwrap_or_else(|| {
+        original_dims_for(
+            image::GenericImageView::dimensions(image),
+            loaded_proxy_scale(),
+        )
+    })
+}
+
+/// `dims / proxy_scale`, rounded (the inverse of the proxy downscale, exact
+/// to within a pixel); identity at `1.0`. The fallback when no proxy base is
+/// registered for the image.
 pub fn original_dims_for((width, height): (u32, u32), proxy_scale: f32) -> (u32, u32) {
     if (proxy_scale - 1.0).abs() <= f32::EPSILON || proxy_scale <= 0.0 {
         return (width, height);
