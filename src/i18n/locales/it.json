@@ -159,6 +159,7 @@
       "color": "Colore",
       "convertNegative": "Converti Negativo",
       "dehaze": "Rimuovi Foschia",
+      "enhance": "Miglioramento",
       "luminance": "Luminanza",
       "negativeBlue": "Blu",
       "negativeContrast": "Gradazione della carta",
@@ -169,10 +170,11 @@
       "noiseReduction": "Riduzione Rumore",
       "presence": "Presenza",
       "redCyan": "Rosso/Ciano",
+      "shakeReduction": "Riduzione del mosso",
+      "shakeReductionHint": "Rimuove la sfocatura del mosso con l'AI.",
       "sharpening": "Aumento Nitidezza",
       "sharpness": "Nitidezza",
       "structure": "Struttura",
-      "superResolution": "RapidRes",
       "threshold": "Soglia"
     },
     "effects": {
@@ -332,10 +334,12 @@
       "ratingLabel_many": "{{count}} Stelle",
       "ratingLabel_other": "{{count}} Stelle",
       "redo": "Ripeti",
+      "reduceShake": "Riduci mosso",
       "removeBlackWhite": "Rimuovi Bianco e Nero",
       "removeDenoise": "Rimuovi Riduzione Rumore",
       "removeLensCorrection": "Rimuovi Correzione Obiettivo",
       "removeNegativeConversion": "Rimuovi Conversione Negativo",
+      "removeShakeReduction": "Rimuovi riduzione del mosso",
       "removeSuperResolution": "Rimuovi RapidRes",
       "resetAdjustments": "Ripristina Regolazioni",
       "resetToDefaults": "Ripristina ai predefiniti",
@@ -438,6 +442,9 @@
       "resetAdjustments_one": "Ripristina Regolazioni",
       "resetAdjustments_many": "Ripristina Regolazioni su {{count}} Immagini",
       "resetAdjustments_other": "Ripristina Regolazioni su {{count}} Immagini",
+      "shakeReduction_many": "Riduzione del mosso",
+      "shakeReduction_one": "Riduzione del mosso",
+      "shakeReduction_other": "Riduzione del mosso",
       "showExplorer": "Mostra in Esplora File",
       "superResolution_one": "RapidRes (2x)",
       "superResolution_many": "RapidRes (2x)",
@@ -678,6 +685,7 @@
         "retouch_many": "Ritocco {{count}}",
         "retouch_other": "Ritocco {{count}}"
       },
+      "reducingShake": "Riduzione del mosso in corso...",
       "resetInpaintingTooltip": "Ripristina Inpainting",
       "settings": {
         "aiModelDownloading": "Download Modello AI: ",
@@ -1320,6 +1328,7 @@
         "faceMask": "Generazione maschera viso",
         "foregroundMask": "Generazione maschera primo piano",
         "normalMap": "Analisi delle superfici",
+        "shakeReduction": "Riduzione del mosso",
         "skyMask": "Generazione maschera cielo",
         "subjectMask": "Generazione maschera soggetto",
         "textMask": "Generazione maschera testo",
@@ -1368,16 +1377,21 @@
       "cameraSettings": "Impostazioni fotocamera",
       "colorLabel": "Etichetta colore",
       "dimensions": "Dimensioni",
+      "fewerSideBySide": "Meno foto affiancate",
       "metadata": "Metadati",
+      "moreSideBySide": "Più foto affiancate",
       "noMetadataAvailable": "Nessun metadato disponibile",
       "none": "Nessuno",
       "noTagsAdded": "Nessun tag aggiunto",
       "rateAndLabel": "Valuta ed Etichetta",
       "rating": "Valutazione",
+      "removeFromComparison": "Rimuovi dal confronto e deseleziona",
       "selectImagesToCompare": "Seleziona le immagini da confrontare",
+      "shownOfSelected": "{{shown}} di {{total}} selezionate visualizzate",
       "syncZoomAndPan": "Sincronizza zoom e panoramica",
       "tags": "Tag",
       "toggleFit": "Alterna 1:1 / Adatta",
+      "undoRemove": "Annulla rimozione",
       "vc": "CV"
     },
     "filterExit": {
@@ -1742,6 +1756,7 @@
         "pixelate": "Pixelatura",
         "presence": "Presenza",
         "relight": "Reilluminazione",
+        "shakeReduction": "Riduzione del mosso",
         "sharpness": "Nitidezza",
         "transformRotation": "Trasformazione e Rotazione",
         "vignette": "Vignettatura",
@@ -2038,7 +2053,7 @@
       "notAssigned": "Non assegnato",
       "optimization": "Ottimizzazione Dispositivo di Input",
       "optimizationDesc": "Ottimizza panoramica e zoom dell'area di lavoro per mouse o touchpad.",
-      "pressKey": "Premi un tasto... (Esc per cancellare)",
+      "pressKey": "Premi un tasto... (Esc per annullare)",
       "resetDefaults": "Ripristina Tutto ai Valori Predefiniti",
       "speed": "Velocità",
       "speedEdit": {
@@ -2085,6 +2100,7 @@
         "aiMapsMessage": "Vuoi davvero svuotare le mappe di profondità e normali?\n\nLe immagini che usano sfocatura obiettivo, nebbia o reilluminazione rigenereranno le mappe alla prossima apertura.",
         "aiMessage": "Sei sicuro di voler rimuovere tutti i tag generati dall'AI da tutte le immagini in tutte le cartelle principali attive?\n\nQuesto non influirà sui tag aggiunti dall'utente. Questa azione non può essere annullata.",
         "aiUpscaleMessage": "Vuoi davvero svuotare la cache di RapidRes?\n\nLe immagini con RapidRes attivo dovranno essere ingrandite di nuovo.",
+        "aiShakeReductionMessage": "Vuoi davvero svuotare la cache della riduzione del mosso?\n\nLe immagini con la riduzione del mosso attiva dovranno essere elaborate di nuovo.",
         "allMessage": "Sei sicuro di voler rimuovere tutti i tag generati dall'AI e aggiunti dall'utente da tutte le immagini in tutte le cartelle principali attive?\n\nQuesta azione non può essere annullata.",
         "cacheMessage": "Sei sicuro di voler cancellare la cache delle miniature?\n\nTutte le miniature dovranno essere rigenerate, operazione che potrebbe essere lenta per le cartelle di grandi dimensioni.",
         "confirmAiTitle": "Conferma Eliminazione Tag AI",
@@ -2129,7 +2145,8 @@
         "sidecarSuccess": "{{count}} file sidecar eliminati con successo.",
         "sidecarSuccess_one": "{{count}} file sidecar eliminato con successo.",
         "sidecarSuccess_many": "{{count}} file sidecar eliminati con successo.",
-        "sidecarSuccess_other": "{{count}} file sidecar eliminati con successo."
+        "sidecarSuccess_other": "{{count}} file sidecar eliminati con successo.",
+        "aiShakeReductionSuccess": "Cache della riduzione del mosso svuotata correttamente."
       },
       "storage": {
         "aiDenoise": "Riduzione rumore IA",
@@ -2138,6 +2155,8 @@
         "aiMapsDesc": "Usate da sfocatura obiettivo, nebbia e reilluminazione.",
         "aiUpscale": "RapidRes",
         "aiUpscaleDesc": "Ingrandimenti 2x di RapidRes in cache.",
+        "aiShakeReduction": "Riduzione del mosso",
+        "aiShakeReductionDesc": "Risultati della riduzione del mosso in cache.",
         "immich": "Immich",
         "immichDesc": "Originali scaricati. Al raggiungimento del limite vengono rimossi prima i più vecchi; le modifiche restano.",
         "logs": "Log",
@@ -2165,6 +2184,8 @@
       "totalUsed": "RapidRAW sta usando {{size}} su questo dispositivo."
     },
     "general": {
+      "checkForUpdates": "Controlla Aggiornamenti",
+      "checkForUpdatesDesc": "Verifica l'ultima versione su GitHub all'apertura della schermata iniziale.",
       "createXmp": "Crea File XMP Mancanti",
       "createXmpDesc": "Scrive un file XMP per le foto che non ne hanno uno, così le altre app vedono valutazioni, etichette colore e tag.",
       "displayEditIcon": "Mostra Icona Modifica",
@@ -2210,6 +2231,7 @@
         "copy_adjustments": "Copia regolazioni selezionate",
         "copy_files": "Copia file selezionati",
         "copy_image_path": "Copia il percorso delle immagini selezionate",
+        "cull_remove": "Rimuovi dal confronto di selezione",
         "cycle_zoom": "Ruota zoom",
         "delete_rejected": "Elimina file rifiutati",
         "delete_selected": "Elimina file selezionati",
@@ -2622,6 +2644,7 @@
         "depth": "Per il potente modello di stima della profondità monoculare che abilita le funzionalità di mascheratura di profondità AI.",
         "efficientsam3": "Per l'efficiente modello di segmentazione guidato da prompt, distillato da SAM 3, che alimenta le maschere AI di cielo e testo.",
         "ffmpeg": "Per le librerie che decodificano, riproducono ed esportano video e audio (LGPL).",
+        "fftformer": "Per il modello AI di rimozione della sfocatura alla base della riduzione del mosso, addestrato sul dataset RealBlur (MIT).",
         "lama": "Per il potente e semplice modello di inpainting delle immagini, che permette il riempimento in base al contenuto e la rimozione di oggetti.",
         "lensfun": "Per la sua inestimabile libreria open source e il database completo per la correzione automatica dell'obiettivo.",
         "libgphoto2": "Per la completa libreria di comunicazione con le fotocamere che alimenta il tethering e lo scatto remoto di RapidRAW.",
@@ -2634,7 +2657,9 @@
         "span": "Per il modello IA di base di RapidRes, l'ingrandimento 2x con IA di RapidRAW, perfezionato da RapidRAW sulla propria elaborazione RAW (di Philip Hofmann, CC BY 4.0).",
         "spektrafilm": "Per le LUT di emulazione pellicola su base spettrale di Andrea Volpato, che alimentano le emulazioni integrate di RapidRAW. Concesse in licenza CC BY-SA 4.0.",
         "you": "Per utilizzare e supportare RapidRAW. Il tuo interesse mantiene questo progetto vivo e in evoluzione.",
-        "youLabel": "Te"
+        "youLabel": "Te",
+        "deepfilternet": "Per il modello di miglioramento del parlato che separa le voci dal rumore di fondo nell'audio dei video (MIT/Apache-2.0).",
+        "demucs": "Per il modello Hybrid Transformer Demucs che separa la musica in batteria, basso, voce e altri strumenti (MIT)."
       },
       "title": "Ringraziamenti Speciali"
     },
@@ -3101,7 +3126,9 @@
       "editLook": "Modifica regolazioni",
       "eq": {
         "high": "Alti",
+        "highMid": "Medi alti",
         "low": "Bassi",
+        "lowMid": "Medi bassi",
         "mid": "Medi"
       },
       "fade": "Dissolvenza",
@@ -3205,7 +3232,15 @@
         "upper": "Maiuscolo",
         "lower": "Minuscolo"
       },
-      "backdropOpacity": "Opacità riquadro"
+      "backdropOpacity": "Opacità riquadro",
+      "channels": "Canali",
+      "channelModes": {
+        "stereo": "Stereo",
+        "mono": "Mono",
+        "left": "Sinistro",
+        "right": "Destro"
+      },
+      "duckFade": "Dissolvenza attenuazione"
     },
     "jobs": {
       "cancel": "Annulla",
@@ -3223,7 +3258,9 @@
         "loudness": "Loudness",
         "captions": "Trascrizione",
         "beats": "Rilevamento battiti",
-        "upload": "Caricamento su Immich"
+        "upload": "Caricamento su Immich",
+        "voice": "Separazione della voce",
+        "instruments": "Separazione degli strumenti"
       }
     },
     "keyframes": {
@@ -3467,7 +3504,12 @@
       "dragOut": "Trascina per spostare il punto di stacco",
       "collapse": "Comprimi timeline",
       "expand": "Espandi timeline",
-      "portraitLayout": "Layout verticale"
+      "portraitLayout": "Layout verticale",
+      "splitChannels": "Separa canali",
+      "renameTrack": "Rinomina traccia",
+      "trimLinkedHint": "Trascina per rifilare, {{alt}}+trascina per spostare il taglio, {{shift}}+trascina per rifilare solo questa clip",
+      "volumeHint": "Trascina per cambiare il volume, {{alt}}+clic per aggiungere o rimuovere un fotogramma chiave",
+      "normalizeLoudness": "Normalizza loudness"
     },
     "titles": {
       "presets": {
@@ -3666,7 +3708,29 @@
       "equalizer": "Equalizzatore",
       "enhance": "Migliora",
       "off": "Disattivato",
-      "compressorInfo": "Soglia {{threshold}} · Rapporto {{ratio}}:1"
+      "compressorInfo": "Soglia {{threshold}} · Rapporto {{ratio}}:1",
+      "loudnessFailed": "Impossibile misurare la loudness.",
+      "loudnessUnmeasured": "Alcune clip sono troppo brevi o silenziose per essere misurate.",
+      "loudnessLimited": "Alcune clip restano sotto l'obiettivo perché il loro volume è già al massimo.",
+      "separation": "Separazione",
+      "separationModes": {
+        "voice": "Voce",
+        "instruments": "Strumenti"
+      },
+      "separationTips": {
+        "voice": "Separa il parlato dal rumore di fondo",
+        "instruments": "Separa la musica in batteria, basso, voce e altri strumenti"
+      },
+      "separating": "Separazione… {{percent}}%",
+      "separationFailed": "Impossibile separare questo audio.",
+      "stems": {
+        "voice": "Voce",
+        "background": "Sottofondo",
+        "drums": "Batteria",
+        "bass": "Basso",
+        "other": "Altro",
+        "vocals": "Canto"
+      }
     },
     "timelapse": {
       "create": "Crea timelapse",

@@ -167,6 +167,7 @@ pub fn all_available_adjustments() -> HashSet<String> {
         "aiDenoiseDetail",
         "aiUpscaleEnabled",
         "aiUpscaleDetail",
+        "shakeReductionEnabled",
         "chromaticAberrationRedCyan",
         "chromaticAberrationBlueYellow",
         "negativeConversionEnabled",
@@ -620,6 +621,10 @@ pub fn default_ai_upscale_cache_limit_gb() -> u32 {
     25
 }
 
+pub fn default_ai_shake_reduction_cache_limit_gb() -> u32 {
+    25
+}
+
 pub fn default_thumbnail_cache_limit_gb() -> u32 {
     10
 }
@@ -839,6 +844,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub ai_upscale_cache_limit_gb: Option<u32>,
     #[serde(default)]
+    pub ai_shake_reduction_cache_limit_gb: Option<u32>,
+    #[serde(default)]
     pub video_cache_limit_gb: Option<u32>,
     #[serde(default)]
     pub export_worker_threads: Option<u32>,
@@ -873,6 +880,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub hide_collapsed_panels: Option<bool>,
     #[serde(default)]
+    pub check_for_updates: Option<bool>,
+    #[serde(default)]
     pub folder_icons: Option<HashMap<String, String>>,
     #[serde(default)]
     pub raw_preprocessing_color_nr: Option<f32>,
@@ -892,6 +901,8 @@ pub struct AppSettings {
     pub folder_tree_sort: Option<FolderTreeSort>,
     #[serde(default)]
     pub library_display_mode: Option<String>,
+    #[serde(default)]
+    pub culling_slots: Option<u32>,
     #[serde(default)]
     pub grouping: Option<String>,
     #[serde(default)]
@@ -1076,6 +1087,7 @@ impl Default for AppSettings {
             thumbnail_cache_limit_gb: Some(default_thumbnail_cache_limit_gb()),
             ai_maps_cache_limit_gb: Some(default_ai_maps_cache_limit_gb()),
             ai_upscale_cache_limit_gb: Some(default_ai_upscale_cache_limit_gb()),
+            ai_shake_reduction_cache_limit_gb: Some(default_ai_shake_reduction_cache_limit_gb()),
             video_cache_limit_gb: Some(default_video_cache_limit_gb()),
             export_worker_threads: None,
             export_memory_limit: None,
@@ -1093,6 +1105,7 @@ impl Default for AppSettings {
             enable_focus_mode: Some(false),
             enable_tool_focus_mode: Some(false),
             hide_collapsed_panels: Some(false),
+            check_for_updates: Some(true),
             folder_icons: Some(HashMap::new()),
             raw_preprocessing_color_nr: Some(0.5),
             capture_sharpening: Some(100.0),
@@ -1103,6 +1116,7 @@ impl Default for AppSettings {
             language: Some("en".to_string()),
             folder_tree_sort: Some(FolderTreeSort::default()),
             library_display_mode: Some("grid".to_string()),
+            culling_slots: Some(6),
             grouping: Some("off".to_string()),
             require_matching_exif: Some(false),
             group_edited_files: Some(true),

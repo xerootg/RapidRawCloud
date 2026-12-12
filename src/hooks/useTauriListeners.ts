@@ -12,7 +12,7 @@ import { useEditorStore } from '../store/useEditorStore';
 import { useUIStore } from '../store/useUIStore';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { useSyncStore } from '../store/useSyncStore';
-import { SyncConflict, SyncStatusDto } from '../types/sync';
+import { SyncConflict, SyncItemStateUpdate, SyncStatusDto } from '../types/sync';
 import { getVideo } from '../store/useVideoStore';
 import { photoEditorImage, shownContent } from '../store/videoIntegration';
 import { adjustmentsFromMetadata, fetchImageDefaults } from '../utils/developDefaults';
@@ -483,6 +483,37 @@ export function useTauriListeners({
           };
         });
       }),
+      listen<{ path: string; progress: number }>('ai-shake-reduction-progress', (event) => {
+        if (!isEffectActive) return;
+        const { path, progress } = event.payload;
+        useEditorStore.getState().setEditor((state) => ({
+          aiShakeReductionProgress: { ...state.aiShakeReductionProgress, [path]: progress },
+        }));
+      }),
+      listen<string>('ai-shake-reduction-ready', (event) => {
+        if (!isEffectActive) return;
+        useEditorStore.getState().setEditor((state) => {
+          const { [event.payload]: _, ...aiShakeReductionProgress } = state.aiShakeReductionProgress;
+          return {
+            aiShakeReductionProgress,
+            ...(state.selectedImage?.path === event.payload ? { adjustments: { ...state.adjustments } } : {}),
+          };
+        });
+      }),
+      listen<{ path: string; error: string }>('ai-shake-reduction-error', (event) => {
+        if (!isEffectActive) return;
+        const { path, error } = event.payload;
+        toast.error(`Shake Reduction failed: ${error}`);
+        useEditorStore.getState().setEditor((state) => {
+          const { [path]: _, ...aiShakeReductionProgress } = state.aiShakeReductionProgress;
+          return {
+            aiShakeReductionProgress,
+            ...(state.selectedImage?.path === path
+              ? { adjustments: { ...state.adjustments, shakeReductionEnabled: false } }
+              : {}),
+          };
+        });
+      }),
       listen<AiJobsStatus>('ai-jobs-status', (event) => {
         if (!isEffectActive) return;
         const { aiJobs, setProcess } = useProcessStore.getState();
@@ -565,37 +596,41 @@ export function useTauriListeners({
         }
       }),
       // ---- Cloud sync (ARCHITECTURE.md §3.8) ----
-      listen('sync-status', (event: any) => {
+      listen<SyncStatusDto>('sync-status', (event) => {
         if (!isEffectActive) return;
         const store = useSyncStore.getState();
-        store.setStatus(event.payload as SyncStatusDto);
+        store.setStatus(event.payload);
         if (store.available !== true) store.setAvailable(true);
       }),
-      listen('sync-item-state', (event: any) => {
+      listen<SyncItemStateUpdate | SyncItemStateUpdate[]>('sync-item-state', (event) => {
         if (!isEffectActive) return;
         // Batched payload: an array of {path, state}.
         const updates = Array.isArray(event.payload) ? event.payload : [event.payload];
         useSyncStore.getState().applyItemStates(updates);
       }),
-      listen('sync-hydrate-progress', (event: any) => {
+      listen<{ path: string; bytes: number; total: number }>('sync-hydrate-progress', (event) => {
         if (!isEffectActive) return;
         const { path, bytes, total } = event.payload;
         useSyncStore.getState().setHydrateProgress(path, { bytes, total });
       }),
-      listen('sync-hydrated', (event: any) => {
+      listen<{ path: string }>('sync-hydrated', (event) => {
         if (!isEffectActive) return;
         const { path } = event.payload;
         useSyncStore.getState().clearHydrateProgress(path);
         useSyncStore.getState().applyItemStates([{ path, state: 'hydrated' }]);
       }),
-      listen('sync-conflict', (event: any) => {
+      listen<SyncConflict>('sync-conflict', (event) => {
         if (!isEffectActive) return;
-        useSyncStore.getState().pushConflict(event.payload as SyncConflict);
+        useSyncStore.getState().pushConflict(event.payload);
       }),
-      listen('sync-error', (event: any) => {
+      listen<{ path?: string | null; message?: string } | string>('sync-error', (event) => {
         if (!isEffectActive) return;
-        const payload = event.payload ?? {};
-        useSyncStore.getState().setError({ path: payload.path ?? null, message: String(payload.message ?? payload) });
+        const payload = event.payload;
+        const error =
+          typeof payload === 'string'
+            ? { path: null, message: payload }
+            : { path: payload?.path ?? null, message: String(payload?.message ?? payload) };
+        useSyncStore.getState().setError(error);
       }),
     ];
 

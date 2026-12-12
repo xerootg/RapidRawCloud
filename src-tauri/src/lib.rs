@@ -111,20 +111,6 @@ pub fn effective_geometry_scale(base_to_output: f32, proxy_scale: f32) -> f32 {
     base_to_output * proxy_scale
 }
 
-/// §4.4: folds `proxy_scale` into a patched-base cache key so a proxy render
-/// and an original render of the same path/adjustments never share a cached
-/// stage. Identity at `1.0`, so normal-mode keys (and `cached_patched_image`
-/// hits) are exactly upstream's.
-pub fn proxy_cache_key(key: u64, proxy_scale: f32) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    if (proxy_scale - 1.0).abs() <= f32::EPSILON {
-        return key;
-    }
-    let mut hasher = DefaultHasher::new();
-    (key, proxy_scale.to_bits()).hash(&mut hasher);
-    hasher.finish()
-}
-
 #[cfg(target_os = "macos")]
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -193,7 +179,10 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     {
         if !is_headless {
-            builder = builder.plugin(tauri_plugin_wayland_nvidia_quirk::init());
+            builder = builder.setup(|app| {
+                platform::wayland_nvidia_quirk::setup(app.handle());
+                Ok(())
+            });
         }
     }
 
@@ -359,6 +348,7 @@ pub fn run() {
             if let Ok(cache_dir) = app_handle.path().app_cache_dir() {
                 crate::ai::denoise::initialize_cache_dir(&cache_dir);
                 crate::ai::upscale::initialize_cache_dir(&cache_dir);
+                crate::ai::shake_reduction::initialize_cache_dir(&cache_dir);
                 crate::effects::maps::initialize_cache_dir(cache_dir.clone());
                 crate::metadata::exif_cache::initialize_cache_dir(cache_dir.clone());
                 crate::app::storage::initialize_caches(cache_dir);
@@ -367,7 +357,8 @@ pub fn run() {
             {
                 let disks_app_handle = app_handle.clone();
                 std::thread::spawn(move || {
-                    let disks = sysinfo::Disks::new_with_refreshed_list();
+                    let disks = sysinfo::Disks::new_with_refreshed_list()
+                        .unwrap_or_else(|_| sysinfo::Disks::new().expect("sysinfo must support this platform"));
                     let state = disks_app_handle.state::<AppState>();
                     *state.disks_cache.lock().unwrap() = Some(disks);
                 });
@@ -448,7 +439,7 @@ pub fn run() {
                 );
                 log::info!(
                     "Wayland Nvidia quirk status: {:?}",
-                    tauri_plugin_wayland_nvidia_quirk::status()
+                    platform::wayland_nvidia_quirk::status()
                 );
             }
 
@@ -719,9 +710,11 @@ pub fn run() {
             image_load_epoch: AtomicUsize::new(0),
             full_warped_cache: Mutex::new(None),
             full_warped_build_lock: Mutex::new(()),
+            lazy_mask_source_cache: Mutex::new(None),
+            lazy_mask_source_lock: Mutex::new(()),
             wgpu_presented_generation: AtomicUsize::new(usize::MAX),
-            patched_cache: Mutex::new(None),
-            cleanup_source_cache: Mutex::new(None),
+            base_cache: Mutex::new(None),
+            base_build_lock: Mutex::new(()),
             working_cache: Mutex::new(None),
             decoded_image_cache: Mutex::new(DecodedImageCache::new(5)),
             decode_flights: Default::default(),
@@ -747,6 +740,7 @@ pub fn run() {
             render::commands::subscribe_analytics,
             render::commands::generate_preview_for_path,
             library::presets::generate_preset_preview,
+            render::commands::warp_grid,
             render::commands::generate_uncropped_preview,
             app::logging::get_log_file_path,
             app::logging::frontend_log,
@@ -799,6 +793,7 @@ pub fn run() {
             ai::commands::get_depth_preview,
             ai::denoise::clear_ai_denoise_cache,
             ai::upscale::clear_ai_upscale_cache,
+            ai::shake_reduction::clear_ai_shake_reduction_cache,
             ai::jobs::get_ai_jobs_status,
             ai::jobs::get_pending_ai_paths,
             ai::jobs::pause_ai_jobs,
@@ -808,10 +803,7 @@ pub fn run() {
             ai::jobs::retry_failed_ai_jobs,
             ai::commands::cancel_ai_task,
             retouch::inpainting::invoke_generative_replace_with_mask_def,
-            retouch::inpainting::generate_manual_cleanup_patch,
             retouch::inpainting::find_clone_source,
-            retouch::inpainting::generate_liquify_patch,
-            retouch::inpainting::generate_retouch_patch,
             decode::image_loader::load_image,
             decode::image_loader::is_image_cached,
             decode::image_preload::preload_images,
@@ -829,6 +821,9 @@ pub fn run() {
             adjustments::auto_straighten::calculate_auto_straighten,
             library::sidecars::apply_auto_straighten_to_paths,
             masks::generation::generate_mask_overlay,
+            masks::anchor::reanchor_sub_masks,
+            masks::anchor::reanchor_relight_lights,
+            masks::anchor::anchored_boxes,
             masks::generation::sample_mask_reference,
             library::listing::update_exif_fields,
             library::listing::get_supported_file_types,
@@ -966,6 +961,9 @@ pub fn run() {
             video::beats::video_beats,
             video::audio::video_audio_chunk,
             video::audio::video_duck_curves,
+            video::audio::video_item_loudness,
+            video::separation::video_separate,
+            video::separation::video_separation_status,
             video::captions::video_transcribe,
             video::captions::video_cancel_transcription,
             video::captions::video_speech_model_ready,
@@ -1145,7 +1143,12 @@ mod proxy_render_scale_tests {
         // A radial mask centered at ORIGINAL pixel (3000, 2000) must land at the
         // corresponding proxy-space point (1280, 853) on the 2560x1707 canvas.
         let def = radial_def(3000.0, 2000.0, 300.0);
-        let bmp = generate_mask_bitmap(&def, pw, ph, eff, (0.0, 0.0), None).expect("mask bitmap");
+        let content = crate::masks::generation::MaskContent {
+            image: None,
+            patches: &[],
+        };
+        let bmp =
+            generate_mask_bitmap(&def, pw, ph, eff, (0.0, 0.0), content).expect("mask bitmap");
         let (cx, cy) = centroid(&bmp).expect(
             "mask must be visible on the proxy canvas; a missing proxy_scale displaces it \
              off-canvas (to original coord 3000,2000 on a 2560x1707 base)",

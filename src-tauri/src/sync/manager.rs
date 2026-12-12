@@ -880,7 +880,7 @@ impl SyncManager {
 
     /// Creates a 0-byte cloud stub for a remote-only original at
     /// `image_path` (§3.5): writes the empty file, sets its mtime to the
-    /// remote original's `remote_mtime_unix` via `filetime` (so
+    /// remote original's `remote_mtime_unix` via std `FileTimes` (so
     /// `compute_thumbnail_cache_hash` stays stable across a later
     /// hydration), and records an `ItemState::Stub` item carrying the
     /// remote `blake3_hex`/`size` so hydration and the eviction gate have
@@ -2763,7 +2763,7 @@ mod imp {
 
         /// §3.5 stub creation — writes the 0-byte placeholder at
         /// `image_path`, sets its mtime to `remote_mtime_unix` via
-        /// `filetime`, and records an `ItemState::Stub` item carrying the
+        /// std `FileTimes`, and records an `ItemState::Stub` item carrying the
         /// remote `blake3_hex`/`size`/`verified_remote` facts.
         pub fn create_stub(
             &self,
@@ -2812,11 +2812,7 @@ mod imp {
                 std::fs::create_dir_all(parent).map_err(se)?;
             }
             std::fs::File::create(image_path).map_err(se)?;
-            filetime::set_file_mtime(
-                image_path,
-                filetime::FileTime::from_unix_time(remote_mtime_unix, 0),
-            )
-            .map_err(se)?;
+            rrcloud_core::mtime::set_mtime_unix(image_path, remote_mtime_unix).map_err(se)?;
 
             // The durable `ItemState::Stub` record carrying the verified
             // remote facts the hydration + eviction gate read. A remote-only
@@ -3280,12 +3276,9 @@ mod imp {
                 .truncate(true)
                 .open(path)
                 .map_err(se)?;
-            filetime::set_file_mtime(
+            rrcloud_core::mtime::set_mtime_unix(
                 path,
-                filetime::FileTime::from_unix_time(
-                    record.mtime_unix_ns.div_euclid(1_000_000_000),
-                    0,
-                ),
+                record.mtime_unix_ns.div_euclid(1_000_000_000),
             )
             .map_err(se)?;
             Ok(())

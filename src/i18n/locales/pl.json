@@ -159,6 +159,7 @@
       "color": "Kolor",
       "convertNegative": "Konwertuj negatyw",
       "dehaze": "Usuwanie mgły",
+      "enhance": "Ulepszanie",
       "luminance": "Luminancja",
       "negativeBlue": "Niebieski",
       "negativeContrast": "Gradacja papieru",
@@ -169,10 +170,11 @@
       "noiseReduction": "Redukcja szumu",
       "presence": "Prezencja",
       "redCyan": "Czerwony/Cyjan",
+      "shakeReduction": "Redukcja poruszenia",
+      "shakeReductionHint": "Usuwa rozmycie spowodowane poruszeniem aparatu za pomocą AI.",
       "sharpening": "Wyostrzanie",
       "sharpness": "Ostrość",
       "structure": "Struktura",
-      "superResolution": "RapidRes",
       "threshold": "Próg"
     },
     "effects": {
@@ -333,10 +335,12 @@
       "ratingLabel_many": "{{count}} Gwiazdek",
       "ratingLabel_other": "{{count}} Gwiazdek",
       "redo": "Ponów",
+      "reduceShake": "Redukuj poruszenie aparatu",
       "removeBlackWhite": "Usuń konwersję czarno-białą",
       "removeDenoise": "Usuń odszumianie",
       "removeLensCorrection": "Usuń korekcję obiektywu",
       "removeNegativeConversion": "Usuń konwersję negatywu",
+      "removeShakeReduction": "Usuń redukcję poruszenia",
       "removeSuperResolution": "Usuń RapidRes",
       "resetAdjustments": "Resetuj ustawienia",
       "resetToDefaults": "Resetuj do domyślnych",
@@ -455,6 +459,10 @@
       "resetAdjustments_few": "Resetuj ustawienia w {{count}} obrazach",
       "resetAdjustments_many": "Resetuj ustawienia w {{count}} obrazach",
       "resetAdjustments_other": "Resetuj ustawienia w {{count}} obrazach",
+      "shakeReduction_few": "Redukcja poruszenia",
+      "shakeReduction_many": "Redukcja poruszenia",
+      "shakeReduction_one": "Redukcja poruszenia",
+      "shakeReduction_other": "Redukcja poruszenia",
       "showExplorer": "Pokaż w eksploratorze plików",
       "superResolution_one": "RapidRes (2x)",
       "superResolution_few": "RapidRes (2x)",
@@ -725,6 +733,7 @@
         "retouch_many": "Retusz {{count}}",
         "retouch_other": "Retusz {{count}}"
       },
+      "reducingShake": "Trwa redukcja poruszenia...",
       "resetInpaintingTooltip": "Resetuj Inpainting",
       "settings": {
         "aiModelDownloading": "Pobieranie modelu AI: ",
@@ -1370,6 +1379,7 @@
         "faceMask": "Generowanie maski twarzy",
         "foregroundMask": "Generowanie maski pierwszego planu",
         "normalMap": "Analiza powierzchni",
+        "shakeReduction": "Redukcja poruszenia",
         "skyMask": "Generowanie maski nieba",
         "subjectMask": "Generowanie maski obiektu",
         "textMask": "Generowanie maski tekstowej",
@@ -1419,16 +1429,21 @@
       "cameraSettings": "Ustawienia aparatu",
       "colorLabel": "Etykieta koloru",
       "dimensions": "Wymiary",
+      "fewerSideBySide": "Mniej zdjęć obok siebie",
       "metadata": "Metadane",
+      "moreSideBySide": "Więcej zdjęć obok siebie",
       "noMetadataAvailable": "Brak dostępnych metadanych",
       "none": "Brak",
       "noTagsAdded": "Nie dodano tagów",
       "rateAndLabel": "Oceń i Oznacz",
       "rating": "Ocena",
+      "removeFromComparison": "Usuń z porównania i odznacz",
       "selectImagesToCompare": "Wybierz obrazy do porównania",
+      "shownOfSelected": "Wyświetlono {{shown}} z {{total}} zaznaczonych",
       "syncZoomAndPan": "Synchronizuj powiększenie i przesuwanie",
       "tags": "Tagi",
       "toggleFit": "Przełącz 1:1 / Dopasuj",
+      "undoRemove": "Cofnij usunięcie",
       "vc": "KW"
     },
     "filterExit": {
@@ -1800,6 +1815,7 @@
         "pixelate": "Pikselizacja",
         "presence": "Prezencja",
         "relight": "Ponowne oświetlenie",
+        "shakeReduction": "Redukcja poruszenia",
         "sharpness": "Ostrość",
         "transformRotation": "Przekształcanie i Obrót",
         "vignette": "Winieta",
@@ -2155,6 +2171,7 @@
         "aiMapsMessage": "Czy na pewno chcesz wyczyścić mapy głębi i normalnych?\n\nZdjęcia używające rozmycia obiektywu, mgły lub ponownego oświetlenia wygenerują mapy ponownie przy następnym otwarciu.",
         "aiMessage": "Czy na pewno chcesz usunąć wszystkie tagi generowane przez AI z wszystkich obrazów we wszystkich aktywnych folderach głównych?\n\nTo nie wpłynie na tagi dodane przez użytkownika. Tej akcji nie można cofnąć.",
         "aiUpscaleMessage": "Czy na pewno chcesz wyczyścić pamięć podręczną RapidRes?\n\nZdjęcia z włączonym RapidRes trzeba będzie powiększyć ponownie.",
+        "aiShakeReductionMessage": "Czy na pewno chcesz wyczyścić pamięć podręczną redukcji poruszenia?\n\nZdjęcia z włączoną redukcją poruszenia trzeba będzie przetworzyć ponownie.",
         "allMessage": "Czy na pewno chcesz usunąć wszystkie tagi generowane przez AI i dodane przez użytkownika z wszystkich obrazów we wszystkich aktywnych folderach głównych?\n\nTej akcji nie można cofnąć.",
         "cacheMessage": "Czy na pewno chcesz wyczyścić pamięć podręczną miniatur?\n\nWszystkie miniatury będą musiały zostać wygenerowane ponownie, co może zająć dużo czasu przy dużych folderach.",
         "confirmAiTitle": "Potwierdź usunięcie tagów AI",
@@ -2202,7 +2219,8 @@
         "sidecarSuccess_one": "Pomyślnie usunięto {{count}} plik sidecar.",
         "sidecarSuccess_few": "Pomyślnie usunięto {{count}} pliki sidecar.",
         "sidecarSuccess_many": "Pomyślnie usunięto {{count}} plików sidecar.",
-        "sidecarSuccess_other": "Pomyślnie usunięto {{count}} plików sidecar."
+        "sidecarSuccess_other": "Pomyślnie usunięto {{count}} plików sidecar.",
+        "aiShakeReductionSuccess": "Pamięć podręczna redukcji poruszenia została wyczyszczona."
       },
       "storage": {
         "aiDenoise": "Odszumianie AI",
@@ -2211,6 +2229,8 @@
         "aiMapsDesc": "Używane przez rozmycie obiektywu, mgłę i ponowne oświetlenie.",
         "aiUpscale": "RapidRes",
         "aiUpscaleDesc": "Zapisane powiększenia 2x RapidRes.",
+        "aiShakeReduction": "Redukcja poruszenia",
+        "aiShakeReductionDesc": "Zapisane wyniki redukcji poruszenia.",
         "immich": "Immich",
         "immichDesc": "Pobrane oryginały. Po osiągnięciu limitu najstarsze są usuwane; edycje zostają zachowane.",
         "logs": "Logi",
@@ -2238,6 +2258,8 @@
       "totalUsed": "RapidRAW zajmuje {{size}} na tym urządzeniu."
     },
     "general": {
+      "checkForUpdates": "Sprawdzaj aktualizacje",
+      "checkForUpdatesDesc": "Sprawdza najnowszą wersję na GitHubie po otwarciu ekranu startowego.",
       "createXmp": "Twórz brakujące pliki XMP",
       "createXmpDesc": "Zapisuje plik XMP dla zdjęć, które go nie mają, aby inne aplikacje widziały oceny, etykiety kolorów i tagi.",
       "displayEditIcon": "Wyświetl ikonę edycji",
@@ -2283,6 +2305,7 @@
         "copy_adjustments": "Kopiuj wybrane ustawienia",
         "copy_files": "Skopiuj wybrane pliki",
         "copy_image_path": "Kopiuj ścieżkę wybranych zdjęć",
+        "cull_remove": "Usuń z porównania selekcji",
         "cycle_zoom": "Przełącz przybliżenie",
         "delete_rejected": "Usuń odrzucone pliki",
         "delete_selected": "Usuń wybrane pliki",
@@ -2695,6 +2718,7 @@
         "depth": "Za zaawansowany model szacowania głębi, który włącza maskowanie oparte na głębi za pomocą AI.",
         "efficientsam3": "Za wydajny model segmentacji sterowany tekstem, wydestylowany z SAM 3, który napędza maski nieba i tekstu AI.",
         "ffmpeg": "Za biblioteki, które dekodują, odtwarzają i eksportują wideo i dźwięk (LGPL).",
+        "fftformer": "Za model AI usuwający rozmycie, na którym opiera się redukcja poruszenia, wytrenowany na zbiorze danych RealBlur (MIT).",
         "lama": "Za niesamowity model do inpaintingu obrazu, umożliwiający usuwanie obiektów z uwzględnieniem kontekstu.",
         "lensfun": "Za nieocenioną bibliotekę open-source z bogatą bazą obiektywów do automatycznej korekcji.",
         "libgphoto2": "Za kompleksową bibliotekę komunikacji z aparatami, napędzającą tethering i zdalne wyzwalanie w RapidRAW.",
@@ -2707,7 +2731,9 @@
         "span": "Za bazowy model AI w RapidRes, powiększaniu 2x AI w RapidRAW, dostrojony przez RapidRAW do własnego przetwarzania RAW (autor Philip Hofmann, CC BY 4.0).",
         "spektrafilm": "Za oparte na danych spektralnych LUT-y emulacji filmu autorstwa Andrei Volpato, napędzające wbudowane emulacje filmowe RapidRAW. Licencja CC BY-SA 4.0.",
         "you": "Za to, że używasz i wspierasz RapidRAW. Twoje zainteresowanie sprawia, że ten projekt nadal ewoluuje.",
-        "youLabel": "Ty"
+        "youLabel": "Ty",
+        "deepfilternet": "Za model poprawy mowy, który oddziela głosy od szumu tła w dźwięku filmów (MIT/Apache-2.0).",
+        "demucs": "Za model Hybrid Transformer Demucs, który rozdziela muzykę na perkusję, bas, wokal i inne instrumenty (MIT)."
       },
       "title": "Szczególne podziękowania"
     },
@@ -3181,7 +3207,9 @@
       "editLook": "Edytuj ustawienia",
       "eq": {
         "high": "Soprany",
+        "highMid": "Wysokie średnie",
         "low": "Basy",
+        "lowMid": "Niskie średnie",
         "mid": "Średnie"
       },
       "fade": "Zanikanie",
@@ -3288,7 +3316,15 @@
         "upper": "Wielkie litery",
         "lower": "Małe litery"
       },
-      "backdropOpacity": "Krycie podkładu"
+      "backdropOpacity": "Krycie podkładu",
+      "channels": "Kanały",
+      "channelModes": {
+        "stereo": "Stereo",
+        "mono": "Mono",
+        "left": "Lewy",
+        "right": "Prawy"
+      },
+      "duckFade": "Płynność ściszania"
     },
     "jobs": {
       "cancel": "Anuluj",
@@ -3306,7 +3342,9 @@
         "loudness": "Pomiar głośności",
         "captions": "Transkrypcja",
         "beats": "Wykrywanie bitów",
-        "upload": "Przesyłanie do Immich"
+        "upload": "Przesyłanie do Immich",
+        "voice": "Separacja głosu",
+        "instruments": "Separacja instrumentów"
       }
     },
     "keyframes": {
@@ -3552,7 +3590,12 @@
       "dragOut": "Przeciągnij, aby przesunąć punkt wyjścia",
       "collapse": "Zwiń oś czasu",
       "expand": "Rozwiń oś czasu",
-      "portraitLayout": "Układ pionowy"
+      "portraitLayout": "Układ pionowy",
+      "splitChannels": "Rozdziel kanały",
+      "renameTrack": "Zmień nazwę ścieżki",
+      "trimLinkedHint": "Przeciągnij, aby przyciąć, {{alt}}+przeciągnij, aby przesunąć cięcie, {{shift}}+przeciągnij, aby przyciąć tylko ten klip",
+      "volumeHint": "Przeciągnij, aby zmienić głośność, {{alt}}+kliknij, aby dodać lub usunąć klatkę kluczową",
+      "normalizeLoudness": "Normalizuj głośność"
     },
     "titles": {
       "presets": {
@@ -3755,7 +3798,29 @@
       "equalizer": "Korektor",
       "enhance": "Ulepsz",
       "off": "Wyłączone",
-      "compressorInfo": "Próg {{threshold}} · Współczynnik {{ratio}}:1"
+      "compressorInfo": "Próg {{threshold}} · Współczynnik {{ratio}}:1",
+      "loudnessFailed": "Nie udało się zmierzyć głośności.",
+      "loudnessUnmeasured": "Niektóre klipy są zbyt krótkie lub zbyt ciche, aby je zmierzyć.",
+      "loudnessLimited": "Niektóre klipy pozostają poniżej celu, bo ich głośność jest już maksymalna.",
+      "separation": "Separacja",
+      "separationModes": {
+        "voice": "Głos",
+        "instruments": "Instrumenty"
+      },
+      "separationTips": {
+        "voice": "Oddziela mowę od szumu tła",
+        "instruments": "Rozdziela muzykę na perkusję, bas, wokal i inne instrumenty"
+      },
+      "separating": "Separowanie… {{percent}}%",
+      "separationFailed": "Nie udało się rozdzielić tego dźwięku.",
+      "stems": {
+        "voice": "Głos",
+        "background": "Tło",
+        "drums": "Perkusja",
+        "bass": "Bas",
+        "other": "Inne",
+        "vocals": "Wokal"
+      }
     },
     "timelapse": {
       "create": "Utwórz film poklatkowy",

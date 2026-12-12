@@ -52,7 +52,7 @@ Design docs (read the relevant section before touching sync logic):
 
 **Separate Cargo projects, each with its own `Cargo.lock`, none in a shared workspace:**
 `src-tauri/`, `src-tauri/crates/rrcloud-core/`, `pairing/` (plus `protocol/tests/rust/`). Always `cd`
-into the crate directory before running `cargo`. `src-tauri/rust-toolchain.toml` pins Rust **1.98**,
+into the crate directory before running `cargo`. `src-tauri/rust-toolchain.toml` pins Rust **1.100**,
 and that pin also applies to `rrcloud-core` because rustup walks up the directory tree.
 
 ## The rules that matter most

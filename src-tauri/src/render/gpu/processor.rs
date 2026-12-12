@@ -107,7 +107,12 @@ pub(crate) fn read_buffer<T>(
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let data = consume(&buffer.slice(..).get_mapped_range());
+    let data = consume(
+        &buffer
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| e.to_string())?,
+    );
     buffer.unmap();
     Ok(data)
 }
@@ -170,14 +175,17 @@ pub(crate) fn read_texture_rows<T>(
         .map_err(|e| format!("Failed receiving GPU map result: {}", e))?;
     map_result.map_err(|e| e.to_string())?;
 
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mapped = buffer_slice.get_mapped_range();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+        let mapped = buffer_slice
+            .get_mapped_range()
+            .map_err(|e| format!("Failed mapping readback buffer: {}", e))?;
         let data = consume(&mapped, padded_bytes_per_row as usize);
         drop(mapped);
         output_buffer.unmap();
-        data
+        Ok(data)
     }))
-    .map_err(|_| "GPU device was lost while reading back the image".to_string())
+    .map_err(|_| "GPU device was lost while reading back the image".to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[repr(C)]
@@ -265,6 +273,8 @@ pub struct GpuProcessor {
     mask_cache: std::sync::Mutex<Option<MaskCache>>,
     motion_cache: std::sync::Mutex<Vec<(u64, Arc<MotionBlurred>)>>,
     pixelate_cache: std::sync::Mutex<Vec<(u64, Arc<GpuImageEntry>)>>,
+    denoise_cache: std::sync::Mutex<Vec<(u64, Arc<GpuImageEntry>)>>,
+    noise_profiles: std::sync::Mutex<Vec<(u64, Arc<crate::effects::denoise::NoiseProfile>)>>,
     motion_grain: std::sync::Mutex<Vec<(u64, f32)>>,
     ping_pong_view: wgpu::TextureView,
     sharpness_blur_view: wgpu::TextureView,
@@ -371,7 +381,7 @@ pub struct AnalyticsReadback {
     pub device: Arc<wgpu::Device>,
     pub buffer: wgpu::Buffer,
     pub pool: ReadbackPool,
-    pub submission: wgpu::SubmissionIndex,
+    pub submission: Option<wgpu::SubmissionIndex>,
     pub analytics: AnalyticsConfig,
     pub width: u32,
     pub height: u32,
@@ -410,7 +420,7 @@ fn complete_analytics_readback(readback: AnalyticsReadback) {
         });
 
     if let Err(e) = readback.device.poll(wgpu::PollType::Wait {
-        submission_index: Some(readback.submission),
+        submission_index: readback.submission,
         timeout: Some(std::time::Duration::from_secs(60)),
     }) {
         log::error!("Async analytics readback poll failed: {}", e);
@@ -420,7 +430,7 @@ fn complete_analytics_readback(readback: AnalyticsReadback) {
     if let Ok(Ok(())) = rx.recv() {
         let analytics = readback.analytics;
         let mapped = PooledReadback {
-            view: Some(readback.buffer.slice(..).get_mapped_range()),
+            view: readback.buffer.slice(..).get_mapped_range().ok(),
             buffer: readback.buffer,
             pool: readback.pool,
         };
@@ -533,6 +543,7 @@ impl GpuProcessor {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
 
         let ping_pong_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -558,6 +569,7 @@ impl GpuProcessor {
                 | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let tile_output_texture_view = tile_output_texture.create_view(&Default::default());
 
@@ -572,6 +584,8 @@ impl GpuProcessor {
             mask_cache: std::sync::Mutex::new(None),
             motion_cache: std::sync::Mutex::new(Vec::new()),
             pixelate_cache: std::sync::Mutex::new(Vec::new()),
+            denoise_cache: std::sync::Mutex::new(Vec::new()),
+            noise_profiles: std::sync::Mutex::new(Vec::new()),
             motion_grain: std::sync::Mutex::new(Vec::new()),
             ping_pong_view,
             sharpness_blur_view,
@@ -626,6 +640,7 @@ impl GpuProcessor {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::STORAGE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         };
@@ -1141,6 +1156,7 @@ impl GpuProcessor {
                         | wgpu::TextureUsages::COPY_DST
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 TextureDataOrder::MipMajor,
                 &data,
@@ -1263,8 +1279,10 @@ impl GpuProcessor {
                 needs: input.needs,
                 width: input.width,
                 height: input.height,
+                scale: input.scale,
                 transform_key: input.transform_key,
                 source_identity: input.source_identity,
+                noise_key: input.noise_key,
             },
             mask_view: output.mask_view,
         });
@@ -1275,6 +1293,102 @@ impl GpuProcessor {
             cache.push((key, Arc::clone(&blurred)));
         }
         Ok(Some(blurred))
+    }
+
+    fn noise_profile(
+        &self,
+        input: &GpuImageEntry,
+    ) -> Result<Arc<crate::effects::denoise::NoiseProfile>, String> {
+        let key = match input.footage {
+            true => crate::video::hash_of((input.noise_key, input.width, input.height)),
+            false => input.id,
+        };
+        let mut profiles = self
+            .noise_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, profile)) = profiles.iter().find(|(k, _)| *k == key) {
+            return Ok(Arc::clone(profile));
+        }
+        let profile = Arc::new(crate::effects::denoise::estimate(
+            &self.context,
+            &input.texture_view,
+            (input.width, input.height),
+            input.is_raw == 1,
+        )?);
+        if profiles.len() >= GPU_IMAGE_CACHE_ENTRIES {
+            profiles.remove(0);
+        }
+        profiles.push((key, Arc::clone(&profile)));
+        Ok(profile)
+    }
+
+    pub fn denoised(
+        &self,
+        input: &GpuImageEntry,
+        request: &RenderRequest,
+        mask_view: &wgpu::TextureView,
+    ) -> Result<Option<Arc<GpuImageEntry>>, String> {
+        let layers =
+            (request.mask_bitmaps.len() as u32).min(mask_view.texture().depth_or_array_layers());
+        let Some(denoise) = crate::effects::denoise::Denoise::new(&request.adjustments, layers)
+        else {
+            return Ok(None);
+        };
+        let mask_key = match denoise.masked() {
+            true => request.mask_cache_key,
+            false => Some(0),
+        };
+        let key = mask_key
+            .filter(|_| !input.footage)
+            .map(|mask_key| denoise.cache_key(input.id, mask_key));
+        let mut cache = self.denoise_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, entry)) = key.and_then(|key| cache.iter().find(|(k, _)| *k == key)) {
+            return Ok(Some(Arc::clone(entry)));
+        }
+        let profile = self.noise_profile(input)?;
+        if !profile.usable() && !input.footage {
+            return Ok(None);
+        }
+        let size = (input.width, input.height);
+        let output =
+            crate::render::gpu::compute::encode(&self.context, |enc| match profile.usable() {
+                true => denoise.encode(
+                    enc,
+                    &input.texture_view,
+                    size,
+                    input.scale,
+                    input.is_raw == 1,
+                    mask_view,
+                    &profile,
+                ),
+                false => crate::effects::denoise::opaque(enc, &input.texture_view, size),
+            })?;
+        let entry = Arc::new(GpuImageEntry {
+            id: NEXT_GPU_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+            texture: output.texture.clone(),
+            texture_view: output.view.clone(),
+            gf_coeffs_view: input.gf_coeffs_view.clone(),
+            tone_base_view: input.tone_base_view.clone(),
+            haze_view: input.haze_view.clone(),
+            airlight_view: input.airlight_view.clone(),
+            is_raw: input.is_raw,
+            footage: input.footage,
+            needs: input.needs,
+            width: input.width,
+            height: input.height,
+            scale: input.scale,
+            transform_key: input.transform_key,
+            source_identity: input.source_identity,
+            noise_key: input.noise_key,
+        });
+        if let Some(key) = key {
+            if cache.len() >= GPU_IMAGE_CACHE_ENTRIES {
+                cache.remove(0);
+            }
+            cache.push((key, Arc::clone(&entry)));
+        }
+        Ok(Some(entry))
     }
 
     pub fn pixelated(
@@ -1326,8 +1440,10 @@ impl GpuProcessor {
             needs: input.needs,
             width: input.width,
             height: input.height,
+            scale: input.scale,
             transform_key: input.transform_key,
             source_identity: input.source_identity,
+            noise_key: input.noise_key,
         });
         if let Some(key) = key {
             if cache.len() >= GPU_IMAGE_CACHE_ENTRIES {
@@ -1418,6 +1534,7 @@ impl GpuProcessor {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
         let device = &self.context.device;
         let working_texture = device.create_texture(&descriptor("Working Output Texture"));
@@ -1569,6 +1686,7 @@ impl GpuProcessor {
                     | wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&Default::default());
         let created = Arc::new(HighPrecisionTile { texture, view });
@@ -1609,6 +1727,7 @@ impl GpuProcessor {
         if request.lut.is_none() {
             request.adjustments.global.has_lut = 0;
         }
+        request.adjustments.global.texel_scale = input.scale;
         let input_texture_view = &input.texture_view;
         let gf_coeffs_view = &input.gf_coeffs_view;
         let tone_base_view = &input.tone_base_view;

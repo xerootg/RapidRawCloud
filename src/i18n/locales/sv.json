@@ -159,6 +159,7 @@
       "color": "Färg",
       "convertNegative": "Konvertera negativ",
       "dehaze": "Ta bort dis",
+      "enhance": "Förbättring",
       "luminance": "Luminans",
       "negativeBlue": "Blå",
       "negativeContrast": "Pappersgradation",
@@ -169,10 +170,11 @@
       "noiseReduction": "Brusreducering",
       "presence": "Närvaro",
       "redCyan": "Röd/cyan",
+      "shakeReduction": "Skakreducering",
+      "shakeReductionHint": "Tar bort oskärpa från kameraskakning med AI.",
       "sharpening": "Skärpning",
       "sharpness": "Skärpa",
       "structure": "Struktur",
-      "superResolution": "RapidRes",
       "threshold": "Tröskelvärde"
     },
     "effects": {
@@ -331,10 +333,12 @@
       "ratingLabel_one": "{{count}} stjärna",
       "ratingLabel_other": "{{count}} stjärnor",
       "redo": "Gör om",
+      "reduceShake": "Minska kameraskakning",
       "removeBlackWhite": "Ta bort svartvitt",
       "removeDenoise": "Ta bort brusreducering",
       "removeLensCorrection": "Ta bort objektivkorrigering",
       "removeNegativeConversion": "Ta bort negativkonvertering",
+      "removeShakeReduction": "Ta bort skakreducering",
       "removeSuperResolution": "Ta bort RapidRes",
       "resetAdjustments": "Återställ justeringar",
       "resetToDefaults": "Återställ till standardvärden",
@@ -421,6 +425,8 @@
       "renameImage_other": "Byt namn på {{count}} bilder",
       "resetAdjustments_one": "Återställ justeringar",
       "resetAdjustments_other": "Återställ justeringar för {{count}} bilder",
+      "shakeReduction_one": "Skakreducering",
+      "shakeReduction_other": "Skakreducering",
       "showExplorer": "Visa i filhanteraren",
       "superResolution_one": "RapidRes (2x)",
       "superResolution_other": "RapidRes (2x)",
@@ -631,6 +637,7 @@
         "retouch_one": "Retusch {{count}}",
         "retouch_other": "Retusch {{count}}"
       },
+      "reducingShake": "Kör skakreducering...",
       "resetInpaintingTooltip": "Återställ ifyllning",
       "settings": {
         "aiModelDownloading": "AI-modell hämtas: ",
@@ -1270,6 +1277,7 @@
         "faceMask": "Genererar ansiktsmask",
         "foregroundMask": "Genererar förgrundsmask",
         "normalMap": "Analyserar ytor",
+        "shakeReduction": "Skakreducering",
         "skyMask": "Genererar himmelsmask",
         "subjectMask": "Genererar motivmask",
         "textMask": "Genererar mask från text",
@@ -1317,16 +1325,21 @@
       "cameraSettings": "Kamerainställningar",
       "colorLabel": "Färgetikett",
       "dimensions": "Mått",
+      "fewerSideBySide": "Färre bilder sida vid sida",
       "metadata": "Metadata",
+      "moreSideBySide": "Fler bilder sida vid sida",
       "noMetadataAvailable": "Inga metadata tillgängliga",
       "none": "Ingen",
       "noTagsAdded": "Inga taggar har lagts till",
       "rateAndLabel": "Betygsätt och märk",
       "rating": "Betyg",
+      "removeFromComparison": "Ta bort från jämförelsen och avmarkera",
       "selectImagesToCompare": "Välj bilder att jämföra",
+      "shownOfSelected": "Visar {{shown}} av {{total}} markerade",
       "syncZoomAndPan": "Synkronisera zoom och panorering",
       "tags": "Taggar",
       "toggleFit": "Växla mellan 1:1 och anpassad storlek",
+      "undoRemove": "Ångra borttagning",
       "vc": "VK"
     },
     "filterExit": {
@@ -1684,6 +1697,7 @@
         "pixelate": "Pixla",
         "presence": "Närvaro",
         "relight": "Ny ljussättning",
+        "shakeReduction": "Skakreducering",
         "sharpness": "Skärpa",
         "transformRotation": "Transformering och rotation",
         "vignette": "Vinjettering",
@@ -1968,7 +1982,7 @@
       "notAssigned": "Inte tilldelad",
       "optimization": "Optimering för inmatningsenhet",
       "optimizationDesc": "Anpassar panorering och zoomning av bildytan för mus eller styrplatta.",
-      "pressKey": "Tryck på en tangent... (Esc för att rensa)",
+      "pressKey": "Tryck på en tangent... (Esc för att avbryta)",
       "resetDefaults": "Återställ allt till standardvärden",
       "speed": "Hastighet",
       "speedEdit": {
@@ -2015,6 +2029,7 @@
         "aiMapsMessage": "Vill du verkligen rensa djup- och normalkartorna?\n\nBilder som använder objektivoskärpa, dimma eller ny ljussättning får sina kartor återskapade nästa gång de öppnas.",
         "aiMessage": "Vill du verkligen ta bort alla AI-genererade taggar från alla bilder i alla aktiva rotmappar?\n\nTaggar som du själv har lagt till påverkas inte. Åtgärden kan inte ångras.",
         "aiUpscaleMessage": "Vill du verkligen rensa RapidRes-cachen?\n\nBilder med RapidRes aktiverat måste skalas upp igen.",
+        "aiShakeReductionMessage": "Vill du verkligen rensa cachen för skakreducering?\n\nBilder med skakreducering aktiverad måste bearbetas igen.",
         "allMessage": "Vill du verkligen ta bort alla AI-genererade och egna taggar från alla bilder i alla aktiva rotmappar?\n\nÅtgärden kan inte ångras.",
         "cacheMessage": "Vill du verkligen rensa miniatyrcachen?\n\nAlla miniatyrer måste återskapas, vilket kan ta tid för stora mappar.",
         "confirmAiTitle": "Bekräfta borttagning av AI-taggar",
@@ -2044,6 +2059,7 @@
       "show": "Visa",
       "statuses": {
         "aiDenoiseSuccess": "Cachen för AI-brusreducering har rensats.",
+        "aiShakeReductionSuccess": "Cachen för skakreducering har rensats.",
         "aiSuccess": "{{count}} filer uppdaterade. AI-taggarna har tagits bort.",
         "aiSuccess_one": "{{count}} fil uppdaterad. AI-taggarna har tagits bort.",
         "aiSuccess_other": "{{count}} filer uppdaterade. AI-taggarna har tagits bort.",
@@ -2065,6 +2081,8 @@
         "aiMapsDesc": "Används för objektivoskärpa, dimma och ny ljussättning.",
         "aiUpscale": "RapidRes",
         "aiUpscaleDesc": "Cachade bilder som skalats upp 2× med RapidRes.",
+        "aiShakeReduction": "Skakreducering",
+        "aiShakeReductionDesc": "Cachade resultat från skakreducering.",
         "immich": "Immich",
         "immichDesc": "Hämtade original. Vid gränsen tas de äldsta bort först. Redigeringar behålls.",
         "logs": "Loggar",
@@ -2092,6 +2110,8 @@
       "totalUsed": "RapidRAW använder {{size}} på den här enheten."
     },
     "general": {
+      "checkForUpdates": "Sök efter uppdateringar",
+      "checkForUpdatesDesc": "Hämtar senaste versionen från GitHub när startskärmen öppnas.",
       "createXmp": "Skapa saknade XMP-filer",
       "createXmpDesc": "Skriver en XMP-fil för foton som saknar en, så att andra appar ser dina betyg, färgetiketter och taggar.",
       "displayEditIcon": "Visa redigeringsikon",
@@ -2137,6 +2157,7 @@
         "copy_adjustments": "Kopiera valda justeringar",
         "copy_files": "Kopiera markerade filer",
         "copy_image_path": "Kopiera sökvägarna till markerade bilder",
+        "cull_remove": "Ta bort från gallringsjämförelsen",
         "cycle_zoom": "Växla zoom",
         "delete_rejected": "Radera bortvalda filer",
         "delete_selected": "Radera markerade filer",
@@ -2549,6 +2570,7 @@
         "depth": "För den kraftfulla modellen för monokulär djupskattning som möjliggör AI-baserad djupmaskning.",
         "efficientsam3": "För den effektiva segmenteringsmodellen med promptstöd, destillerad från SAM 3, som används för AI-baserade himmels- och textmasker.",
         "ffmpeg": "För biblioteken som avkodar, spelar upp och exporterar video och ljud (LGPL).",
+        "fftformer": "För AI-modellen för borttagning av oskärpa bakom skakreduceringen, tränad på datamängden RealBlur (MIT).",
         "lama": "För den kraftfulla och enkla modellen för bildifyllning, som möjliggör innehållsanpassad fyllning och borttagning av objekt.",
         "lensfun": "För dess ovärderliga bibliotek med öppen källkod och omfattande databas för automatisk objektivkorrigering.",
         "libgphoto2": "För det omfattande biblioteket för kamerakommunikation som används för RapidRAW:s direktfotografering och fjärrstyrda fotografering.",
@@ -2561,7 +2583,9 @@
         "span": "För AI-grundmodellen bakom RapidRes, RapidRAW:s AI-uppskalning med 2×, som RapidRAW har finjusterat för sin egen RAW-bearbetning (av Philip Hofmann, CC BY 4.0).",
         "spektrafilm": "För Andrea Volpatos spektralt baserade LUT:ar för filmsimulering, som används i RapidRAW:s inbyggda filmsimuleringar. Licensierade under CC BY-SA 4.0.",
         "you": "För att du använder och stöder RapidRAW. Ditt intresse håller projektet vid liv och driver det framåt.",
-        "youLabel": "Du"
+        "youLabel": "Du",
+        "deepfilternet": "För talförbättringsmodellen som skiljer röster från bakgrundsljud i videoljud (MIT/Apache-2.0).",
+        "demucs": "För Hybrid Transformer Demucs-modellen som delar upp musik i trummor, bas, sång och andra instrument (MIT)."
       },
       "title": "Särskilt tack"
     },
@@ -3021,7 +3045,9 @@
       "editLook": "Redigera justeringar",
       "eq": {
         "high": "Diskant",
+        "highMid": "Hög mellan",
         "low": "Bas",
+        "lowMid": "Låg mellan",
         "mid": "Mellan"
       },
       "fade": "Toning",
@@ -3122,7 +3148,15 @@
         "upper": "Versaler",
         "lower": "Gemener"
       },
-      "backdropOpacity": "Opacitet för textbakgrund"
+      "backdropOpacity": "Opacitet för textbakgrund",
+      "channels": "Kanaler",
+      "channelModes": {
+        "stereo": "Stereo",
+        "mono": "Mono",
+        "left": "Vänster",
+        "right": "Höger"
+      },
+      "duckFade": "Sänkningsövergång"
     },
     "jobs": {
       "cancel": "Avbryt",
@@ -3140,7 +3174,9 @@
         "loudness": "Ljudstyrka",
         "captions": "Transkribering",
         "beats": "Taktslagsavkänning",
-        "upload": "Uppladdning till Immich"
+        "upload": "Uppladdning till Immich",
+        "voice": "Röstseparering",
+        "instruments": "Instrumentseparering"
       }
     },
     "keyframes": {
@@ -3382,7 +3418,12 @@
       "dragOut": "Dra för att flytta utpunkten",
       "collapse": "Fäll ihop tidslinjen",
       "expand": "Fäll ut tidslinjen",
-      "portraitLayout": "Stående layout"
+      "portraitLayout": "Stående layout",
+      "splitChannels": "Dela upp kanaler",
+      "renameTrack": "Byt namn på spår",
+      "trimLinkedHint": "Dra för att trimma, {{alt}}+dra för att rulla, {{shift}}+dra för att bara trimma det här klippet",
+      "volumeHint": "Dra för att ändra volymen, {{alt}}+klicka för att lägga till eller ta bort en nyckelbildruta",
+      "normalizeLoudness": "Normalisera ljudstyrka"
     },
     "titles": {
       "presets": {
@@ -3577,7 +3618,29 @@
       "equalizer": "Equalizer",
       "enhance": "Förbättra",
       "off": "Av",
-      "compressorInfo": "Tröskel {{threshold}} · Förhållande {{ratio}}:1"
+      "compressorInfo": "Tröskel {{threshold}} · Förhållande {{ratio}}:1",
+      "loudnessFailed": "Kunde inte mäta ljudstyrkan.",
+      "loudnessUnmeasured": "Vissa klipp är för korta eller för tysta för att mätas.",
+      "loudnessLimited": "Vissa klipp hamnar under målet eftersom volymen redan är på max.",
+      "separation": "Separering",
+      "separationModes": {
+        "voice": "Röst",
+        "instruments": "Instrument"
+      },
+      "separationTips": {
+        "voice": "Skiljer tal från bakgrundsljud",
+        "instruments": "Delar upp musik i trummor, bas, sång och andra instrument"
+      },
+      "separating": "Separerar… {{percent}} %",
+      "separationFailed": "Det gick inte att separera ljudet.",
+      "stems": {
+        "voice": "Röst",
+        "background": "Bakgrund",
+        "drums": "Trummor",
+        "bass": "Bas",
+        "other": "Övrigt",
+        "vocals": "Sång"
+      }
     },
     "timelapse": {
       "create": "Skapa timelapse",

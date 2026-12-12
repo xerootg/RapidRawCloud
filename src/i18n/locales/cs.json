@@ -159,6 +159,7 @@
       "color": "Barva",
       "convertNegative": "Převést negativ",
       "dehaze": "Odmlžení",
+      "enhance": "Vylepšení",
       "luminance": "Jas",
       "negativeBlue": "Modrá",
       "negativeContrast": "Gradace papíru",
@@ -169,10 +170,11 @@
       "noiseReduction": "Redukce šumu",
       "presence": "Prezence",
       "redCyan": "Červená/Azurová",
+      "shakeReduction": "Redukce roztřesení",
+      "shakeReductionHint": "Odstraní rozmazání způsobené roztřesením pomocí AI.",
       "sharpening": "Doostření",
       "sharpness": "Ostrost",
       "structure": "Struktura",
-      "superResolution": "RapidRes",
       "threshold": "Práh"
     },
     "effects": {
@@ -333,10 +335,12 @@
       "ratingLabel_many": "{{count}} hvězdičky",
       "ratingLabel_other": "{{count}} hvězdiček",
       "redo": "Znovu",
+      "reduceShake": "Redukovat roztřesení fotoaparátu",
       "removeBlackWhite": "Odebrat černobílou",
       "removeDenoise": "Odebrat odšumění",
       "removeLensCorrection": "Odebrat korekci objektivu",
       "removeNegativeConversion": "Odebrat převod negativu",
+      "removeShakeReduction": "Odebrat redukci roztřesení",
       "removeSuperResolution": "Odebrat RapidRes",
       "resetAdjustments": "Obnovit nastavení",
       "resetToDefaults": "Obnovit na výchozí",
@@ -455,6 +459,10 @@
       "resetAdjustments_few": "Obnovit úpravy u {{count}} snímků",
       "resetAdjustments_many": "Obnovit úpravy u {{count}} snímku",
       "resetAdjustments_other": "Obnovit úpravy u {{count}} snímků",
+      "shakeReduction_few": "Redukce roztřesení",
+      "shakeReduction_many": "Redukce roztřesení",
+      "shakeReduction_one": "Redukce roztřesení",
+      "shakeReduction_other": "Redukce roztřesení",
       "showExplorer": "Zobrazit v Průzkumníku souborů",
       "superResolution_one": "RapidRes (2x)",
       "superResolution_few": "RapidRes (2x)",
@@ -725,6 +733,7 @@
         "retouch_many": "Retuš {{count}}",
         "retouch_other": "Retuš {{count}}"
       },
+      "reducingShake": "Probíhá redukce roztřesení...",
       "resetInpaintingTooltip": "Obnovit AI retuš",
       "settings": {
         "aiModelDownloading": "Stažení modelu AI: ",
@@ -1370,6 +1379,7 @@
         "faceMask": "Generování masky obličeje",
         "foregroundMask": "Vytváření masky popředí",
         "normalMap": "Analýza povrchů",
+        "shakeReduction": "Redukce roztřesení",
         "skyMask": "Vytváření masky oblohy",
         "subjectMask": "Vytváření masky objektu",
         "textMask": "Vytváření textové masky",
@@ -1419,16 +1429,21 @@
       "cameraSettings": "Nastavení fotoaparátu",
       "colorLabel": "Barevný štítek",
       "dimensions": "Rozměry",
+      "fewerSideBySide": "Méně snímků vedle sebe",
       "metadata": "Metadata",
+      "moreSideBySide": "Více snímků vedle sebe",
       "noMetadataAvailable": "Nejsou k dispozici žádná metadata",
       "none": "Žádné",
       "noTagsAdded": "Nebyly přidány žádné značky",
       "rateAndLabel": "Hodnocení a štítek",
       "rating": "Hodnocení",
+      "removeFromComparison": "Odebrat z porovnání a zrušit výběr",
       "selectImagesToCompare": "Vyberte snímky k porovnání",
+      "shownOfSelected": "Zobrazeno {{shown}} z {{total}} vybraných",
       "syncZoomAndPan": "Synchronizovat přiblížení a posun",
       "tags": "Tagy",
       "toggleFit": "Přepnout 1:1 / Přizpůsobit",
+      "undoRemove": "Vrátit odebrání",
       "vc": "VC"
     },
     "filterExit": {
@@ -1800,6 +1815,7 @@
         "pixelate": "Pixelizace",
         "presence": "Prezence",
         "relight": "Přesvětlení",
+        "shakeReduction": "Redukce roztřesení",
         "sharpness": "Ostrost",
         "transformRotation": "Transformace a rotace",
         "vignette": "Viněta",
@@ -2108,7 +2124,7 @@
       "notAssigned": "Nezařazeno",
       "optimization": "Optimalizace vstupního zařízení",
       "optimizationDesc": "Ladí posouvání a přibližování plátna pro myš nebo touchpad.",
-      "pressKey": "Stiskněte klávesu... (Esc pro vymazání)",
+      "pressKey": "Stiskněte klávesu... (Esc pro zrušení)",
       "resetDefaults": "Obnovit vše na výchozí",
       "speed": "Rychlost",
       "speedEdit": {
@@ -2155,6 +2171,7 @@
         "aiMapsMessage": "Opravdu chcete vymazat hloubkové a normálové mapy?\n\nObrázky s rozostřením objektivu, mlhou nebo přesvícením si mapy při dalším otevření vytvoří znovu.",
         "aiMessage": "Opravdu chcete odstranit všechny značky generované AI ze všech snímků ve všech aktivních kořenových složkách?\n\nUživatelem přidané značky tím nebudou dotčeny. Tuto akci nelze vrátit.",
         "aiUpscaleMessage": "Opravdu chcete vymazat mezipaměť RapidRes?\n\nSnímky se zapnutým RapidRes bude nutné znovu zvětšit.",
+        "aiShakeReductionMessage": "Opravdu chcete vymazat mezipaměť redukce roztřesení?\n\nSnímky se zapnutou redukcí roztřesení bude nutné znovu zpracovat.",
         "allMessage": "Opravdu chcete odstranit všechny značky generované umělou inteligencí i přidané uživatelem ze všech snímků ve všech aktivních kořenových složkách?\n\nTuto akci nelze vrátit.",
         "cacheMessage": "Opravdu chcete vymazat mezipaměť miniatur?\n\nVšechny miniatury bude nutné znovu vygenerovat, což může u velkých složek trvat dlouho.",
         "confirmAiTitle": "Potvrďte smazání značky AI",
@@ -2202,7 +2219,8 @@
         "sidecarSuccess_one": "{{count}} sidecar soubor byl úspěšně odstraněn.",
         "sidecarSuccess_few": "{{count}} sidecar soubory byly úspěšně odstraněny.",
         "sidecarSuccess_many": "{{count}} sidecar souboru bylo úspěšně odstraněno.",
-        "sidecarSuccess_other": "{{count}} sidecar souborů bylo úspěšně odstraněno."
+        "sidecarSuccess_other": "{{count}} sidecar souborů bylo úspěšně odstraněno.",
+        "aiShakeReductionSuccess": "Mezipaměť redukce roztřesení byla úspěšně vymazána."
       },
       "storage": {
         "aiDenoise": "AI odšumění",
@@ -2211,6 +2229,8 @@
         "aiMapsDesc": "Používá je rozostření objektivu, mlha a přesvícení.",
         "aiUpscale": "RapidRes",
         "aiUpscaleDesc": "Uložená 2x zvětšení RapidRes.",
+        "aiShakeReduction": "Redukce roztřesení",
+        "aiShakeReductionDesc": "Uložené výsledky redukce roztřesení.",
         "immich": "Immich",
         "immichDesc": "Stažené originály. Po dosažení limitu se odstraní nejstarší; úpravy zůstanou zachovány.",
         "logs": "Protokoly",
@@ -2238,6 +2258,8 @@
       "totalUsed": "RapidRAW na tomto zařízení zabírá {{size}}."
     },
     "general": {
+      "checkForUpdates": "Kontrolovat aktualizace",
+      "checkForUpdatesDesc": "Při otevření úvodní obrazovky zjistí nejnovější verzi na GitHubu.",
       "createXmp": "Vytvořit chybějící soubory XMP",
       "createXmpDesc": "Zapíše soubor XMP k fotkám, které ho nemají, aby ostatní aplikace viděly hodnocení, barevné štítky a značky.",
       "displayEditIcon": "Zobrazit ikonu úprav",
@@ -2283,6 +2305,7 @@
         "copy_adjustments": "Zkopírovat vybrané úpravy",
         "copy_files": "Kopírovat vybrané soubory",
         "copy_image_path": "Kopírovat cestu vybraných snímků",
+        "cull_remove": "Odebrat z porovnání při výběru",
         "cycle_zoom": "Cyklický zoom",
         "delete_rejected": "Smazat odmítnuté soubory",
         "delete_selected": "Smazat vybrané soubory",
@@ -2695,6 +2718,7 @@
         "depth": "Pro výkonný monokulární model odhadu hloubky, který umožňuje AI hloubkové maskování.",
         "efficientsam3": "Za efektivní segmentační model ovládaný textem, odvozený od SAM 3, který pohání AI masky oblohy a textu.",
         "ffmpeg": "Za knihovny, které dekódují, přehrávají a exportují video a zvuk (LGPL).",
+        "fftformer": "Za AI model pro odstranění rozmazání, na kterém stojí redukce roztřesení, trénovaný na datové sadě RealBlur (MIT).",
         "lama": "Pro výkonný a jednoduchý model malování snímků, který umožňuje výplň a odstraňování objektů s ohledem na obsah.",
         "lensfun": "Pro svou neocenitelnou open-source knihovnu a komplexní databázi pro automatickou korekci objektivů.",
         "libgphoto2": "Pro komplexní knihovnu pro komunikaci s fotoaparátem, která pohání tethering a vzdálené snímání v RapidRAW.",
@@ -2707,7 +2731,9 @@
         "span": "Za základní model AI pro RapidRes, 2x AI zvětšování v RapidRAW, který RapidRAW doladil na vlastním zpracování RAW (autor Philip Hofmann, CC BY 4.0).",
         "spektrafilm": "Pro spektrálně založené filmové emulační LUT od Andrey Volpata, použité pro vestavěné filmové emulace v RapidRAW. Licence CC BY-SA 4.0.",
         "you": "Za používání a podporu RapidRAW. Váš zájem udržuje tento projekt živý a rozvíjející se.",
-        "youLabel": "Vy"
+        "youLabel": "Vy",
+        "deepfilternet": "Za model pro vylepšení řeči, který ve zvuku videí odděluje hlasy od hluku v pozadí (MIT/Apache-2.0).",
+        "demucs": "Za model Hybrid Transformer Demucs, který rozděluje hudbu na bicí, basu, zpěv a ostatní nástroje (MIT)."
       },
       "title": "Zvláštní poděkování"
     },
@@ -3181,7 +3207,9 @@
       "editLook": "Otevřít úpravy",
       "eq": {
         "high": "Výšky",
+        "highMid": "Vyšší středy",
         "low": "Basy",
+        "lowMid": "Nižší středy",
         "mid": "Středy"
       },
       "fade": "Prolínání",
@@ -3288,7 +3316,15 @@
         "upper": "Velká písmena",
         "lower": "Malá písmena"
       },
-      "backdropOpacity": "Neprůhlednost podkladu"
+      "backdropOpacity": "Neprůhlednost podkladu",
+      "channels": "Kanály",
+      "channelModes": {
+        "stereo": "Stereo",
+        "mono": "Mono",
+        "left": "Levý",
+        "right": "Pravý"
+      },
+      "duckFade": "Plynulost ztlumení"
     },
     "jobs": {
       "cancel": "Zrušit",
@@ -3306,7 +3342,9 @@
         "loudness": "Měření hlasitosti",
         "captions": "Přepis",
         "beats": "Detekce beatů",
-        "upload": "Nahrávání do Immiche"
+        "upload": "Nahrávání do Immiche",
+        "voice": "Oddělení hlasu",
+        "instruments": "Oddělení nástrojů"
       }
     },
     "keyframes": {
@@ -3552,7 +3590,12 @@
       "dragOut": "Tažením posunete výstupní bod",
       "collapse": "Sbalit časovou osu",
       "expand": "Rozbalit časovou osu",
-      "portraitLayout": "Rozvržení na výšku"
+      "portraitLayout": "Rozvržení na výšku",
+      "splitChannels": "Rozdělit kanály",
+      "renameTrack": "Přejmenovat stopu",
+      "trimLinkedHint": "Tažením zkrátíte, {{alt}}+tažením posunete střih, {{shift}}+tažením zkrátíte jen tento klip",
+      "volumeHint": "Tažením změníte hlasitost, {{alt}}+kliknutím přidáte nebo odstraníte klíčový snímek",
+      "normalizeLoudness": "Normalizovat hlasitost"
     },
     "titles": {
       "presets": {
@@ -3755,7 +3798,29 @@
       "equalizer": "Ekvalizér",
       "enhance": "Vylepšit",
       "off": "Vypnuto",
-      "compressorInfo": "Práh {{threshold}} · Poměr {{ratio}}:1"
+      "compressorInfo": "Práh {{threshold}} · Poměr {{ratio}}:1",
+      "loudnessFailed": "Hlasitost se nepodařilo změřit.",
+      "loudnessUnmeasured": "Některé klipy jsou na měření příliš krátké nebo tiché.",
+      "loudnessLimited": "Některé klipy zůstávají pod cílem, protože jejich hlasitost už je na maximu.",
+      "separation": "Oddělení",
+      "separationModes": {
+        "voice": "Hlas",
+        "instruments": "Nástroje"
+      },
+      "separationTips": {
+        "voice": "Oddělí řeč od hluku v pozadí",
+        "instruments": "Rozdělí hudbu na bicí, basu, zpěv a ostatní nástroje"
+      },
+      "separating": "Oddělování… {{percent}} %",
+      "separationFailed": "Zvuk se nepodařilo oddělit.",
+      "stems": {
+        "voice": "Hlas",
+        "background": "Pozadí",
+        "drums": "Bicí",
+        "bass": "Basa",
+        "other": "Ostatní",
+        "vocals": "Zpěv"
+      }
     },
     "timelapse": {
       "create": "Vytvořit časosběr",

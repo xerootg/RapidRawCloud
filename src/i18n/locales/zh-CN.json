@@ -159,6 +159,7 @@
       "color": "颜色",
       "convertNegative": "转换负片",
       "dehaze": "去雾",
+      "enhance": "增强",
       "luminance": "亮度",
       "negativeBlue": "蓝色",
       "negativeContrast": "相纸等级",
@@ -169,10 +170,11 @@
       "noiseReduction": "降噪",
       "presence": "质感",
       "redCyan": "红/青",
+      "shakeReduction": "防抖修复",
+      "shakeReductionHint": "使用 AI 去除相机抖动造成的模糊。",
       "sharpening": "锐化",
       "sharpness": "锐度",
       "structure": "结构",
-      "superResolution": "RapidRes",
       "threshold": "阈值"
     },
     "effects": {
@@ -331,10 +333,12 @@
       "ratingLabel_one": "{{count}} 星",
       "ratingLabel_other": "{{count}} 星",
       "redo": "重做",
+      "reduceShake": "减少相机抖动",
       "removeBlackWhite": "移除黑白",
       "removeDenoise": "移除降噪",
       "removeLensCorrection": "移除镜头校正",
       "removeNegativeConversion": "移除负片转换",
+      "removeShakeReduction": "移除防抖修复",
       "removeSuperResolution": "移除 RapidRes",
       "resetAdjustments": "重置调整",
       "resetToDefaults": "重置为默认值",
@@ -421,6 +425,8 @@
       "renameImage_other": "重命名 {{count}} 张图像",
       "resetAdjustments_one": "重置调整",
       "resetAdjustments_other": "重置 {{count}} 张图像的调整",
+      "shakeReduction_one": "防抖修复",
+      "shakeReduction_other": "防抖修复",
       "showExplorer": "在文件资源管理器中显示",
       "superResolution_one": "RapidRes (2x)",
       "superResolution_other": "RapidRes (2x)",
@@ -631,6 +637,7 @@
         "retouch_one": "修饰 {{count}}",
         "retouch_other": "修饰 {{count}}"
       },
+      "reducingShake": "正在运行防抖修复...",
       "resetInpaintingTooltip": "重置图像修复",
       "settings": {
         "aiModelDownloading": "AI 模型下载中：",
@@ -1270,6 +1277,7 @@
         "faceMask": "正在生成面部蒙版",
         "foregroundMask": "正在生成前景蒙版",
         "normalMap": "正在分析表面",
+        "shakeReduction": "正在防抖修复",
         "skyMask": "正在生成天空蒙版",
         "subjectMask": "正在生成主体蒙版",
         "textMask": "正在生成文本蒙版",
@@ -1317,16 +1325,21 @@
       "cameraSettings": "相机设置",
       "colorLabel": "颜色标签",
       "dimensions": "尺寸",
+      "fewerSideBySide": "减少并排显示的照片",
       "metadata": "元数据",
+      "moreSideBySide": "增加并排显示的照片",
       "noMetadataAvailable": "无可用元数据",
       "none": "无",
       "noTagsAdded": "未添加标签",
       "rateAndLabel": "评分与标签",
       "rating": "评分",
+      "removeFromComparison": "从对比中移除并取消选择",
       "selectImagesToCompare": "选择要比较的图像",
+      "shownOfSelected": "已选 {{total}} 张，显示 {{shown}} 张",
       "syncZoomAndPan": "同步缩放和平移",
       "tags": "标签",
       "toggleFit": "切换 1:1 / 适应",
+      "undoRemove": "撤销移除",
       "vc": "VC"
     },
     "filterExit": {
@@ -1684,6 +1697,7 @@
         "pixelate": "像素化",
         "presence": "质感",
         "relight": "重新打光",
+        "shakeReduction": "防抖修复",
         "sharpness": "锐度",
         "transformRotation": "变换与旋转",
         "vignette": "暗角",
@@ -1968,7 +1982,7 @@
       "notAssigned": "未分配",
       "optimization": "输入设备优化",
       "optimizationDesc": "针对鼠标或触控板优化画布的平移和缩放。",
-      "pressKey": "按下按键...（Esc 清除）",
+      "pressKey": "按下按键...（Esc 取消）",
       "resetDefaults": "全部重置为默认值",
       "speed": "速度",
       "speedEdit": {
@@ -2015,6 +2029,7 @@
         "aiMapsMessage": "确定要清除深度与法线贴图吗？\n\n使用镜头模糊、雾效或重新打光的图像会在下次打开时重新生成贴图。",
         "aiMessage": "您确定要从所有活动根文件夹中的所有图像中移除所有 AI 生成的标签吗？\n\n这不会影响用户添加的标签。此操作无法撤销。",
         "aiUpscaleMessage": "确定要清除 RapidRes 缓存吗？\n\n启用了 RapidRes 的图像需要重新放大。",
+        "aiShakeReductionMessage": "确定要清除防抖修复缓存吗？\n\n启用了防抖修复的图像需要重新处理。",
         "allMessage": "您确定要从所有活动根文件夹中的所有图像中移除所有 AI 生成和用户添加的标签吗？\n\n此操作无法撤销。",
         "cacheMessage": "您确定要清除缩略图缓存吗？\n\n所有缩略图将需要重新生成，对于大型文件夹可能会很慢。",
         "confirmAiTitle": "确认删除 AI 标签",
@@ -2044,6 +2059,7 @@
       "show": "显示",
       "statuses": {
         "aiDenoiseSuccess": "AI 降噪缓存已成功清除。",
+        "aiShakeReductionSuccess": "防抖修复缓存已成功清除。",
         "aiSuccess": "{{count}} 个文件已更新。AI 标签已移除。",
         "aiSuccess_one": "{{count}} 个文件已更新。AI 标签已移除。",
         "aiSuccess_other": "{{count}} 个文件已更新。AI 标签已移除。",
@@ -2065,6 +2081,8 @@
         "aiMapsDesc": "用于镜头模糊、雾效和重新打光。",
         "aiUpscale": "RapidRes",
         "aiUpscaleDesc": "缓存的 RapidRes 2 倍放大结果。",
+        "aiShakeReduction": "防抖修复",
+        "aiShakeReductionDesc": "缓存的防抖修复结果。",
         "immich": "Immich",
         "immichDesc": "已下载的原片。达到上限时最旧的先删除；你的编辑会保留。",
         "logs": "日志",
@@ -2092,6 +2110,8 @@
       "totalUsed": "RapidRAW 在此设备上占用了 {{size}}。"
     },
     "general": {
+      "checkForUpdates": "检查更新",
+      "checkForUpdatesDesc": "打开启动界面时从 GitHub 查询最新版本。",
       "createXmp": "创建缺失的 XMP 文件",
       "createXmpDesc": "为没有 XMP 文件的照片写入一个，让其他应用也能看到评分、颜色标签和标签。",
       "displayEditIcon": "显示编辑图标",
@@ -2137,6 +2157,7 @@
         "copy_adjustments": "复制选中的调整",
         "copy_files": "复制选中的文件",
         "copy_image_path": "复制所选图片的路径",
+        "cull_remove": "从筛选对比中移除",
         "cycle_zoom": "循环缩放",
         "delete_rejected": "删除已拒绝的文件",
         "delete_selected": "删除选中的文件",
@@ -2549,6 +2570,7 @@
         "depth": "为强大的单目深度估计模型提供支持，实现了 AI 深度蒙版功能。",
         "efficientsam3": "为提供从 SAM 3 蒸馏而来的高效提示式分割模型，用于 AI 天空和文本蒙版。",
         "ffmpeg": "感谢提供解码、播放和导出视频与音频的库（LGPL）。",
+        "fftformer": "为防抖修复提供 AI 去模糊模型（基于 RealBlur 数据集训练，MIT）。",
         "lama": "为强大且简单的图像修复模型提供支持，实现了内容感知填充和对象移除。",
         "lensfun": "为无价的开源库和全面的数据库提供支持，实现了自动镜头校正。",
         "libgphoto2": "感谢提供全面的相机通信库，为 RapidRAW 的联机拍摄与远程控制子系统提供支持。",
@@ -2561,7 +2583,9 @@
         "span": "RapidRAW 的 AI 2 倍放大功能 RapidRes 的基础 AI 模型，由 RapidRAW 针对自身的 RAW 处理流程进行微调（作者 Philip Hofmann，CC BY 4.0）。",
         "spektrafilm": "感谢 Andrea Volpato 提供基于光谱的胶片模拟 LUT，为 RapidRAW 的内置胶片模拟提供支持。采用 CC BY-SA 4.0 许可。",
         "you": "感谢您使用和支持 RapidRAW。您的关注使本项目持续发展。",
-        "youLabel": "您"
+        "youLabel": "您",
+        "deepfilternet": "感谢提供将视频音频中的语音与背景噪声分离的语音增强模型（MIT/Apache-2.0）。",
+        "demucs": "感谢提供将音乐分离为鼓、贝斯、人声和其他乐器的 Hybrid Transformer Demucs 模型（MIT）。"
       },
       "title": "特别鸣谢"
     },
@@ -3021,7 +3045,9 @@
       "editLook": "编辑调整",
       "eq": {
         "high": "高音",
+        "highMid": "中高音",
         "low": "低音",
+        "lowMid": "中低音",
         "mid": "中音"
       },
       "fade": "淡入淡出",
@@ -3122,7 +3148,15 @@
         "upper": "大写",
         "lower": "小写"
       },
-      "backdropOpacity": "背景框不透明度"
+      "backdropOpacity": "背景框不透明度",
+      "channels": "声道",
+      "channelModes": {
+        "stereo": "立体声",
+        "mono": "单声道",
+        "left": "左",
+        "right": "右"
+      },
+      "duckFade": "闪避淡变"
     },
     "jobs": {
       "cancel": "取消",
@@ -3140,7 +3174,9 @@
         "loudness": "响度",
         "captions": "转录",
         "beats": "节拍检测",
-        "upload": "Immich 上传"
+        "upload": "Immich 上传",
+        "voice": "语音分离",
+        "instruments": "乐器分离"
       }
     },
     "keyframes": {
@@ -3382,7 +3418,12 @@
       "dragOut": "拖动以移动出点",
       "collapse": "折叠时间线",
       "expand": "展开时间线",
-      "portraitLayout": "竖屏布局"
+      "portraitLayout": "竖屏布局",
+      "splitChannels": "拆分声道",
+      "renameTrack": "重命名轨道",
+      "trimLinkedHint": "拖动以修剪，{{alt}}+拖动以滚动编辑，{{shift}}+拖动仅修剪此片段",
+      "volumeHint": "拖动以更改音量，{{alt}}+单击以添加或删除关键帧",
+      "normalizeLoudness": "响度标准化"
     },
     "titles": {
       "presets": {
@@ -3577,7 +3618,29 @@
       "equalizer": "均衡器",
       "enhance": "增强",
       "off": "关",
-      "compressorInfo": "阈值 {{threshold}} · 比率 {{ratio}}:1"
+      "compressorInfo": "阈值 {{threshold}} · 比率 {{ratio}}:1",
+      "loudnessFailed": "无法测量响度。",
+      "loudnessUnmeasured": "部分片段太短或太安静，无法测量。",
+      "loudnessLimited": "部分片段的音量已到最大，仍低于目标。",
+      "separation": "分离",
+      "separationModes": {
+        "voice": "语音",
+        "instruments": "乐器"
+      },
+      "separationTips": {
+        "voice": "将语音与背景噪声分离",
+        "instruments": "将音乐分离为鼓、贝斯、人声和其他乐器"
+      },
+      "separating": "正在分离… {{percent}}%",
+      "separationFailed": "无法分离此音频。",
+      "stems": {
+        "voice": "语音",
+        "background": "背景",
+        "drums": "鼓",
+        "bass": "贝斯",
+        "other": "其他",
+        "vocals": "人声"
+      }
     },
     "timelapse": {
       "create": "创建延时摄影",

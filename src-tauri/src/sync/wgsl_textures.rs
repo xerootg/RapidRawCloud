@@ -604,65 +604,43 @@ fn main() { let v = f(textures[0]); }
     }
 }
 
-/// The real shaders, composed the way the app composes them, must rewrite
-/// cleanly and still validate with naga after the rewrite.
+/// Every shader in `src/shaders/`, discovered at test time so a file upstream
+/// adds or deletes needs no edit here, must rewrite cleanly. Each is composed
+/// with `compute_common.wgsl` the way the compute groups are (`render::gpu::
+/// compute`), so its calls into the shared helpers (`tap_sample(t, ..)`) are
+/// specialised too. Naga validation of the real per-pipeline compositions is
+/// upstream's `render::gpu::shader_check::shaders_compile_on_gpu_backends`,
+/// which builds every pipeline through `sync::hooks::wgsl` on real backends.
 #[cfg(test)]
 mod validation_tests {
     use super::specialize_texture_params;
 
-    fn validate(label: &str, source: &str) -> String {
-        let rewritten = specialize_texture_params(source)
-            .unwrap_or_else(|e| panic!("{label}: rewrite failed: {e}"))
-            .into_owned();
-        assert!(
-            !super::parse_functions(&super::strip_comments(&rewritten))
-                .unwrap()
-                .iter()
-                .any(|f| f.params.iter().any(|p| p.is_texture)),
-            "{label}: a texture-parameter function survived the rewrite"
-        );
-        let module = wgpu::naga::front::wgsl::parse_str(&rewritten).unwrap_or_else(|e| {
-            panic!(
-                "{label}: rewritten WGSL does not parse: {}",
-                e.emit_to_string(&rewritten)
-            )
-        });
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{label}: rewritten WGSL does not validate: {e:?}"));
-        rewritten
-    }
-
     #[test]
-    fn every_shader_composition_rewrites_and_validates() {
-        use crate::render::color_space::with_shader_prelude;
-        let common = include_str!("../shaders/compute_common.wgsl");
-        for (label, source) in [
-            ("transform", include_str!("../shaders/transform.wgsl")),
-            ("relight", include_str!("../shaders/relight.wgsl")),
-            ("fog", include_str!("../shaders/fog.wgsl")),
-            ("lens_blur", include_str!("../shaders/lens_blur.wgsl")),
-            (
-                "light_effects",
-                include_str!("../shaders/light_effects.wgsl"),
-            ),
-            ("pixelate", include_str!("../shaders/pixelate.wgsl")),
-            (
-                "video_compose",
-                include_str!("../shaders/video_compose.wgsl"),
-            ),
-            ("optical_flow", include_str!("../shaders/optical_flow.wgsl")),
-            ("range_mask", include_str!("../shaders/range_mask.wgsl")),
-            ("stamps", include_str!("../shaders/stamps.wgsl")),
-        ] {
-            let out = validate(
-                label,
-                &with_shader_prelude(&format!("{}\n{}", source, common)),
+    fn every_shader_file_rewrites_without_texture_parameters() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        let common = std::fs::read_to_string(dir.join("compute_common.wgsl")).unwrap();
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "wgsl") {
+                continue;
+            }
+            let label = path.file_name().unwrap().to_string_lossy().into_owned();
+            let source = std::fs::read_to_string(&path).unwrap();
+            let composed = format!("{source}\n{common}");
+            let rewritten = specialize_texture_params(&composed)
+                .unwrap_or_else(|e| panic!("{label}: rewrite failed: {e}"));
+            let survivors: Vec<String> = super::parse_functions(&super::strip_comments(&rewritten))
+                .unwrap()
+                .into_iter()
+                .filter(|f| f.params.iter().any(|p| p.is_texture))
+                .map(|f| f.name)
+                .collect();
+            assert!(
+                survivors.is_empty(),
+                "{label}: texture-parameter functions survived the rewrite: {survivors:?}"
             );
-            if label == "optical_flow" {
+            if label == "optical_flow.wgsl" {
                 // The nested, two-texture cases upstream's flow shader relies on.
                 for name in [
                     "fn carried__t0__t2(",
@@ -670,41 +648,16 @@ mod validation_tests {
                     "fn pulled__",
                     "fn splat_cost__t2__t1(",
                 ] {
-                    assert!(out.contains(name), "optical_flow: missing {name}");
+                    assert!(rewritten.contains(name), "optical_flow: missing {name}");
                 }
             }
+            checked += 1;
         }
-        validate(
-            "video",
-            &with_shader_prelude(&format!(
-                "{}\n{}\n{}",
-                include_str!("../shaders/video.wgsl"),
-                include_str!("../shaders/lut.wgsl"),
-                common
-            )),
+        assert!(
+            checked > 10,
+            "found only {checked} shaders in {}",
+            dir.display()
         );
-        validate(
-            "shader (8-bit)",
-            &crate::render::gpu::pipelines::output_shader_source(
-                crate::render::gpu::processor::RenderOutputPrecision::EightBit,
-            ),
-        );
-        validate(
-            "display",
-            &with_shader_prelude(include_str!("../shaders/display.wgsl")),
-        );
-        validate(
-            "guided",
-            &with_shader_prelude(include_str!("../shaders/guided.wgsl")),
-        );
-        validate(
-            "develop",
-            &with_shader_prelude(include_str!("../shaders/develop.wgsl")),
-        );
-        validate("blur", include_str!("../shaders/blur.wgsl"));
-        validate("motion_blur", include_str!("../shaders/motion_blur.wgsl"));
-        validate("demosaic", include_str!("../shaders/demosaic.wgsl"));
-        validate("capture", include_str!("../shaders/capture.wgsl"));
     }
 
     /// Every WGSL shader module the app creates must go through the hook, or

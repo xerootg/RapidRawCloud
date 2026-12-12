@@ -26,8 +26,7 @@ fn headless_instance() -> wgpu::Instance {
 fn headless_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, wgpu::RequestAdapterError> {
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
+        ..Default::default()
     }))
 }
 
@@ -83,6 +82,7 @@ pub fn init_gpu_context_headless() -> Result<GpuContext, String> {
         experimental_features: wgpu::ExperimentalFeatures::default(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
+        default_queue: wgpu::QueueDescriptor::default(),
     }))
     .map_err(|e| e.to_string())?;
 
@@ -164,8 +164,10 @@ pub fn render_adjustments_headless(
         is_raw,
         width,
         height,
+        scale: source.texel_scale(),
         transform_key: source.key(),
         source_identity: source.identity(),
+        noise_key: source.noise_key,
         footage: false,
         needs: GuidedNeeds::ALL,
     };

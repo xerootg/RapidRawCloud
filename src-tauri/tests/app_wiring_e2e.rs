@@ -73,6 +73,7 @@ fn edit(rating: u8, exposure: f64) -> ImageMetadata {
         tags: Some(vec![]),
         exif: None,
         flag: None,
+        extra: Default::default(),
     }
 }
 

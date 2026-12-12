@@ -18,6 +18,7 @@ interface StorageUsage {
   thumbnails: number;
   aiDenoise: number;
   aiUpscale: number;
+  aiShakeReduction: number;
   aiMaps: number;
   metadata: number;
   immich: number;
@@ -89,6 +90,14 @@ const storageEntries: Array<StorageItem | StorageGroup> = [
     },
   },
   {
+    key: 'aiShakeReduction',
+    color: 'bg-[#9a9fb8]',
+    limit: {
+      get: (settings) => settings?.aiShakeReductionCacheLimitGb ?? 25,
+      set: (settings, gb) => ({ ...settings, aiShakeReductionCacheLimitGb: gb }),
+    },
+  },
+  {
     key: 'aiMaps',
     color: 'bg-[#ad94a2]',
     limit: {
@@ -124,7 +133,7 @@ const VIDEO_CACHE_PARTS: Partial<Record<StorageKey, VideoCachePart>> = {
 
 type ClearableKey = Exclude<StorageKey, 'logs'>;
 
-export interface DataConfirmRequest {
+interface DataConfirmRequest {
   confirmText: string;
   message: string;
   onConfirm(): void;
@@ -369,6 +378,11 @@ export default function DataManagementSettings({
       invoke: Invokes.ClearAiUpscaleCache,
       message: t('settings.data.modals.aiUpscaleMessage'),
       success: t('settings.data.statuses.aiUpscaleSuccess'),
+    },
+    aiShakeReduction: {
+      invoke: Invokes.ClearAiShakeReductionCache,
+      message: t('settings.data.modals.aiShakeReductionMessage'),
+      success: t('settings.data.statuses.aiShakeReductionSuccess'),
     },
     aiMaps: {
       invoke: Invokes.ClearAiMapsCache,

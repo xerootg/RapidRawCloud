@@ -64,7 +64,7 @@ import { withRevision } from '../utils/video/revisions';
 import { prepareImmichExport } from '../utils/immichApi';
 
 export type VideoExportStatus = 'idle' | 'exporting' | 'cancelling' | 'success' | 'error' | 'cancelled';
-export type VideoExportStage = 'analyzing' | 'encoding' | 'measuring' | 'uploading';
+type VideoExportStage = 'analyzing' | 'encoding' | 'measuring' | 'uploading';
 export type VideoExportTarget = { kind: 'project' } | { kind: 'videos'; paths: Array<string> };
 
 export interface VideoOutputOptions {
@@ -75,7 +75,7 @@ export interface VideoOutputOptions {
   immichAlbum: string;
 }
 
-export interface VideoExportError {
+interface VideoExportError {
   message: string;
   kept: string | null;
 }
@@ -128,6 +128,8 @@ export const LOUDNESS_TARGETS: Array<{ id: LoudnessTarget; lufs: number | null }
   { id: 'podcast', lufs: -16 },
   { id: 'broadcast', lufs: -23 },
 ];
+
+export const formatLufs = (lufs: number) => `−${Math.abs(lufs)} LUFS`;
 
 type PresetSettings = Omit<
   VideoExportSettings,
@@ -415,7 +417,9 @@ export const audioBitsPerSecond = (settings: Pick<VideoExportSettings, 'audioCod
 export const exportFrameRate = (frameRate: string) => FRAME_RATES.find((entry) => entry.label === frameRate)?.rate;
 
 const withSequence = (template: string, index: number, total: number) =>
-  template.replaceAll('{sequence}', String(index + 1).padStart(String(total).length, '0'));
+  template
+    .replaceAll('{sequence}', String(index + 1).padStart(String(total).length, '0'))
+    .replace(/\{sequence:(\d{1,2})\}/g, (_, width) => String(index + 1).padStart(Number(width), '0'));
 
 const uniqueOutputs = (outputs: Array<string>) => {
   const seen = new Set<string>();

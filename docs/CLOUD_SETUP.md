@@ -252,7 +252,7 @@ desktop/Android app and by the headless worker.
 
 ### Prerequisites
 
-- Rust toolchain **1.98** (pinned by `src-tauri/rust-toolchain.toml`;
+- Rust toolchain **1.100** (pinned by `src-tauri/rust-toolchain.toml`;
   `rustup` installs it automatically).
 - Node.js + `npm` (frontend + Tauri CLI).
 - `src-tauri/build.rs` downloads the correct ONNX Runtime for your target
@@ -272,7 +272,7 @@ essentials:
 
 ```sh
 # One-time: Android SDK + NDK r27 (the version AGP 8.11 expects), and the Rust target on the PINNED toolchain
-rustup target add aarch64-linux-android --toolchain 1.98-x86_64-unknown-linux-gnu
+rustup target add aarch64-linux-android --toolchain 1.100-x86_64-unknown-linux-gnu
 
 export ANDROID_HOME=/path/to/android-sdk
 export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973   # r27
@@ -294,7 +294,7 @@ Install on a connected device: `adb install -r <that apk>`.
 
 - **`rrcloud`** — fmt + clippy (`-D warnings`) + the full `rrcloud-core`
   test suite (spins up a real Garage v2.2.0 via
-  `scripts/fetch-garage.sh`). Runs on the pinned 1.98 toolchain.
+  `scripts/fetch-garage.sh`). Runs on the pinned 1.100 toolchain.
 - **`worker-image`** — builds and publishes the headless worker image to
   `ghcr.io/xerootg/rrcloud-worker`.
 

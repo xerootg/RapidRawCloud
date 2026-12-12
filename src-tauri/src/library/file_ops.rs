@@ -7,12 +7,14 @@ use crate::platform::android::*;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use memmap2::{Mmap, MmapOptions};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::process::Command;
+use std::sync::LazyLock;
 use std::{fmt, fs, thread};
 use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
@@ -480,6 +482,19 @@ pub async fn copy_files(
     Ok(())
 }
 
+#[derive(Eq, PartialEq, Hash)]
+enum DestinationKey {
+    Folded(String),
+    Exact(std::ffi::OsString),
+}
+
+fn destination_key(file_name: &std::ffi::OsStr) -> DestinationKey {
+    match file_name.to_str() {
+        Some(name) => DestinationKey::Folded(name.to_lowercase()),
+        None => DestinationKey::Exact(file_name.to_os_string()),
+    }
+}
+
 #[tauri::command]
 pub async fn move_files(
     source_paths: Vec<String>,
@@ -509,6 +524,7 @@ pub async fn move_files(
     }
 
     let mut operations_to_perform = Vec::new();
+    let mut planned_destinations: HashMap<DestinationKey, PathBuf> = HashMap::new();
     let mut renames = HashMap::new();
 
     for source_image_path in &unique_source_images {
@@ -526,18 +542,33 @@ pub async fn move_files(
         for file_to_move in &all_files_to_move {
             if let Some(file_name) = file_to_move.file_name() {
                 let dest_file_path = dest_path.join(file_name);
+                let dest_key = destination_key(file_name);
 
-                if dest_file_path.exists()
-                    || operations_to_perform
-                        .iter()
-                        .any(|(_, dest, _)| *dest == dest_file_path)
-                {
+                if let Some(existing_dest) = planned_destinations.get(&dest_key) {
+                    let detail = if *existing_dest != dest_file_path {
+                        let existing_name = existing_dest
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        format!(" (conflicts with {} ignoring case)", existing_name)
+                    } else {
+                        String::new()
+                    };
+                    return Err(format!(
+                        "Move aborted: File already exists at destination: {}{}",
+                        dest_file_path.display(),
+                        detail
+                    ));
+                }
+
+                if dest_file_path.exists() {
                     return Err(format!(
                         "Move aborted: File already exists at destination: {}",
                         dest_file_path.display()
                     ));
                 }
 
+                planned_destinations.insert(dest_key, dest_file_path.clone());
                 operations_to_perform.push((file_to_move.clone(), dest_file_path, is_remote));
             }
         }
@@ -1104,6 +1135,9 @@ pub async fn import_files(
     Ok(())
 }
 
+static PADDED_SEQUENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{sequence:(\d{1,2})\}").unwrap());
+
 pub fn generate_filename_from_template(
     template: &str,
     original_path: &std::path::Path,
@@ -1128,6 +1162,12 @@ pub fn generate_filename_from_template(
     result = result.replace("{original_filename}", stem);
     result = result.replace("{original_filename_number}", filename_number);
     result = result.replace("{sequence}", &sequence_str);
+    result = PADDED_SEQUENCE
+        .replace_all(&result, |caps: &regex::Captures| {
+            let width: usize = caps[1].parse().unwrap_or(0);
+            format!("{:0width$}", sequence)
+        })
+        .into_owned();
     result = result.replace("{YYYY}", &local_date.format("%Y").to_string());
     result = result.replace("{MM}", &local_date.format("%m").to_string());
     result = result.replace("{DD}", &local_date.format("%d").to_string());

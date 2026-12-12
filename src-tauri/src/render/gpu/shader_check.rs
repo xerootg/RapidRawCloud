@@ -40,6 +40,7 @@ fn check(backend: &str) -> Result<String, CheckError> {
         experimental_features: wgpu::ExperimentalFeatures::default(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
+        default_queue: wgpu::QueueDescriptor::default(),
     }))
     .map_err(|e| CheckError::Failed(format!("Could not open a {} device: {}", backend, e)))?;
 
@@ -74,6 +75,7 @@ fn check(backend: &str) -> Result<String, CheckError> {
         crate::decode::demosaic::warm(&device),
         crate::decode::develop::warm(&device),
         crate::adjustments::capture_sharpening::warm(&device),
+        crate::decode::hot_pixels::warm(&device),
     ]
     .into_iter()
     .filter_map(|built| built.err().map(|e| e.to_string()));

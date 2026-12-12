@@ -42,8 +42,6 @@ flate2 = "1"
 # §3.5 mtime restore on download/hydration: stubs and hydrated originals
 # must carry the remote original's mtime so the thumbnail cache hash
 # (blake3(abs path, mtime, adjustments)) stays stable across hydration.
-# Named by the architecture explicitly ("mtime set ... via `filetime`").
-filetime = "0.2"
 log = "0.4"
 futures = "0.3"
 hex = "0.4"
@@ -143,6 +141,9 @@ path = "src/bin/rrcloud-worker.rs"
 test-util = []
 
 [dev-dependencies]
+# Test-only mtime fixtures; the library sets mtimes through std `FileTimes`
+# (`mtime::set_mtime_unix`).
+filetime = "0.2"
 # Self-dependency: enables `test-util` when building this crate's tests,
 # without any production build ever carrying the feature.
 rrcloud-core = { path = ".", features = ["test-util"] }

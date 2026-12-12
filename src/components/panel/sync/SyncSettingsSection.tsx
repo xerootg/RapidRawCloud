@@ -82,7 +82,6 @@ export default function SyncSettingsSection() {
     return () => {
       void un.then((f) => f());
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appSettings, handleSettingsChange, refreshStatus]);
 
   const beginPair = async () => {

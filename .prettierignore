@@ -5,3 +5,14 @@ src-tauri/gen
 src-tauri/rawler
 data
 src/components/modals/CollageVariants.tsx
+packaging/*-sources.json
+eslint-suppressions.json
+# RapidRawCloud: fork projects with their own formatters or generators
+# (rrcgen output must stay byte-exact; Helm templates are Go templates).
+docs/
+deploy/
+firmware/
+protocol/
+pairing/
+tauri-plugin-rrcloud/permissions/
+src-tauri/crates/

@@ -51,6 +51,18 @@ fn copy_full_exif_from_source(
     copied_any
 }
 
+fn encode_user_comment(comment: &str) -> Vec<u8> {
+    if comment.is_ascii() {
+        let mut bytes = b"ASCII\0\0\0".to_vec();
+        bytes.extend_from_slice(comment.as_bytes());
+        bytes
+    } else {
+        let mut bytes = b"UNICODE\0".to_vec();
+        bytes.extend(comment.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+}
+
 fn apply_sidecar_field_overrides(metadata: &mut Metadata, map: &HashMap<String, String>) {
     let clean_s = |s: &String| s.replace('"', "").trim().to_string();
     let is_user_edit = |s: &str| !s.is_empty() && s != "...";
@@ -88,7 +100,7 @@ fn apply_sidecar_field_overrides(metadata: &mut Metadata, map: &HashMap<String, 
     match map.get("UserComment").map(clean_s) {
         Some(val) => {
             if is_user_edit(&val) && !val.starts_with("0x") {
-                metadata.set_tag(ExifTag::UserComment(val.into_bytes()));
+                metadata.set_tag(ExifTag::UserComment(encode_user_comment(&val)));
             }
         }
         None => {
@@ -111,11 +123,17 @@ fn apply_exif_from_rawler(metadata: &mut Metadata, meta: &RawMetadata) {
     if let Some(copyright) = &exif.copyright {
         metadata.set_tag(ExifTag::Copyright(copyright.clone()));
     }
+    if let Some(dt) = &exif.modify_date {
+        metadata.set_tag(ExifTag::ModifyDate(dt.clone()));
+    }
     if let Some(dt) = &exif.date_time_original {
         metadata.set_tag(ExifTag::DateTimeOriginal(dt.clone()));
     }
     if let Some(dt) = &exif.create_date {
         metadata.set_tag(ExifTag::CreateDate(dt.clone()));
+    }
+    if let Some(offset) = &exif.offset_time {
+        metadata.set_tag(ExifTag::OffsetTime(offset.clone()));
     }
     if let Some(offset) = &exif.offset_time_original {
         metadata.set_tag(ExifTag::OffsetTimeOriginal(offset.clone()));
@@ -123,8 +141,14 @@ fn apply_exif_from_rawler(metadata: &mut Metadata, meta: &RawMetadata) {
     if let Some(offset) = &exif.offset_time_digitized {
         metadata.set_tag(ExifTag::OffsetTimeDigitized(offset.clone()));
     }
+    if let Some(sub_sec) = &exif.sub_sec_time {
+        metadata.set_tag(ExifTag::SubSecTime(sub_sec.clone()));
+    }
     if let Some(sub_sec) = &exif.sub_sec_time_original {
         metadata.set_tag(ExifTag::SubSecTimeOriginal(sub_sec.clone()));
+    }
+    if let Some(sub_sec) = &exif.sub_sec_time_digitized {
+        metadata.set_tag(ExifTag::SubSecTimeDigitized(sub_sec.clone()));
     }
     if let Some(lens_make) = &exif.lens_make {
         metadata.set_tag(ExifTag::LensMake(lens_make.clone()));
@@ -414,7 +438,7 @@ pub fn collect_metadata_from_source(
             metadata.set_tag(ExifTag::Copyright(clean_s(val)));
         }
         if let Some(val) = map.get("UserComment") {
-            metadata.set_tag(ExifTag::UserComment(clean_s(val).into_bytes()));
+            metadata.set_tag(ExifTag::UserComment(encode_user_comment(&clean_s(val))));
         }
         if let Some(val) = map.get("ImageDescription") {
             metadata.set_tag(ExifTag::ImageDescription(clean_s(val)));
@@ -713,24 +737,24 @@ fn export_xmp_description(xmp: &ExportXmp, keywords: &[String]) -> String {
     )
 }
 
-fn is_replaced_xmp_property(name: &[u8], xmp: &ExportXmp) -> bool {
-    name.starts_with(b"crs:")
+fn is_replaced_xmp_property(name: &str, xmp: &ExportXmp) -> bool {
+    name.starts_with("crs:")
         || matches!(
             name,
-            b"dc:subject"
-                | b"tiff:Orientation"
-                | b"tiff:ImageWidth"
-                | b"tiff:ImageLength"
-                | b"exif:PixelXDimension"
-                | b"exif:PixelYDimension"
-                | b"xmpNote:HasExtendedXMP"
+            "dc:subject"
+                | "tiff:Orientation"
+                | "tiff:ImageWidth"
+                | "tiff:ImageLength"
+                | "exif:PixelXDimension"
+                | "exif:PixelYDimension"
+                | "xmpNote:HasExtendedXMP"
         )
-        || (xmp.rating.is_some() && name == b"xmp:Rating")
-        || (xmp.label.is_some() && name == b"xmp:Label")
+        || (xmp.rating.is_some() && name == "xmp:Rating")
+        || (xmp.label.is_some() && name == "xmp:Label")
 }
 
 fn without_replaced_attributes(element: &BytesStart, xmp: &ExportXmp) -> BytesStart<'static> {
-    let mut kept = BytesStart::new(String::from_utf8_lossy(element.name().as_ref()).into_owned());
+    let mut kept = BytesStart::new(element.name().as_ref().to_owned());
     for attribute in element.attributes().with_checks(false).flatten() {
         if !is_replaced_xmp_property(attribute.key.as_ref(), xmp) {
             kept.push_attribute(attribute);
@@ -757,7 +781,7 @@ fn merge_source_xmp(source: &str, description: &str, xmp: &ExportXmp) -> Option<
             Event::Empty(e) => writer
                 .write_event(Event::Empty(without_replaced_attributes(&e, xmp)))
                 .ok()?,
-            Event::End(e) if e.name().as_ref() == b"rdf:RDF" => {
+            Event::End(e) if e.name().as_ref() == "rdf:RDF" => {
                 writer
                     .write_event(Event::Text(BytesText::from_escaped(description)))
                     .ok()?;
@@ -818,7 +842,7 @@ pub fn insert_png_chunk(image_bytes: &mut Vec<u8>, chunk_type: &[u8; 4], data: &
         return;
     }
 
-    let mut crc = crc32fast::Hasher::new();
+    let mut crc = flate2::Crc::new();
     crc.update(chunk_type);
     crc.update(data);
 
@@ -826,7 +850,7 @@ pub fn insert_png_chunk(image_bytes: &mut Vec<u8>, chunk_type: &[u8; 4], data: &
     chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
     chunk.extend_from_slice(chunk_type);
     chunk.extend_from_slice(data);
-    chunk.extend_from_slice(&crc.finalize().to_be_bytes());
+    chunk.extend_from_slice(&crc.sum().to_be_bytes());
     image_bytes.splice(IHDR_END..IHDR_END, chunk);
 }
 

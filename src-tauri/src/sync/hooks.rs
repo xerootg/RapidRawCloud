@@ -396,35 +396,6 @@ pub fn preload_fits(path: &Path) -> bool {
     }
 }
 
-/// Upstream's `prepare_base_image` over the editor's loaded base, which in
-/// proxy edit mode (§4.4) is a smart-preview proxy. Cropped AI patches store
-/// their offset/size/bitmaps in ORIGINAL pixel space and upstream scales them
-/// by `base / canonical` dims (it has the same problem with its own reduced
-/// fast-demosaic decode), so the fork only has to pass the ORIGINAL dims,
-/// recovered from `proxy_scale = proxy_long_edge / orig_long_edge`
-/// (`crate::current_proxy_scale`; `1.0` for a full-resolution base, where
-/// this is exactly upstream's call). Always compiled: without sync
-/// `proxy_scale` is never set, so this is upstream's behaviour.
-pub fn prepare_loaded_base<'a>(
-    base_image: &'a image::DynamicImage,
-    path: &str,
-    adjustments: &serde_json::Value,
-    proxy_scale: f32,
-) -> anyhow::Result<std::borrow::Cow<'a, image::DynamicImage>> {
-    use image::GenericImageView;
-    let (w, h) = base_image.dimensions();
-    let full_dims = (
-        (w as f32 / proxy_scale).round() as u32,
-        (h as f32 / proxy_scale).round() as u32,
-    );
-    crate::decode::image_loader::prepare_reduced_base_image(
-        base_image,
-        full_dims,
-        path,
-        adjustments,
-    )
-}
-
 #[cfg(feature = "sync")]
 mod imp {
     use std::path::{Path, PathBuf};
@@ -485,7 +456,11 @@ mod imp {
         let Some(pixels) = probed.unwrap_or(None) else {
             return true;
         };
-        let mut sys = sysinfo::System::new();
+        // sysinfo 0.40: `System::new` is fallible on unsupported platforms;
+        // without a reading the preload is simply allowed (upstream behaviour).
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return true;
+        };
         sys.refresh_memory();
         let fits = develop_fits(pixels, sys.available_memory());
         if !fits {
