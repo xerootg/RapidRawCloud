@@ -597,7 +597,7 @@ fn still(loaded_image: &LoadedImage) -> Option<(&str, (u32, u32))> {
         || {
             (
                 loaded_image.lens_path(),
-                image::GenericImageView::dimensions(&*loaded_image.image),
+                crate::sync::hooks::loaded_original_dims(&loaded_image.image),
             )
         },
     )

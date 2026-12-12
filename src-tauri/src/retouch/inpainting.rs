@@ -63,7 +63,11 @@ fn retouched_base(
     .scaled(scale);
     source.transform.effects = false;
     source.transform.frame.crop = None;
-    let mut source = source.retouched(scale, (0.0, 0.0), is_raw);
+    let mut source = source.retouched(
+        scale * crate::sync::hooks::loaded_proxy_scale(),
+        (0.0, 0.0),
+        is_raw,
+    );
     let Some(retouch) = source.retouch.clone() else {
         return Ok(None);
     };

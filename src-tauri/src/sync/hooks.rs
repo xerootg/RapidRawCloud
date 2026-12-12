@@ -378,6 +378,46 @@ pub fn wgsl(source: &str) -> String {
     }
 }
 
+/// The smart-preview downscale of the image loaded in the editor (§4.4):
+/// `proxy_long_edge / orig_long_edge` while a stub is edited through its
+/// proxy, `1.0` for a full-resolution original or with sync off. Masks, crops
+/// and (since upstream's 2026-12-06 retouch rebuild) AI patches are stored in
+/// ORIGINAL pixel space, so every render path that builds its geometry scale
+/// from the loaded image's own size multiplies by this. Reads `AppState`
+/// through the process-wide app handle so upstream call sites that have no
+/// `State` in scope need no new parameter; `1.0` before setup (tests).
+pub fn loaded_proxy_scale() -> f32 {
+    use tauri::Manager;
+    crate::render::gpu::context::app_handle()
+        .map_or(1.0, |app| crate::current_proxy_scale(&app.state()))
+}
+
+/// The ORIGINAL pixel size of the image loaded in the editor: `image`'s own
+/// size, or for a smart-preview proxy (§4.4) that size scaled back up by
+/// [`loaded_proxy_scale`]. Upstream's anchor resolver
+/// (`masks::anchor`) builds its rotation/lens geometry from this size and
+/// moves stored original-space mask and patch coordinates with it; the
+/// result can be saved back into the sidecar, so a proxy-sized geometry would
+/// write wrong positions every device then sees.
+pub fn loaded_original_dims(image: &image::DynamicImage) -> (u32, u32) {
+    original_dims_for(
+        image::GenericImageView::dimensions(image),
+        loaded_proxy_scale(),
+    )
+}
+
+/// `dims / proxy_scale`, rounded (the inverse of the proxy downscale);
+/// identity at `1.0`.
+pub fn original_dims_for((width, height): (u32, u32), proxy_scale: f32) -> (u32, u32) {
+    if (proxy_scale - 1.0).abs() <= f32::EPSILON || proxy_scale <= 0.0 {
+        return (width, height);
+    }
+    (
+        (width as f32 / proxy_scale).round() as u32,
+        (height as f32 / proxy_scale).round() as u32,
+    )
+}
+
 /// Whether the background image preloader may decode `path` right now.
 /// Upstream's preloader sizes its cache check from the *current* image,
 /// so a 100 MP neighbour of a 24 MP photo passes the check and its GPU

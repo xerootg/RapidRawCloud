@@ -391,7 +391,7 @@ pub async fn generate_uncropped_preview(
             source_image.width() as f32 / loaded_image.image.width() as f32
         } else {
             1.0
-        };
+        } * crate::current_proxy_scale(&state);
 
         let geometry = get_geometry_params_from_json(loaded_image.lens_path(), &adjustments_clone);
         let has_geometry = !is_geometry_identity(&geometry);
