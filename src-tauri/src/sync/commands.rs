@@ -306,7 +306,7 @@ pub async fn sync_configure(
 pub fn sync_list_media_buckets() -> Result<Vec<String>, String> {
     #[cfg(target_os = "android")]
     {
-        crate::platform::android::android_list_media_buckets()
+        crate::sync::android_jni::android_list_media_buckets()
     }
     #[cfg(not(target_os = "android"))]
     {

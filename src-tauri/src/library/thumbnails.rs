@@ -441,7 +441,7 @@ fn generate_thumbnail_data_with_metadata(
                 // as the decode scale like the file branch carries the
                 // fast-demosaic scale.
                 raw_scale_factor = crate::ai::upscale::scale_between(img, &prepared)
-                    * crate::current_proxy_scale(&app_handle.state::<AppState>());
+                    * crate::sync::hooks::current_proxy_scale(&app_handle.state::<AppState>());
                 prepared
             } else {
                 if let Some(before_decode) = before_decode.filter(|_| !is_video_file(&source_path))

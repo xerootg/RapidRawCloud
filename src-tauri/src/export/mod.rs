@@ -75,7 +75,7 @@ pub(crate) enum CurrentEditBaseSource {
 /// ARCHITECTURE.md §4.1/§4.4: *export always forces hydration and re-renders
 /// from the original.* In proxy edit mode the in-memory base held in
 /// `state.original_image` is the ≤2560px smart-preview proxy (decoded at
-/// `proxy_scale < 1.0` by `load_image_from_proxy`), NOT the full original.
+/// `proxy_scale < 1.0` by `sync::proxy_load::load_image_from_proxy`), NOT the full original.
 /// Rendering a current-edit export from that proxy would silently emit a
 /// proxy-resolution file carrying the §4.1 2× highlight clamp, and the mask /
 /// crop geometry — stored in original pixel space — would be displaced because
@@ -721,8 +721,9 @@ pub(crate) async fn export_images_impl(
                     // `ensure_local` (above) already hydrated the original, which
                     // `load_export_source_image` then reads from disk.
                     let loaded_image = if is_current_edit
-                        && select_current_edit_base_source(crate::current_proxy_scale(&state))
-                            == CurrentEditBaseSource::InMemoryBase
+                        && select_current_edit_base_source(crate::sync::hooks::current_proxy_scale(
+                            &state,
+                        )) == CurrentEditBaseSource::InMemoryBase
                     {
                         state
                             .original_image

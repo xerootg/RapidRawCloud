@@ -99,6 +99,47 @@ pub fn notify_new_original(path: &Path) {
     }
 }
 
+/// `import_files` finished its batch, `imported` of which landed (§3.3).
+/// On Android, kicks a prompt `SyncCycleWorker` run so the just-imported
+/// originals upload soon instead of waiting for the periodic ~1h worker: the
+/// per-file [`notify_new_original`] calls already marked them dirty and lit
+/// the pending-upload badge, but only WorkManager pushes the bytes while the
+/// app may be backgrounded. Desktop drives its cycle foreground
+/// (`sync_run_cycle`), so this is a no-op there, and everywhere with `sync`
+/// off. Best-effort: a failure is logged, never surfaced to the import.
+pub fn imports_finished(imported: usize) {
+    #[cfg(all(feature = "sync", target_os = "android"))]
+    if imported > 0
+        && let Err(e) = crate::sync::android_jni::android_enqueue_expedited_sync()
+    {
+        log::warn!("import: failed to enqueue expedited sync: {e}");
+    }
+    let _ = imported;
+}
+
+/// Android startup hook at the top of upstream's `initialize_android` JNI
+/// closure. With `sync` on, runs the fork's process-wide `ndk_context` /
+/// ClassLoader / rustls init ([`crate::sync::android_jni::platform_init`],
+/// shared guards with the same-process WorkManager bridge) and returns
+/// `true` so upstream's own init is skipped; with `sync` off returns `false`
+/// and upstream's init runs unchanged.
+#[cfg(target_os = "android")]
+pub fn android_platform_init(
+    env: &mut jni::JNIEnv<'_>,
+    context: &jni::objects::JObject<'_>,
+) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::android_jni::platform_init(env, context);
+        true
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (env, context);
+        false
+    }
+}
+
 /// The local `albums.json` was saved (§2.9): relativize its in-root image
 /// paths to `rr://` and sync it as the `.rrcloud/v1/meta/albums.json`
 /// whole-document meta object. No-op when sync is off, so `--no-default-
@@ -378,6 +419,18 @@ pub fn wgsl(source: &str) -> String {
     }
 }
 
+/// The current proxy-edit-mode scale (ARCHITECTURE.md §4.4). `Some(s)` iff the
+/// loaded `original_image` is a smart-preview proxy decoded at scale `s =
+/// proxy_long_edge / orig_long_edge`; `None`/normal load returns `1.0`. Read by
+/// the render paths so original-pixel-space geometry maps onto the proxy base.
+pub fn current_proxy_scale(state: &tauri::State<crate::AppState>) -> f32 {
+    state
+        .proxy_scale
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or(1.0)
+}
+
 /// The smart-preview downscale of the image loaded in the editor (§4.4):
 /// `proxy_long_edge / orig_long_edge` while a stub is edited through its
 /// proxy, `1.0` for a full-resolution original or with sync off. Masks, crops
@@ -388,16 +441,17 @@ pub fn wgsl(source: &str) -> String {
 /// `State` in scope need no new parameter; `1.0` before setup (tests).
 pub fn loaded_proxy_scale() -> f32 {
     use tauri::Manager;
-    crate::render::gpu::context::app_handle()
-        .map_or(1.0, |app| crate::current_proxy_scale(&app.state()))
+    crate::render::gpu::context::app_handle().map_or(1.0, |app| current_proxy_scale(&app.state()))
 }
 
 /// The smart-preview proxy currently loaded as the editor base, with the
 /// ORIGINAL's exact journal dimensions (§2.2), registered by the proxy load
 /// path. A `Weak` so a later load (or the image being dropped) can never
 /// match a stale entry.
-static PROXY_BASE: std::sync::Mutex<Option<(std::sync::Weak<image::DynamicImage>, (u32, u32))>> =
-    std::sync::Mutex::new(None);
+static PROXY_BASE: std::sync::Mutex<Option<RegisteredProxyBase>> = std::sync::Mutex::new(None);
+
+/// The loaded proxy base and its original's `(width, height)`.
+type RegisteredProxyBase = (std::sync::Weak<image::DynamicImage>, (u32, u32));
 
 /// Records `image` as the loaded smart-preview base whose original is
 /// `original_dims` (§4.4). Called by the proxy load path only.
@@ -763,7 +817,7 @@ mod imp {
         {
             if let Some(mgr) = global_manager()
                 && mgr.dirty_count() > 0
-                && let Err(e) = crate::platform::android::android_enqueue_expedited_sync()
+                && let Err(e) = crate::sync::android_jni::android_enqueue_expedited_sync()
             {
                 log::warn!("exit flush: could not enqueue expedited Android sync: {e}");
             }

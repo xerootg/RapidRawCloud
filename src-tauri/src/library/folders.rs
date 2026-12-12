@@ -299,7 +299,7 @@ pub fn create_folder(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn rename_folder(path: String, new_name: String, app_handle: AppHandle) -> Result<(), String> {
-    crate::library::file_ops::validate_single_path_component(&new_name)?;
+    crate::sync::path_guard::validate_single_path_component(&new_name)?;
     let p = Path::new(&path);
     if !p.is_dir() {
         return Err("Path is not a directory.".to_string());

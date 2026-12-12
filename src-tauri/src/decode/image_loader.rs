@@ -265,150 +265,6 @@ fn decode_base_image(
     }
 }
 
-/// §4.4 (w,h) provenance invariant: proxy-mode load reports the **original**
-/// (journal) dimensions, never the decoded proxy's reduced size. The reduced
-/// size feeds only `proxy_scale`. A pure helper so the invariant is directly
-/// unit-testable — "journal dims == proxy-mode reported dims" — and so the
-/// loader branch cannot drift from it.
-pub fn proxy_reported_dimensions(
-    journal_dims: (u32, u32),
-    _proxy_decoded_dims: (u32, u32),
-) -> (u32, u32) {
-    journal_dims
-}
-
-/// §4.4 proxy edit mode load. Decodes the smart preview DNG through
-/// [`load_base_image_from_bytes`] (hitting the LinearRaw branch with the
-/// §4.1 clamp fix and the pinned `(apply_ungamma=false, apply_calibration=true)`),
-/// stores `proxy_scale = proxy_long_edge / orig_long_edge` in `AppState`, sets
-/// `original_image`, and returns a [`LoadImageResult`] reporting the ORIGINAL
-/// (journal) dimensions via [`proxy_reported_dimensions`].
-///
-/// Reached when `SyncManager::proxy_handle` returns a handle — i.e. the original
-/// is an evicted stub with a present `.pxy.dng` proxy and journaled `(w,h)`.
-/// Otherwise `load_image` falls through to the §3.5 hydrate path. The stored
-/// `proxy_scale` (§4.4) is consumed by the render paths
-/// (`generate_transformed_preview` / `generate_thumbnail_data`) so
-/// original-pixel-space mask/crop geometry maps onto the proxy base.
-#[cfg(feature = "sync")]
-#[allow(clippy::needless_pass_by_value)]
-async fn load_image_from_proxy(
-    path: String,
-    handle: crate::sync::hooks::ProxyHandle,
-    metadata: ImageMetadata,
-    settings: AppSettings,
-    state: tauri::State<'_, AppState>,
-    my_generation: usize,
-) -> Result<LoadImageResult, String> {
-    let generation_tracker = state.load_image_generation.clone();
-    let cancel_token = Some((generation_tracker.clone(), my_generation));
-
-    // §4.4: proxy_scale = proxy_long_edge / orig_long_edge. Both share the
-    // §4.2-step-3 develop provenance, so this cannot misplace masks.
-    let orig_long = handle.orig_width.max(handle.orig_height);
-    let proxy_scale = rrcloud_core::proxy::proxy_scale(orig_long, handle.proxy_long_edge);
-
-    // §4.1/§4.4: disable the loader's own color-NR so we can re-apply it
-    // scaled by `proxy_scale` (E2) rather than at the full-resolution amount.
-    // (The `linear_raw_mode` pin this path used to carry went with upstream's
-    // setting in the 2026-11-30 merge: LinearRaw data now develops one way.
-    // Upstream's capture sharpening is keyed on the original's develop dims,
-    // so it skips a proxy base on its own.)
-    let orig_color_nr = settings.raw_preprocessing_color_nr.unwrap_or(0.5);
-    let mut decode_settings = settings.clone();
-    decode_settings.raw_preprocessing_color_nr = Some(0.0);
-
-    // E2: the full-resolution enhance amounts, scaled to the proxy resolution.
-    let color_nr_amount = orig_color_nr.clamp(0.0, 1.0) * proxy_scale;
-
-    let dng_path = handle.dng_path.clone();
-    let dng_path_str = dng_path.to_string_lossy().to_string();
-
-    let decoded = tokio::task::spawn_blocking(
-        move || -> Result<(DynamicImage, HashMap<String, String>, crate::decode::as_shot::AsShot), String> {
-            if generation_tracker.load(Ordering::SeqCst) != my_generation {
-                return Err("Load cancelled".to_string());
-            }
-            let bytes = match read_file_mapped(dng_path.as_path()) {
-                Ok(mmap) => mmap.to_vec(),
-                Err(_) => fs::read(&dng_path).map_err(|e| {
-                    format!("Failed to read smart preview {}: {}", dng_path.display(), e)
-                })?,
-            };
-            if generation_tracker.load(Ordering::SeqCst) != my_generation {
-                return Err("Load cancelled".to_string());
-            }
-            let img = load_base_image_from_bytes(
-                &bytes,
-                &dng_path_str,
-                false,
-                &decode_settings,
-                cancel_token.clone(),
-            )
-            .map_err(|e| e.to_string())?;
-            let img = crate::decode::develop::enhance(img, color_nr_amount);
-            let exif = crate::metadata::sidecar::read_exif_data(&dng_path_str, &bytes);
-            // As-shot white balance and exposure are properties of the
-            // ORIGINAL raw; the proxy stands in for both (WB from the
-            // original's AsShotNeutral + matrices, exposure — incl. maker-note
-            // highlight preservation — from its as-shot record).
-            let as_shot = crate::sync::hooks::proxy_as_shot(&bytes)
-                .unwrap_or_else(crate::decode::as_shot::AsShot::reference);
-            Ok((img, exif, as_shot))
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let (proxy_img, exif_data, as_shot) = decoded;
-
-    if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
-        return Err("Load cancelled".to_string());
-    }
-
-    // §4.4 (w,h) provenance: report the ORIGINAL (journal) dimensions, never
-    // the decoded proxy's reduced size — the latter only feeds `proxy_scale`.
-    let (reported_width, reported_height) = proxy_reported_dimensions(
-        (handle.orig_width, handle.orig_height),
-        proxy_img.dimensions(),
-    );
-
-    *state.proxy_scale.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy_scale);
-
-    *state
-        .original_image
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(crate::app::state::LoadedImage {
-        path,
-        image: {
-            let image = Arc::new(proxy_img);
-            crate::sync::hooks::register_proxy_base(
-                &image,
-                (handle.orig_width, handle.orig_height),
-            );
-            image
-        },
-        is_raw: true,
-        as_shot,
-        // A smart preview carries no gain map and is never footage; the lens
-        // profile is looked up by the original's path.
-        has_gain_map: false,
-        source_time: None,
-        footage: false,
-        lens_source: None,
-    });
-
-    Ok(LoadImageResult {
-        width: reported_width,
-        height: reported_height,
-        metadata,
-        exif: exif_data,
-        is_raw: true,
-        as_shot_white_balance: as_shot.white_balance,
-        is_embedded_preview: false,
-    })
-}
-
 fn classify_raw_develop_error(path: &str, err: anyhow::Error) -> anyhow::Error {
     let error_text = err.to_string();
     let lowered = error_text.to_ascii_lowercase();
@@ -1438,10 +1294,9 @@ pub async fn load_image(
         // decode the PROXY instead of hydrating, but report the ORIGINAL
         // (journal) dimensions. `proxy_handle` is `None` when sync is off or no
         // proxy is present, so this is inert on the upstream/hydrate path.
-        #[cfg(feature = "sync")]
         if let Some(handle) = crate::sync::hooks::proxy_handle(&source_path) {
             drop(_preload_guard);
-            return load_image_from_proxy(
+            return crate::sync::proxy_load::load_image_from_proxy(
                 path,
                 handle,
                 metadata,

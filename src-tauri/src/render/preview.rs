@@ -68,7 +68,7 @@ pub fn prepare_preview_source(
     // §4.4: on a smart-preview proxy base, original-space crop/mask/patch
     // geometry also needs the proxy's own downscale.
     let base_scale = crate::ai::upscale::scale_between(&loaded_image.image, &base) as f64
-        * crate::current_proxy_scale(state) as f64;
+        * crate::sync::hooks::current_proxy_scale(state) as f64;
     let orientation_steps = adjustments["orientationSteps"].as_u64().unwrap_or(0);
     let (oriented_w, oriented_h) = if orientation_steps % 2 == 1 {
         (full_h_px as f64, full_w_px as f64)
