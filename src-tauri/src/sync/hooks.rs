@@ -419,75 +419,194 @@ pub fn wgsl(source: &str) -> String {
     }
 }
 
-/// The current proxy-edit-mode scale (ARCHITECTURE.md §4.4). `Some(s)` iff the
-/// loaded `original_image` is a smart-preview proxy decoded at scale `s =
-/// proxy_long_edge / orig_long_edge`; `None`/normal load returns `1.0`. Read by
-/// the render paths so original-pixel-space geometry maps onto the proxy base.
-pub fn current_proxy_scale(state: &tauri::State<crate::AppState>) -> f32 {
-    state
-        .proxy_scale
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .unwrap_or(1.0)
+/// Smart-preview proxies currently live in process memory (§4.4), each paired
+/// with its ORIGINAL journal dimensions (§2.2) and `proxy_scale =
+/// proxy_long_edge / orig_long_edge`.
+///
+/// Keyed by `Weak<DynamicImage>` allocation identity rather than a single
+/// `AppState.proxy_scale` slot or file path:
+/// - `upgrade()` + `Arc::as_ptr` guarantees pointer-reuse (ABA) safety while
+///   any `Arc` clone of a proxy image is alive;
+/// - retaining all live `Weak`s preserves independent scales for concurrent
+///   background thumbnail/preview tasks holding an earlier proxy `Arc`;
+/// - membership distinguishes `<= 2560px` 16-bit LinearRaw proxies (`scale ==
+///   1.0`, §4.1 2× highlight clamp) from full-resolution originals so export
+///   and stage caches never confuse them;
+/// - an older proxy `Arc` retained by a background thread or stage cache can
+///   never collide with or poison a newly hydrated full-resolution original.
+#[cfg(feature = "sync")]
+#[derive(Clone, Copy)]
+struct ProxyBaseInfo {
+    original_dims: (u32, u32),
+    scale: f32,
 }
 
-/// The smart-preview downscale of the image loaded in the editor (§4.4):
-/// `proxy_long_edge / orig_long_edge` while a stub is edited through its
-/// proxy, `1.0` for a full-resolution original or with sync off. Masks, crops
-/// and (since upstream's 2026-12-06 retouch rebuild) AI patches are stored in
-/// ORIGINAL pixel space, so every render path that builds its geometry scale
-/// from the loaded image's own size multiplies by this. Reads `AppState`
-/// through the process-wide app handle so upstream call sites that have no
-/// `State` in scope need no new parameter; `1.0` before setup (tests).
-pub fn loaded_proxy_scale() -> f32 {
-    use tauri::Manager;
-    crate::render::gpu::context::app_handle().map_or(1.0, |app| current_proxy_scale(&app.state()))
+#[cfg(feature = "sync")]
+struct RegisteredProxyBase {
+    image: std::sync::Weak<image::DynamicImage>,
+    info: ProxyBaseInfo,
 }
 
-/// The smart-preview proxy currently loaded as the editor base, with the
-/// ORIGINAL's exact journal dimensions (§2.2), registered by the proxy load
-/// path. A `Weak` so a later load (or the image being dropped) can never
-/// match a stale entry.
-static PROXY_BASE: std::sync::Mutex<Option<RegisteredProxyBase>> = std::sync::Mutex::new(None);
+#[cfg(feature = "sync")]
+static PROXY_BASES: std::sync::Mutex<Vec<RegisteredProxyBase>> = std::sync::Mutex::new(Vec::new());
 
-/// The loaded proxy base and its original's `(width, height)`.
-type RegisteredProxyBase = (std::sync::Weak<image::DynamicImage>, (u32, u32));
-
-/// Records `image` as the loaded smart-preview base whose original is
-/// `original_dims` (§4.4). Called by the proxy load path only.
-pub fn register_proxy_base(image: &std::sync::Arc<image::DynamicImage>, original_dims: (u32, u32)) {
-    *PROXY_BASE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((std::sync::Arc::downgrade(image), original_dims));
+#[cfg(feature = "sync")]
+fn find_proxy_base(image: &image::DynamicImage) -> Option<ProxyBaseInfo> {
+    let entries = PROXY_BASES.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in entries.iter() {
+        if let Some(arc) = entry.image.upgrade()
+            && std::ptr::eq(std::sync::Arc::as_ptr(&arc), image)
+        {
+            return Some(entry.info);
+        }
+    }
+    None
 }
 
-/// The ORIGINAL pixel size of the image loaded in the editor: `image`'s own
-/// size, or for a registered smart-preview proxy (§4.4) the original's exact
-/// journal dimensions (dividing by `proxy_scale` can be a pixel off, since
-/// the proxy's size was rounded when it was generated). Upstream's anchor
-/// resolver (`masks::anchor`) builds its rotation/lens geometry from this
-/// size and moves stored original-space mask and patch coordinates with it;
-/// the result can be saved back into the sidecar, so a proxy-sized geometry
-/// would write wrong positions every device then sees.
-pub fn loaded_original_dims(image: &image::DynamicImage) -> (u32, u32) {
-    let registered = PROXY_BASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|(weak, dims)| {
-            let base = weak.upgrade()?;
-            std::ptr::eq(std::sync::Arc::as_ptr(&base), image).then_some(*dims)
+/// Associates `image` (a smart-preview proxy) with its original journal
+/// dimensions `original_dims` and `proxy_scale` (§4.4) for as long as any
+/// `Arc` clone of `image` remains alive. No-op when `sync` is off.
+pub fn register_proxy_base(
+    image: &std::sync::Arc<image::DynamicImage>,
+    original_dims: (u32, u32),
+    scale: f32,
+) {
+    #[cfg(feature = "sync")]
+    {
+        let target_ptr = std::sync::Arc::as_ptr(image);
+        let mut entries = PROXY_BASES.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|entry| {
+            entry.image.strong_count() > 0 && !std::ptr::eq(entry.image.as_ptr(), target_ptr)
         });
-    registered.unwrap_or_else(|| {
-        original_dims_for(
-            image::GenericImageView::dimensions(image),
-            loaded_proxy_scale(),
+        entries.push(RegisteredProxyBase {
+            image: std::sync::Arc::downgrade(image),
+            info: ProxyBaseInfo {
+                original_dims,
+                scale,
+            },
+        });
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (image, original_dims, scale);
+    }
+}
+
+/// Returns the §4.4 `proxy_scale` (`proxy_long_edge / orig_long_edge`) when
+/// `image` is a registered smart-preview proxy, or `1.0` for any
+/// full-resolution image (and when `sync` is off).
+pub fn proxy_scale_for_image(image: &image::DynamicImage) -> f32 {
+    #[cfg(feature = "sync")]
+    {
+        find_proxy_base(image).map_or(1.0, |info| info.scale)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = image;
+        1.0
+    }
+}
+
+/// True when `image` is a registered smart-preview proxy (even when
+/// `orig_long <= 2560` makes `proxy_scale == 1.0`, since the proxy still
+/// carries 16-bit LinearRaw quantization and the §4.1 2× highlight clamp).
+/// Always `false` when `sync` is off.
+pub fn is_proxy_image(image: &image::DynamicImage) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        find_proxy_base(image).is_some()
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = image;
+        false
+    }
+}
+
+/// Folds proxy allocation identity and `proxy_scale` into a stage-cache key
+/// when `image` is a registered smart-preview proxy, or returns `key`
+/// unchanged for any full-resolution image (and when `sync` is off).
+pub fn proxy_cache_key_for_image(image: &image::DynamicImage, key: u64) -> u64 {
+    #[cfg(feature = "sync")]
+    {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Some(info) = find_proxy_base(image) else {
+            return key;
+        };
+        let mut hasher = DefaultHasher::new();
+        (
+            key,
+            b"rrcloud-proxy",
+            image as *const image::DynamicImage as usize,
+            info.scale.to_bits(),
         )
-    })
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = image;
+        key
+    }
+}
+
+/// The smart-preview downscale of the image currently loaded in `state` (§4.4):
+/// `proxy_long_edge / orig_long_edge` while a stub is edited through its proxy,
+/// `1.0` for a full-resolution original or with `sync` off.
+pub fn current_proxy_scale(state: &crate::AppState) -> f32 {
+    #[cfg(feature = "sync")]
+    {
+        state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(1.0, |loaded| proxy_scale_for_image(&loaded.image))
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = state;
+        1.0
+    }
+}
+
+/// The smart-preview downscale of the image loaded in the editor (§4.4), read
+/// through the process-wide app handle for upstream call sites (such as
+/// generative fill's `retouched_base`) that operate on a derived `base` image
+/// without `AppState` in scope; `1.0` before setup (tests) or with `sync` off.
+pub fn loaded_proxy_scale() -> f32 {
+    #[cfg(feature = "sync")]
+    {
+        use tauri::Manager;
+        crate::render::gpu::context::app_handle()
+            .map_or(1.0, |app| current_proxy_scale(&app.state()))
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        1.0
+    }
+}
+
+/// The ORIGINAL pixel size of `image`: `image`'s own size, or for a registered
+/// smart-preview proxy (§4.4) the original's exact journal dimensions.
+/// Unregistered images (and all images when `sync` is off) report their own
+/// dimensions without taking any lock.
+pub fn loaded_original_dims(image: &image::DynamicImage) -> (u32, u32) {
+    #[cfg(feature = "sync")]
+    {
+        find_proxy_base(image).map_or_else(
+            || image::GenericImageView::dimensions(image),
+            |info| info.original_dims,
+        )
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        image::GenericImageView::dimensions(image)
+    }
 }
 
 /// `dims / proxy_scale`, rounded (the inverse of the proxy downscale, exact
-/// to within a pixel); identity at `1.0`. The fallback when no proxy base is
-/// registered for the image.
+/// to within a pixel); identity at `1.0`.
 pub fn original_dims_for((width, height): (u32, u32), proxy_scale: f32) -> (u32, u32) {
     if (proxy_scale - 1.0).abs() <= f32::EPSILON || proxy_scale <= 0.0 {
         return (width, height);

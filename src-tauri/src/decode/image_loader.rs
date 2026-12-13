@@ -1258,8 +1258,6 @@ pub async fn load_image(
             .original_image
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        // §4.4: clear any prior proxy scale; set again only on the proxy path.
-        *state.proxy_scale.lock().unwrap_or_else(|e| e.into_inner()) = None;
         clear_source_caches(&state);
         state
             .patch_cache

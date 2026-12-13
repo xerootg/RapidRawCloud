@@ -431,7 +431,8 @@ fn generate_thumbnail_data_with_metadata(
             let _decode_reservation;
             let composite_image: Cow<DynamicImage> = if let Some(cached) = &prepared_base {
                 if let Some(img) = preloaded_image {
-                    raw_scale_factor = crate::ai::upscale::scale_between(img, cached);
+                    raw_scale_factor = crate::ai::upscale::scale_between(img, cached)
+                        * crate::sync::hooks::proxy_scale_for_image(img);
                 }
                 Cow::Borrowed(cached)
             } else if let Some(img) = preloaded_image {
@@ -441,7 +442,7 @@ fn generate_thumbnail_data_with_metadata(
                 // as the decode scale like the file branch carries the
                 // fast-demosaic scale.
                 raw_scale_factor = crate::ai::upscale::scale_between(img, &prepared)
-                    * crate::sync::hooks::current_proxy_scale(&app_handle.state::<AppState>());
+                    * crate::sync::hooks::proxy_scale_for_image(img);
                 prepared
             } else {
                 if let Some(before_decode) = before_decode.filter(|_| !is_video_file(&source_path))

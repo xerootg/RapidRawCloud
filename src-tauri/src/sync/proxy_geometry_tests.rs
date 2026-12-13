@@ -151,18 +151,60 @@ fn at_scale_one_the_patch_sits_at_its_original_coordinates() {
 
 #[test]
 fn a_registered_proxy_reports_the_originals_exact_dims() {
-    use crate::sync::hooks::{loaded_original_dims, register_proxy_base};
+    use crate::sync::hooks::{
+        is_proxy_image, loaded_original_dims, proxy_cache_key_for_image, proxy_scale_for_image,
+        register_proxy_base,
+    };
     // 6000x4000 -> 2560x1707: dividing back gives 4001, the journal says 4000.
-    assert_eq!(
-        original_dims_for((2560, 1707), 2560.0 / 6000.0),
-        (6000, 4001)
-    );
+    let scale = 2560.0 / 6000.0;
+    assert_eq!(original_dims_for((2560, 1707), scale), (6000, 4001));
     let proxy = std::sync::Arc::new(black(8));
-    register_proxy_base(&proxy, (6000, 4000));
-    assert_eq!(loaded_original_dims(&proxy), (6000, 4000));
-    // Any other image (a full-resolution load) reports its own size.
+    register_proxy_base(&proxy, (6000, 4000), scale);
     let original = black(16);
     assert_eq!(loaded_original_dims(&original), (16, 16));
+    assert!(!is_proxy_image(&original));
+
+    #[cfg(feature = "sync")]
+    {
+        assert_eq!(loaded_original_dims(&proxy), (6000, 4000));
+        assert!((proxy_scale_for_image(&proxy) - scale).abs() < f32::EPSILON);
+
+        // Concurrent proxy Arcs retain independent scales, dims, and cache keys.
+        let same_scale_proxy = std::sync::Arc::new(black(8));
+        register_proxy_base(&same_scale_proxy, (6000, 4000), scale);
+        assert_ne!(
+            proxy_cache_key_for_image(&proxy, 0x1234),
+            proxy_cache_key_for_image(&same_scale_proxy, 0x1234),
+            "distinct proxy allocations at the same scale must get distinct cache keys"
+        );
+
+        let second_proxy = std::sync::Arc::new(black(8));
+        register_proxy_base(&second_proxy, (4000, 3000), 0.5);
+        assert_eq!(loaded_original_dims(&proxy), (6000, 4000));
+        assert_eq!(loaded_original_dims(&second_proxy), (4000, 3000));
+        assert!((proxy_scale_for_image(&second_proxy) - 0.5).abs() < f32::EPSILON);
+
+        // <= 2560px RAW proxies have scale == 1.0 but still carry 16-bit
+        // LinearRaw quantization + 2x highlight clamp: export and stage caches
+        // must still distinguish them from full-resolution originals.
+        let small_proxy = std::sync::Arc::new(black(16));
+        register_proxy_base(&small_proxy, (2000, 1500), 1.0);
+        assert!(is_proxy_image(&small_proxy));
+        assert_ne!(
+            proxy_cache_key_for_image(&small_proxy, 0x1234),
+            proxy_cache_key_for_image(&original, 0x1234),
+        );
+    }
+
+    #[cfg(not(feature = "sync"))]
+    {
+        // Under --no-default-features every proxy shim is inert (upstream parity).
+        assert_eq!(loaded_original_dims(&proxy), (8, 8));
+        assert!(!is_proxy_image(&proxy));
+        assert_eq!(proxy_scale_for_image(&proxy), 1.0);
+        assert_eq!(proxy_cache_key_for_image(&proxy, 0x1234), 0x1234);
+    }
+
     // Once the proxy is gone, nothing stale can match.
     drop(proxy);
     let fresh = black(8);

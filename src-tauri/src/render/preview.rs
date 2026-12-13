@@ -59,7 +59,10 @@ pub fn prepare_preview_source(
     preview_dim: u32,
     gain: Option<&(Arc<GainLayer>, f32)>,
 ) -> Result<PreviewSource, String> {
-    let base_key = base_cache_key(&loaded_image.path, adjustments);
+    let base_key = crate::sync::hooks::proxy_cache_key_for_image(
+        &loaded_image.image,
+        base_cache_key(&loaded_image.path, adjustments),
+    );
     let gain_weight = gain.map_or(0.0, |(_, weight)| *weight).to_bits();
 
     let base = base_image(state, loaded_image, adjustments);
@@ -68,7 +71,7 @@ pub fn prepare_preview_source(
     // §4.4: on a smart-preview proxy base, original-space crop/mask/patch
     // geometry also needs the proxy's own downscale.
     let base_scale = crate::ai::upscale::scale_between(&loaded_image.image, &base) as f64
-        * crate::sync::hooks::current_proxy_scale(state) as f64;
+        * crate::sync::hooks::proxy_scale_for_image(&loaded_image.image) as f64;
     let orientation_steps = adjustments["orientationSteps"].as_u64().unwrap_or(0);
     let (oriented_w, oriented_h) = if orientation_steps % 2 == 1 {
         (full_h_px as f64, full_w_px as f64)
@@ -204,7 +207,10 @@ pub fn cached_base_image(
         return None;
     }
 
-    let key = base_cache_key(&loaded_image.path, adjustments);
+    let key = crate::sync::hooks::proxy_cache_key_for_image(
+        base_image,
+        base_cache_key(&loaded_image.path, adjustments),
+    );
     let cache = state.base_cache.lock().unwrap_or_else(|e| e.into_inner());
     match cache.as_ref() {
         Some((hash, image)) if *hash == key => Some(Arc::clone(image)),
@@ -260,7 +266,10 @@ pub fn base_image(
     build_once(
         &state.base_cache,
         &state.base_build_lock,
-        base_cache_key(&loaded_image.path, adjustments),
+        crate::sync::hooks::proxy_cache_key_for_image(
+            &loaded_image.image,
+            base_cache_key(&loaded_image.path, adjustments),
+        ),
         || prepared_base(loaded_image, adjustments),
     )
 }
@@ -276,7 +285,7 @@ fn warped_cache_key(loaded_image: &LoadedImage, adjustments: &serde_json::Value)
     let mut hasher = DefaultHasher::new();
     loaded_image.path.hash(&mut hasher);
     calculate_geometry_hash(adjustments).hash(&mut hasher);
-    hasher.finish()
+    crate::sync::hooks::proxy_cache_key_for_image(&loaded_image.image, hasher.finish())
 }
 
 fn loaded_for(state: &AppState, path: Option<&str>) -> Result<LoadedImage, String> {

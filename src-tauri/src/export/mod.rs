@@ -60,41 +60,6 @@ use crate::render::preview::cached_base_image;
 use crate::render::source::{RenderSource, fit_to_gpu, source_id};
 use crate::render::uniforms::get_all_adjustments_from_json;
 
-/// Which base image a *current-edit* export (the `is_current_edit` branch of
-/// [`export_images_impl`]) must render from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CurrentEditBaseSource {
-    /// Reuse the already-decoded in-memory base in `state.original_image`.
-    /// Valid ONLY when that base is the full-resolution original.
-    InMemoryBase,
-    /// Discard the in-memory base and reload (then composite onto) the
-    /// just-hydrated full-resolution original from disk.
-    ReloadHydratedOriginal,
-}
-
-/// ARCHITECTURE.md §4.1/§4.4: *export always forces hydration and re-renders
-/// from the original.* In proxy edit mode the in-memory base held in
-/// `state.original_image` is the ≤2560px smart-preview proxy (decoded at
-/// `proxy_scale < 1.0` by `sync::proxy_load::load_image_from_proxy`), NOT the full original.
-/// Rendering a current-edit export from that proxy would silently emit a
-/// proxy-resolution file carrying the §4.1 2× highlight clamp, and the mask /
-/// crop geometry — stored in original pixel space — would be displaced because
-/// `process_image_for_export_pipeline` rasterizes it at scale 1.0 onto the
-/// proxy-size canvas. So whenever the loaded base is a proxy
-/// (`proxy_scale != 1.0`), the current-edit export MUST discard the in-memory
-/// base and reload the hydrated full-res original from disk (`ensure_local`
-/// has already placed it there). When the loaded base already IS the original
-/// (`proxy_scale == 1.0` — normal mode, or hydration completed mid-edit and
-/// `load_image` re-ran loading the original), the in-memory base is reused to
-/// avoid a redundant full-res decode.
-pub(crate) fn select_current_edit_base_source(proxy_scale: f32) -> CurrentEditBaseSource {
-    if (proxy_scale - 1.0).abs() > f32::EPSILON {
-        CurrentEditBaseSource::ReloadHydratedOriginal
-    } else {
-        CurrentEditBaseSource::InMemoryBase
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn process_image_for_export_pipeline(
     path: &str,
@@ -716,23 +681,18 @@ pub(crate) async fn export_images_impl(
                     }
 
                     // §4.1/§4.4: export always re-renders from the full
-                    // original. In proxy edit mode the in-memory base is the
-                    // ≤2560px smart-preview proxy, so it must not be reused;
-                    // `ensure_local` (above) already hydrated the original, which
-                    // `load_export_source_image` then reads from disk.
-                    let loaded_image = if is_current_edit
-                        && select_current_edit_base_source(crate::sync::hooks::current_proxy_scale(
-                            &state,
-                        )) == CurrentEditBaseSource::InMemoryBase
-                    {
+                    // original; skip any smart-preview proxy (including
+                    // <=2560px proxies with proxy_scale == 1.0).
+                    let loaded_image = if is_current_edit {
                         state
                             .original_image
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone()
                             .filter(|loaded| {
-                                parse_virtual_path(&loaded.path).0
-                                    == parse_virtual_path(&source_path_str).0
+                                !crate::sync::hooks::is_proxy_image(&loaded.image)
+                                    && parse_virtual_path(&loaded.path).0
+                                        == parse_virtual_path(&source_path_str).0
                             })
                     } else {
                         None
@@ -1262,46 +1222,4 @@ fn relative_export_dir_for_preserved_folders(
                 None
             }
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CurrentEditBaseSource, select_current_edit_base_source};
-
-    /// Regression (ARCHITECTURE.md §4.1/§4.4, P3 round-2 blocker): "export
-    /// always forces hydration and re-renders from the original." Editing an
-    /// evicted photo loads the ≤2560px smart-preview proxy into
-    /// `state.original_image` at `proxy_scale < 1.0`. The current-edit export
-    /// branch previously reused that in-memory proxy base unconditionally,
-    /// silently emitting a proxy-resolution file (with the §4.1 2× highlight
-    /// clamp) and displacing original-space masks onto the proxy canvas. This
-    /// pins the fix: in proxy edit mode the export must RELOAD the hydrated
-    /// full-res original instead of reusing the in-memory proxy.
-    #[test]
-    fn current_edit_export_reloads_hydrated_original_in_proxy_mode() {
-        // A real proxy_scale for a 6000px original downscaled to a 2560px
-        // proxy long edge (~0.427). Must reload the hydrated original.
-        assert_eq!(
-            select_current_edit_base_source(2560.0 / 6000.0),
-            CurrentEditBaseSource::ReloadHydratedOriginal,
-            "proxy edit mode must re-render export from the hydrated original, \
-             not the in-memory proxy base (§4.1/§4.4)"
-        );
-        // A tiny-but-nonzero downscale is still a proxy → still reload.
-        assert_eq!(
-            select_current_edit_base_source(0.99),
-            CurrentEditBaseSource::ReloadHydratedOriginal,
-        );
-    }
-
-    /// In normal (non-proxy) mode the in-memory base IS the full original
-    /// (`proxy_scale == 1.0`), so the export reuses it and skips a redundant
-    /// full-res decode. This arm must NOT regress into always-reloading.
-    #[test]
-    fn current_edit_export_reuses_inmemory_original_when_not_proxy() {
-        assert_eq!(
-            select_current_edit_base_source(1.0),
-            CurrentEditBaseSource::InMemoryBase,
-        );
-    }
 }
