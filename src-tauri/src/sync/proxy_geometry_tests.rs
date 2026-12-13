@@ -151,18 +151,38 @@ fn at_scale_one_the_patch_sits_at_its_original_coordinates() {
 
 #[test]
 fn a_registered_proxy_reports_the_originals_exact_dims() {
-    use crate::sync::hooks::{loaded_original_dims, register_proxy_base};
+    use crate::sync::hooks::{is_proxy_image, loaded_original_dims, register_proxy_base};
     // 6000x4000 -> 2560x1707: dividing back gives 4001, the journal says 4000.
-    assert_eq!(
-        original_dims_for((2560, 1707), 2560.0 / 6000.0),
-        (6000, 4001)
-    );
+    let scale = 2560.0 / 6000.0;
+    assert_eq!(original_dims_for((2560, 1707), scale), (6000, 4001));
     let proxy = std::sync::Arc::new(black(8));
-    register_proxy_base(&proxy, (6000, 4000));
+    register_proxy_base(&proxy, (6000, 4000), scale);
     assert_eq!(loaded_original_dims(&proxy), (6000, 4000));
     // Any other image (a full-resolution load) reports its own size.
     let original = black(16);
     assert_eq!(loaded_original_dims(&original), (16, 16));
+    assert!(!is_proxy_image(&original));
+    // Concurrent proxy Arcs retain independent scales and dims.
+    let second_proxy = std::sync::Arc::new(black(8));
+    register_proxy_base(&second_proxy, (4000, 3000), 0.5);
+    assert_eq!(loaded_original_dims(&proxy), (6000, 4000));
+    assert_eq!(loaded_original_dims(&second_proxy), (4000, 3000));
+    #[cfg(feature = "sync")]
+    {
+        use crate::sync::hooks::{proxy_cache_key_for_image, proxy_scale_for_image};
+        assert!((proxy_scale_for_image(&proxy) - scale).abs() < f32::EPSILON);
+        assert!((proxy_scale_for_image(&second_proxy) - 0.5).abs() < f32::EPSILON);
+        // <= 2560px RAW proxies have scale == 1.0 but still carry 16-bit
+        // LinearRaw quantization + 2x highlight clamp: export and stage caches
+        // must still distinguish them from full-resolution originals.
+        let small_proxy = std::sync::Arc::new(black(16));
+        register_proxy_base(&small_proxy, (2000, 1500), 1.0);
+        assert!(is_proxy_image(&small_proxy));
+        assert_ne!(
+            proxy_cache_key_for_image(&small_proxy, 0x1234),
+            proxy_cache_key_for_image(&original, 0x1234),
+        );
+    }
     // Once the proxy is gone, nothing stale can match.
     drop(proxy);
     let fresh = black(8);

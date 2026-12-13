@@ -650,7 +650,6 @@ pub fn run() {
         .manage(AppState {
             window_setup_complete: AtomicBool::new(false),
             original_image: Mutex::new(None),
-            proxy_scale: Mutex::new(None),
             cached_preview: Mutex::new(None),
             viewer_cached_preview: Mutex::new(None),
             gpu_context: Mutex::new(None),

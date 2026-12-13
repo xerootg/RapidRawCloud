@@ -141,21 +141,19 @@ pub async fn load_image_from_proxy(
         proxy_img.dimensions(),
     );
 
-    *state.proxy_scale.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy_scale);
+    let image = Arc::new(proxy_img);
+    crate::sync::hooks::register_proxy_base(
+        &image,
+        (handle.orig_width, handle.orig_height),
+        proxy_scale,
+    );
 
     *state
         .original_image
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(crate::app::state::LoadedImage {
         path,
-        image: {
-            let image = Arc::new(proxy_img);
-            crate::sync::hooks::register_proxy_base(
-                &image,
-                (handle.orig_width, handle.orig_height),
-            );
-            image
-        },
+        image,
         is_raw: true,
         as_shot,
         // A smart preview carries no gain map and is never footage; the lens
