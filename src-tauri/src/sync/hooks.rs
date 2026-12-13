@@ -434,19 +434,23 @@ pub fn wgsl(source: &str) -> String {
 ///   and stage caches never confuse them;
 /// - an older proxy `Arc` retained by a background thread or stage cache can
 ///   never collide with or poison a newly hydrated full-resolution original.
+#[cfg(feature = "sync")]
 #[derive(Clone, Copy)]
 struct ProxyBaseInfo {
     original_dims: (u32, u32),
     scale: f32,
 }
 
+#[cfg(feature = "sync")]
 struct RegisteredProxyBase {
     image: std::sync::Weak<image::DynamicImage>,
     info: ProxyBaseInfo,
 }
 
+#[cfg(feature = "sync")]
 static PROXY_BASES: std::sync::Mutex<Vec<RegisteredProxyBase>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(feature = "sync")]
 fn find_proxy_base(image: &image::DynamicImage) -> Option<ProxyBaseInfo> {
     let entries = PROXY_BASES.lock().unwrap_or_else(|e| e.into_inner());
     for entry in entries.iter() {
@@ -461,24 +465,31 @@ fn find_proxy_base(image: &image::DynamicImage) -> Option<ProxyBaseInfo> {
 
 /// Associates `image` (a smart-preview proxy) with its original journal
 /// dimensions `original_dims` and `proxy_scale` (§4.4) for as long as any
-/// `Arc` clone of `image` remains alive.
+/// `Arc` clone of `image` remains alive. No-op when `sync` is off.
 pub fn register_proxy_base(
     image: &std::sync::Arc<image::DynamicImage>,
     original_dims: (u32, u32),
     scale: f32,
 ) {
-    let target_ptr = std::sync::Arc::as_ptr(image);
-    let mut entries = PROXY_BASES.lock().unwrap_or_else(|e| e.into_inner());
-    entries.retain(|entry| {
-        entry.image.strong_count() > 0 && !std::ptr::eq(entry.image.as_ptr(), target_ptr)
-    });
-    entries.push(RegisteredProxyBase {
-        image: std::sync::Arc::downgrade(image),
-        info: ProxyBaseInfo {
-            original_dims,
-            scale,
-        },
-    });
+    #[cfg(feature = "sync")]
+    {
+        let target_ptr = std::sync::Arc::as_ptr(image);
+        let mut entries = PROXY_BASES.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|entry| {
+            entry.image.strong_count() > 0 && !std::ptr::eq(entry.image.as_ptr(), target_ptr)
+        });
+        entries.push(RegisteredProxyBase {
+            image: std::sync::Arc::downgrade(image),
+            info: ProxyBaseInfo {
+                original_dims,
+                scale,
+            },
+        });
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (image, original_dims, scale);
+    }
 }
 
 /// Returns the §4.4 `proxy_scale` (`proxy_long_edge / orig_long_edge`) when
@@ -512,9 +523,9 @@ pub fn is_proxy_image(image: &image::DynamicImage) -> bool {
     }
 }
 
-/// Folds proxy identity and `proxy_scale` into a stage-cache key when `image`
-/// is a registered smart-preview proxy, or returns `key` unchanged for any
-/// full-resolution image (and when `sync` is off).
+/// Folds proxy allocation identity and `proxy_scale` into a stage-cache key
+/// when `image` is a registered smart-preview proxy, or returns `key`
+/// unchanged for any full-resolution image (and when `sync` is off).
 pub fn proxy_cache_key_for_image(image: &image::DynamicImage, key: u64) -> u64 {
     #[cfg(feature = "sync")]
     {
@@ -523,7 +534,13 @@ pub fn proxy_cache_key_for_image(image: &image::DynamicImage, key: u64) -> u64 {
             return key;
         };
         let mut hasher = DefaultHasher::new();
-        (key, b"rrcloud-proxy", info.scale.to_bits()).hash(&mut hasher);
+        (
+            key,
+            b"rrcloud-proxy",
+            image as *const image::DynamicImage as usize,
+            info.scale.to_bits(),
+        )
+            .hash(&mut hasher);
         hasher.finish()
     }
     #[cfg(not(feature = "sync"))]
@@ -537,12 +554,20 @@ pub fn proxy_cache_key_for_image(image: &image::DynamicImage, key: u64) -> u64 {
 /// `proxy_long_edge / orig_long_edge` while a stub is edited through its proxy,
 /// `1.0` for a full-resolution original or with `sync` off.
 pub fn current_proxy_scale(state: &crate::AppState) -> f32 {
-    state
-        .original_image
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(1.0, |loaded| proxy_scale_for_image(&loaded.image))
+    #[cfg(feature = "sync")]
+    {
+        state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(1.0, |loaded| proxy_scale_for_image(&loaded.image))
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = state;
+        1.0
+    }
 }
 
 /// The smart-preview downscale of the image loaded in the editor (§4.4), read
@@ -550,19 +575,34 @@ pub fn current_proxy_scale(state: &crate::AppState) -> f32 {
 /// generative fill's `retouched_base`) that operate on a derived `base` image
 /// without `AppState` in scope; `1.0` before setup (tests) or with `sync` off.
 pub fn loaded_proxy_scale() -> f32 {
-    use tauri::Manager;
-    crate::render::gpu::context::app_handle().map_or(1.0, |app| current_proxy_scale(&app.state()))
+    #[cfg(feature = "sync")]
+    {
+        use tauri::Manager;
+        crate::render::gpu::context::app_handle()
+            .map_or(1.0, |app| current_proxy_scale(&app.state()))
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        1.0
+    }
 }
 
 /// The ORIGINAL pixel size of `image`: `image`'s own size, or for a registered
 /// smart-preview proxy (§4.4) the original's exact journal dimensions.
-/// Unregistered images always report their own dimensions even while another
-/// proxy is open in the editor.
+/// Unregistered images (and all images when `sync` is off) report their own
+/// dimensions without taking any lock.
 pub fn loaded_original_dims(image: &image::DynamicImage) -> (u32, u32) {
-    find_proxy_base(image).map_or_else(
-        || image::GenericImageView::dimensions(image),
-        |info| info.original_dims,
-    )
+    #[cfg(feature = "sync")]
+    {
+        find_proxy_base(image).map_or_else(
+            || image::GenericImageView::dimensions(image),
+            |info| info.original_dims,
+        )
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        image::GenericImageView::dimensions(image)
+    }
 }
 
 /// `dims / proxy_scale`, rounded (the inverse of the proxy downscale, exact

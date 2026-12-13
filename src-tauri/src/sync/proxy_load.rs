@@ -48,8 +48,8 @@ pub fn proxy_reported_dimensions(
 
 /// §4.4 proxy edit mode load. Decodes the smart preview DNG through
 /// [`crate::decode::image_loader::load_base_image_from_bytes`] (hitting the LinearRaw branch with the
-/// §4.1 clamp fix and the pinned `(apply_ungamma=false, apply_calibration=true)`),
-/// stores `proxy_scale = proxy_long_edge / orig_long_edge` in `AppState`, sets
+/// §4.1 clamp fix), registers `(orig_dims, proxy_scale)` on the decoded `Arc`
+/// via [`crate::sync::hooks::register_proxy_base`], sets
 /// `original_image`, and returns a [`LoadImageResult`] reporting the ORIGINAL
 /// (journal) dimensions via [`proxy_reported_dimensions`].
 ///
