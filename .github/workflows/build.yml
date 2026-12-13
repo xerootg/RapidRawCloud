@@ -86,8 +86,24 @@ jobs:
 
       - name: Install libgphoto2 for Tethering (macOS)
         if: runner.os == 'macOS' && contains(inputs.build-args, 'tethering')
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          brew install libgphoto2 pkg-config
+          if [ "$(uname -m)" = "x86_64" ]; then
+            # Homebrew dropped Intel macOS bottles in 2026-09 (Tier 3), so a
+            # plain `brew install` upgrades preinstalled runner deps from source
+            # for ~45m and fails `brew link` on python@3.15 (/usr/local/bin/idle3.15).
+            # Pour only missing runtime formulas from their Sonoma bottles.
+            command -v pkg-config >/dev/null 2>&1 || brew install --ignore-dependencies pkgconf
+            for formula in gettext libtool libusb jpeg-turbo gd libexif libusb-compat libgphoto2; do
+              brew list --versions "$formula" >/dev/null 2>&1 || brew install --ignore-dependencies "$formula"
+            done
+          else
+            brew install libgphoto2 pkg-config
+          fi
+          pkg-config --modversion --cflags --libs libgphoto2
 
       # ------------- Android Setup -------------
       # The Android release build does not fit the hosted runner's free disk
