@@ -152,7 +152,7 @@ fn child_entry_do_not_run_directly() {
     let result = load_image_with_orientation(&bytes, None);
     // ---------------------------------------------------------------------
     match result {
-        Ok(img) => println!("CHILD_RESULT=ok:{}x{}", img.width(), img.height()),
+        Ok((img, _)) => println!("CHILD_RESULT=ok:{}x{}", img.width(), img.height()),
         Err(e) => println!("CHILD_RESULT=err:{e:#}"),
     }
     println!(

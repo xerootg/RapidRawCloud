@@ -73,4 +73,5 @@ module.exports = [
       ],
     },
   },
+  require('./eslint.rrcloud.js'),
 ];

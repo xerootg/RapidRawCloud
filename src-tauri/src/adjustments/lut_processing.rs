@@ -6,16 +6,17 @@ use crate::platform::android::{
 use anyhow::anyhow;
 use image::{DynamicImage, GenericImageView, Rgb, Rgb32FImage};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{File, copy, create_dir_all, read_dir};
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose};
 use mozjpeg_rs::{Encoder, Preset};
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, ipc::Channel};
 
 use crate::app::state::AppState;
 use crate::decode::as_shot::as_shot;
@@ -34,6 +35,220 @@ use crate::render::uniforms::{AllAdjustments, get_all_adjustments_from_json};
 pub struct Lut {
     pub size: u32,
     pub data: Vec<f32>,
+}
+
+impl Lut {
+    fn byte_size(&self) -> usize {
+        self.data.len() * std::mem::size_of::<f32>()
+    }
+
+    fn texel(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
+        let size = self.size as usize;
+        let i = ((b * size + g) * size + r) * 3;
+        [self.data[i], self.data[i + 1], self.data[i + 2]]
+    }
+
+    pub fn sample_tetrahedral(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let max = (self.size - 1) as f32;
+        let mut base = [0usize; 3];
+        let mut next = [0usize; 3];
+        let mut f = [0f32; 3];
+        for c in 0..3 {
+            let scaled = rgb[c].clamp(0.0, 1.0) * max;
+            let floor = scaled.floor();
+            base[c] = floor as usize;
+            next[c] = (base[c] + 1).min(self.size as usize - 1);
+            f[c] = scaled - floor;
+        }
+        let at = |r: bool, g: bool, b: bool| {
+            self.texel(
+                if r { next[0] } else { base[0] },
+                if g { next[1] } else { base[1] },
+                if b { next[2] } else { base[2] },
+            )
+        };
+        let (fr, fg, fb) = (f[0], f[1], f[2]);
+        let c000 = at(false, false, false);
+        let c111 = at(true, true, true);
+        let (w, c1, c2) = if fr > fg {
+            if fg > fb {
+                (
+                    [1.0 - fr, fr - fg, fg - fb, fb],
+                    at(true, false, false),
+                    at(true, true, false),
+                )
+            } else if fr > fb {
+                (
+                    [1.0 - fr, fr - fb, fb - fg, fg],
+                    at(true, false, false),
+                    at(true, false, true),
+                )
+            } else {
+                (
+                    [1.0 - fb, fb - fr, fr - fg, fg],
+                    at(false, false, true),
+                    at(true, false, true),
+                )
+            }
+        } else if fb > fg {
+            (
+                [1.0 - fb, fb - fg, fg - fr, fr],
+                at(false, false, true),
+                at(false, true, true),
+            )
+        } else if fb > fr {
+            (
+                [1.0 - fg, fg - fb, fb - fr, fr],
+                at(false, true, false),
+                at(false, true, true),
+            )
+        } else {
+            (
+                [1.0 - fg, fg - fr, fr - fb, fb],
+                at(false, true, false),
+                at(true, true, false),
+            )
+        };
+        std::array::from_fn(|c| c000[c] * w[0] + c1[c] * w[1] + c2[c] * w[2] + c111[c] * w[3])
+    }
+
+    fn resampled(&self, size: u32) -> Lut {
+        if self.size <= size {
+            return self.clone();
+        }
+        let step = 1.0 / (size - 1) as f32;
+        let mut data = Vec::with_capacity((size * size * size * 3) as usize);
+        for b in 0..size {
+            for g in 0..size {
+                for r in 0..size {
+                    data.extend(self.sample_tetrahedral([
+                        r as f32 * step,
+                        g as f32 * step,
+                        b as f32 * step,
+                    ]));
+                }
+            }
+        }
+        Lut { size, data }
+    }
+}
+
+pub const LUT_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+pub const SWATCH_LUT_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const SWATCH_LUT_SIZE: u32 = 33;
+
+pub struct LutCache {
+    entries: HashMap<String, (Arc<Lut>, u64)>,
+    loading: HashMap<String, Arc<Mutex<()>>>,
+    clock: u64,
+    bytes: usize,
+    budget: usize,
+}
+
+impl LutCache {
+    pub fn new(budget: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            loading: HashMap::new(),
+            clock: 0,
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn get(&mut self, path: &str) -> Option<Arc<Lut>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(path).map(|(lut, last_used)| {
+            *last_used = clock;
+            lut.clone()
+        })
+    }
+
+    fn peek(&self, path: &str) -> Option<Arc<Lut>> {
+        self.entries.get(path).map(|(lut, _)| lut.clone())
+    }
+
+    fn insert(&mut self, path: String, lut: Arc<Lut>) {
+        self.clock += 1;
+        self.bytes += lut.byte_size();
+        if let Some((old, _)) = self.entries.insert(path, (lut, self.clock)) {
+            self.bytes -= old.byte_size();
+        }
+        while self.bytes > self.budget && self.entries.len() > 1 {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            if let Some((evicted, _)) = self.entries.remove(&oldest) {
+                self.bytes -= evicted.byte_size();
+            }
+        }
+    }
+
+    fn remove(&mut self, path: &str) {
+        if let Some((lut, _)) = self.entries.remove(path) {
+            self.bytes -= lut.byte_size();
+        }
+    }
+
+    fn insert_if_room(&mut self, path: &str, lut: Arc<Lut>) {
+        if !self.entries.contains_key(path) && self.bytes + lut.byte_size() <= self.budget {
+            self.insert(path.to_string(), lut);
+        }
+    }
+}
+
+fn get_or_load(
+    cache: &Mutex<LutCache>,
+    path: &str,
+    load: impl FnOnce() -> Result<Lut, String>,
+) -> Result<Arc<Lut>, String> {
+    let gate = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lut) = cache.get(path) {
+            return Ok(lut);
+        }
+        cache.loading.entry(path.to_string()).or_default().clone()
+    };
+    let _loading = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lut) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        return Ok(lut);
+    }
+    let result = load().map(Arc::new);
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.loading.remove(path);
+    if let Ok(lut) = &result {
+        cache.insert(path.to_string(), lut.clone());
+    }
+    result
+}
+
+fn get_swatch_lut(state: &State<AppState>, path: &str) -> Result<Arc<Lut>, String> {
+    get_or_load(&state.swatch_lut_cache, path, || {
+        let cached = state
+            .lut_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(path);
+        let full = match cached {
+            Some(lut) => lut,
+            None => {
+                let lut = Arc::new(parse_lut_file(path).map_err(|e| e.to_string())?);
+                state
+                    .lut_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert_if_room(path, lut.clone());
+                lut
+            }
+        };
+        Ok(full.resampled(SWATCH_LUT_SIZE))
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -484,15 +699,9 @@ pub fn convert_image_to_cube_lut(image: &DynamicImage, size: u32) -> Result<Vec<
 }
 
 pub fn get_or_load_lut(state: &State<AppState>, path: &str) -> Result<Arc<Lut>, String> {
-    let mut cache = state.lut_cache.lock().unwrap();
-    if let Some(lut) = cache.get(path) {
-        return Ok(lut.clone());
-    }
-
-    let lut = parse_lut_file(path).map_err(|e| e.to_string())?;
-    let arc_lut = Arc::new(lut);
-    cache.insert(path.to_string(), arc_lut.clone());
-    Ok(arc_lut)
+    get_or_load(&state.lut_cache, path, || {
+        parse_lut_file(path).map_err(|e| e.to_string())
+    })
 }
 
 #[tauri::command]
@@ -593,22 +802,6 @@ pub fn import_luts(
     list_luts(app_handle)
 }
 
-/// Returns `true` when `target` is a regular file (not a symlink) whose
-/// canonical parent is exactly the canonical `dir`. Both sides are resolved
-/// with `canonicalize`, so `..` components and symlinks cannot escape `dir`.
-fn is_direct_child_of(target: &Path, dir: &Path) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(target) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    let (Ok(target), Ok(dir)) = (target.canonicalize(), dir.canonicalize()) else {
-        return false;
-    };
-    target.parent() == Some(dir.as_path())
-}
-
 #[tauri::command]
 pub fn remove_lut(app_handle: AppHandle, path: String) -> Result<Vec<LutEntry>, String> {
     let data_dir = app_handle
@@ -634,17 +827,32 @@ pub fn remove_lut(app_handle: AppHandle, path: String) -> Result<Vec<LutEntry>, 
     #[cfg(target_os = "android")]
     let allowed = {
         let cache_dir = strip_verbatim(&get_lut_cache_dir().map_err(|e| e.to_string())?);
-        is_direct_child_of(&target_path, &luts_dir) || is_direct_child_of(&target_path, &cache_dir)
+        crate::sync::path_guard::is_direct_child_of(&target_path, &luts_dir)
+            || crate::sync::path_guard::is_direct_child_of(&target_path, &cache_dir)
     };
     #[cfg(not(target_os = "android"))]
-    let allowed = is_direct_child_of(&target_path, &luts_dir);
+    let allowed = crate::sync::path_guard::is_direct_child_of(&target_path, &luts_dir);
     if !allowed {
         return Err(
             "Access denied: Cannot remove files outside the user LUT directory".to_string(),
         );
     }
 
-    std::fs::remove_file(&target_path).map_err(|e| e.to_string())?;
+    if target_path.exists() {
+        std::fs::remove_file(&target_path).map_err(|e| e.to_string())?;
+    } else {
+        return Err("LUT file not found".to_string());
+    }
+    // `try_state`: the fork's command-level harness (`remove_lut_traversal_tests`) runs this
+    // without a managed `AppState`; the app always has one, so this is behaviour-neutral.
+    if let Some(state) = app_handle.try_state::<AppState>() {
+        for cache in [&state.lut_cache, &state.swatch_lut_cache] {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&path);
+        }
+    }
 
     list_luts(app_handle)
 }
@@ -656,7 +864,7 @@ fn render_lut_swatch(
     adjustments: AllAdjustments,
     lut_path: &str,
 ) -> Option<String> {
-    let lut = get_or_load_lut(state, lut_path).ok()?;
+    let lut = get_swatch_lut(state, lut_path).ok()?;
     let processed = process_and_get_dynamic_image(
         context,
         state,
@@ -686,12 +894,16 @@ fn render_lut_swatch(
     ))
 }
 
+static LUT_PREVIEW_RUN: AtomicU64 = AtomicU64::new(0);
+
 #[tauri::command]
 pub async fn generate_lut_previews(
     luts: Vec<LutPreviewRequest>,
     size: u32,
+    on_preview: Channel<LutPreview>,
     app_handle: AppHandle,
-) -> Result<Vec<LutPreview>, String> {
+) -> Result<(), String> {
+    let run = LUT_PREVIEW_RUN.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.state::<AppState>();
         let context = crate::render::gpu::context::get_or_init_gpu_context(&state, &app_handle)?;
@@ -702,54 +914,62 @@ pub async fn generate_lut_previews(
             .clone()
             .ok_or("No original image loaded for LUT previews")?;
         let is_raw = loaded_image.is_raw;
+        let generation = state.load_image_generation.load(Ordering::SeqCst);
 
         let base_json = serde_json::json!({});
-        let preview = prepare_preview_source(&state, &context, &loaded_image, &base_json, size)?;
+        let preview =
+            prepare_preview_source(&state, &context, &loaded_image, &base_json, size, None)?;
         let source = preview.render_source(&base_json);
 
         let render = resolve_render_options_from_handle(&app_handle, is_raw);
 
-        let previews = luts
-            .into_iter()
-            .map(|request| {
-                let mut swatch_lut_json = serde_json::json!({
-                    "lutPath": "preview",
-                    "lutIntensity": 100,
-                    "lutIsSceneReferred": request.is_built_in,
-                    "sectionVisibility": { "effects": true }
-                });
-                mark_baseline_exposure(&mut swatch_lut_json);
-                let swatch_adjustments = get_all_adjustments_from_json(
-                    &swatch_lut_json,
-                    is_raw,
-                    loaded_image.as_shot,
-                    render,
-                );
+        for request in luts {
+            if LUT_PREVIEW_RUN.load(Ordering::SeqCst) != run
+                || state.load_image_generation.load(Ordering::SeqCst) != generation
+            {
+                return Err("LUT previews cancelled".to_string());
+            }
+            let mut swatch_lut_json = serde_json::json!({
+                "lutPath": "preview",
+                "lutIntensity": 100,
+                "lutIsSceneReferred": request.is_built_in,
+                "sectionVisibility": { "effects": true }
+            });
+            mark_baseline_exposure(&mut swatch_lut_json);
+            let swatch_adjustments = get_all_adjustments_from_json(
+                &swatch_lut_json,
+                is_raw,
+                loaded_image.as_shot,
+                render,
+            );
 
-                let thumb =
-                    render_lut_swatch(&context, &state, &source, swatch_adjustments, &request.path);
-                LutPreview {
+            let thumb =
+                render_lut_swatch(&context, &state, &source, swatch_adjustments, &request.path);
+            on_preview
+                .send(LutPreview {
                     path: request.path,
                     thumb,
-                }
-            })
-            .collect();
-
-        Ok(previews)
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn load_and_parse_lut(path: String, state: State<AppState>) -> Result<LutParseResult, String> {
-    let lut = parse_lut_file(&path).map_err(|e| e.to_string())?;
-    let lut_size = lut.size;
-
-    let mut cache = state.lut_cache.lock().unwrap();
-    cache.insert(path, Arc::new(lut));
-
-    Ok(LutParseResult { size: lut_size })
+pub async fn load_and_parse_lut(
+    path: String,
+    app_handle: AppHandle,
+) -> Result<LutParseResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.state::<AppState>();
+        let lut = get_or_load_lut(&state, &path)?;
+        Ok(LutParseResult { size: lut.size })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub fn export_adjustments_as_lut(
@@ -781,6 +1001,7 @@ pub fn export_adjustments_as_lut(
     all_adjustments.global.structure = 0.0;
     all_adjustments.global.centré = 0.0;
     all_adjustments.global.glow_amount = 0.0;
+    all_adjustments.global.pixelate = 0.0;
     all_adjustments.global.halation_amount = 0.0;
     all_adjustments.global.flare_amount = 0.0;
     all_adjustments.global.luma_noise_reduction = 0.0;
@@ -810,220 +1031,4 @@ pub fn export_adjustments_as_lut(
     let cube_lut = convert_image_to_cube_lut(&processed_lut, lut_size)?;
     ensure_export_not_cancelled(cancellation_token)?;
     Ok(cube_lut)
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod remove_lut_traversal_tests {
-    //! Regression test for the `remove_lut` directory-containment guard.
-    //!
-    //! `remove_lut` checks `target_path.starts_with(&luts_dir)` on the raw,
-    //! un-canonicalized path the webview handed it. `Path::starts_with` is a
-    //! lexical, component-wise comparison that never resolves `..`, so
-    //! `<app_data>/luts/../../../<anything>` passes the check and the file
-    //! outside the LUT directory is deleted. The command is reachable from
-    //! the webview, so any XSS becomes an arbitrary file delete.
-    //!
-    //! Harness notes (reusable by other command-level tests):
-    //! - `#[tauri::command]` fns take `AppHandle` = `AppHandle<Wry>`, so a
-    //!   `tauri::test::MockRuntime` handle does not type-check. The harness
-    //!   builds a real `tauri::Builder::<Wry>` app instead. Wry needs a GTK
-    //!   display on Linux: an existing `DISPLAY`/`WAYLAND_DISPLAY` is used,
-    //!   otherwise an `Xvfb` is spawned (killed with the test process via
-    //!   `PR_SET_PDEATHSIG`). The event loop is created with `.any_thread()`
-    //!   (tests do not run on the main thread) and is never run; the `App`
-    //!   is leaked so the one-per-process GTK application outlives the tests.
-    //! - The context is the real `tauri::generate_context!()` (already used
-    //!   by `run()`, so it costs no extra feature or dependency; in debug
-    //!   builds it does not embed `../dist`) with `app.windows` cleared so no
-    //!   webview is created. `tauri::test::mock_context(noop_assets())` would
-    //!   work too but needs the `test` feature on a `tauri` dev-dependency,
-    //!   which rebuilds tauri and every plugin for the test profile.
-    //! - `app_data_dir()` is pointed at a `tempfile::tempdir()` through
-    //!   `config.app.app_directories_override = AppDirectoriesOverride::Root`,
-    //!   so nothing under `~/.local/share` is touched.
-
-    use std::path::{Component, Path, PathBuf};
-    use std::sync::OnceLock;
-
-    use tauri::utils::config::AppDirectoriesOverride;
-    use tauri::{AppHandle, Manager, Wry};
-
-    use super::{get_luts_dir, remove_lut};
-
-    struct Harness {
-        handle: AppHandle,
-        // Kept so the directory lives as long as the (leaked) app.
-        _data_root: tempfile::TempDir,
-    }
-
-    static HARNESS: OnceLock<Harness> = OnceLock::new();
-
-    /// Spawns an `Xvfb` when no display is available, from a thread that
-    /// lives until process exit so `PR_SET_PDEATHSIG` tears the server down
-    /// together with the test binary.
-    fn ensure_display() {
-        if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            return;
-        }
-        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
-        std::thread::spawn(move || {
-            use std::os::unix::process::CommandExt;
-            let base = 1000 + (std::process::id() % 20000);
-            let mut children = Vec::new();
-            for attempt in 0..5 {
-                let display = base + attempt;
-                let mut cmd = std::process::Command::new("Xvfb");
-                cmd.arg(format!(":{display}"))
-                    .args(["-screen", "0", "320x240x24", "-nolisten", "tcp"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                // SAFETY: `prctl` is async-signal-safe and touches no Rust state.
-                unsafe {
-                    cmd.pre_exec(|| {
-                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                        Ok(())
-                    });
-                }
-                let Ok(mut child) = cmd.spawn() else {
-                    let _ = tx.send(None);
-                    return;
-                };
-                let socket = PathBuf::from(format!("/tmp/.X11-unix/X{display}"));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                loop {
-                    if socket.exists() {
-                        children.push(child);
-                        let _ = tx.send(Some(format!(":{display}")));
-                        loop {
-                            std::thread::park();
-                        }
-                    }
-                    if child.try_wait().map(|s| s.is_some()).unwrap_or(true)
-                        || std::time::Instant::now() > deadline
-                    {
-                        let _ = child.kill();
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
-            let _ = tx.send(None);
-        });
-        match rx.recv().ok().flatten() {
-            Some(display) => {
-                // SAFETY: called once, before GTK is initialised, while no
-                // other thread of this test binary reads the environment.
-                unsafe { std::env::set_var("DISPLAY", &display) };
-                eprintln!("remove_lut harness: spawned Xvfb on DISPLAY={display}");
-            }
-            None => panic!(
-                "remove_lut harness: no DISPLAY/WAYLAND_DISPLAY and Xvfb could not be started; \
-                 run under `xvfb-run -a cargo test ...`"
-            ),
-        }
-    }
-
-    fn harness() -> &'static Harness {
-        HARNESS.get_or_init(|| {
-            ensure_display();
-            let data_root = tempfile::Builder::new()
-                .prefix("rapidraw-remove-lut-appdata-")
-                .tempdir()
-                .expect("tempdir");
-            let mut context = tauri::generate_context!();
-            context.config_mut().app.windows.clear();
-            context.config_mut().app.app_directories_override =
-                Some(AppDirectoriesOverride::Root(data_root.path().to_path_buf()));
-            let app = tauri::Builder::<Wry>::new()
-                .any_thread()
-                .build(context)
-                .expect("build headless Wry app");
-            let handle = app.handle().clone();
-            // Never run; leaked so the GTK application stays alive for the
-            // whole test process (tao allows one event loop per process).
-            std::mem::forget(app);
-            eprintln!(
-                "remove_lut harness: app_data_dir = {}",
-                handle.path().app_data_dir().unwrap().display()
-            );
-            Harness {
-                handle,
-                _data_root: data_root,
-            }
-        })
-    }
-
-    fn luts_dir(handle: &AppHandle) -> PathBuf {
-        let data_dir = handle.path().app_data_dir().expect("app_data_dir");
-        get_luts_dir(&data_dir).expect("luts dir")
-    }
-
-    /// `<luts_dir>/../../..(one hop per component)/<victim without root>`:
-    /// lexically inside `luts_dir`, physically the victim.
-    fn traversal_path(luts_dir: &Path, victim: &Path) -> PathBuf {
-        assert!(luts_dir.is_absolute() && victim.is_absolute());
-        let hops = luts_dir
-            .components()
-            .filter(|c| matches!(c, Component::Normal(_)))
-            .count();
-        let mut path = luts_dir.to_path_buf();
-        for _ in 0..hops {
-            path.push("..");
-        }
-        for component in victim.components() {
-            if let Component::Normal(part) = component {
-                path.push(part);
-            }
-        }
-        path
-    }
-
-    #[test]
-    fn remove_lut_deletes_a_lut_inside_the_user_lut_dir() {
-        let handle = &harness().handle;
-        let luts_dir = luts_dir(handle);
-        let inside = luts_dir.join("positive-control.cube");
-        std::fs::write(&inside, "TITLE \"x\"\nLUT_3D_SIZE 2\n").unwrap();
-
-        let result = remove_lut(handle.clone(), inside.to_string_lossy().into_owned());
-
-        assert!(result.is_ok(), "in-dir LUT should be removable: {result:?}");
-        assert!(!inside.exists(), "in-dir LUT should be gone");
-    }
-
-    #[test]
-    fn remove_lut_rejects_dot_dot_traversal_out_of_the_user_lut_dir() {
-        let handle = &harness().handle;
-        let luts_dir = luts_dir(handle);
-
-        let victim_dir = tempfile::Builder::new()
-            .prefix("rapidraw-remove-lut-victim-")
-            .tempdir()
-            .unwrap();
-        let victim = victim_dir.path().join("not-a-lut.txt");
-        std::fs::write(&victim, "precious user data").unwrap();
-
-        let traversal = traversal_path(&luts_dir, &victim);
-        eprintln!("luts_dir  = {}", luts_dir.display());
-        eprintln!("traversal = {}", traversal.display());
-        // Sanity: the attack string passes the lexical check and resolves
-        // to the victim, i.e. this is exactly the input the webview can send.
-        assert!(traversal.starts_with(&luts_dir));
-        assert_eq!(
-            traversal.canonicalize().unwrap(),
-            victim.canonicalize().unwrap()
-        );
-
-        let result = remove_lut(handle.clone(), traversal.to_string_lossy().into_owned());
-
-        assert!(
-            victim.exists(),
-            "remove_lut deleted a file OUTSIDE the LUT directory via `..` traversal \
-             (result = {result:?})"
-        );
-        assert!(
-            result.is_err(),
-            "remove_lut must reject paths that escape the LUT directory, got {result:?}"
-        );
-    }
 }

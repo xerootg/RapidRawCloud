@@ -1,6 +1,8 @@
 name: 'Release: Android only'
 
-# Rebuilds just the Android APK/AAB and uploads them to an EXISTING release.
+# Rebuilds just the Android APK/AAB and uploads them to an EXISTING release,
+# or, with release_tag left empty, as a signed workflow artifact (a test build
+# from any branch without creating a release; download it from the run page).
 # Exists because a failed android leg of the full release matrix cannot simply
 # be "re-run" after a workflow fix (re-runs use the original workflow
 # snapshot), and recreating the release would throw away the desktop assets.
@@ -8,8 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing release tag to upload the APK/AAB to (e.g. v1.6.4-cloud.1)'
-        required: true
+        description: 'Existing release tag to upload the APK/AAB to (e.g. v1.6.4-cloud.1); empty = signed workflow artifact only'
+        required: false
+        default: ''
         type: string
 
 jobs:
@@ -20,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Resolve release id from tag
+        if: inputs.release_tag != ''
         id: find
         env:
           GH_TOKEN: ${{ github.token }}
@@ -32,6 +36,7 @@ jobs:
       # same-versionCode updates), which is exactly the silent failure this
       # rebuild workflow would otherwise paper over.
       - name: Tag version must match tauri.conf.json
+        if: inputs.release_tag != ''
         run: |
           tag='${{ inputs.release_tag }}'
           tag_ver=$(echo "$tag" | sed -E 's/^v//; s/[-+].*$//')

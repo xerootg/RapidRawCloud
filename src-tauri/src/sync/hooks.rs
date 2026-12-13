@@ -99,6 +99,47 @@ pub fn notify_new_original(path: &Path) {
     }
 }
 
+/// `import_files` finished its batch, `imported` of which landed (§3.3).
+/// On Android, kicks a prompt `SyncCycleWorker` run so the just-imported
+/// originals upload soon instead of waiting for the periodic ~1h worker: the
+/// per-file [`notify_new_original`] calls already marked them dirty and lit
+/// the pending-upload badge, but only WorkManager pushes the bytes while the
+/// app may be backgrounded. Desktop drives its cycle foreground
+/// (`sync_run_cycle`), so this is a no-op there, and everywhere with `sync`
+/// off. Best-effort: a failure is logged, never surfaced to the import.
+pub fn imports_finished(imported: usize) {
+    #[cfg(all(feature = "sync", target_os = "android"))]
+    if imported > 0
+        && let Err(e) = crate::sync::android_jni::android_enqueue_expedited_sync()
+    {
+        log::warn!("import: failed to enqueue expedited sync: {e}");
+    }
+    let _ = imported;
+}
+
+/// Android startup hook at the top of upstream's `initialize_android` JNI
+/// closure. With `sync` on, runs the fork's process-wide `ndk_context` /
+/// ClassLoader / rustls init ([`crate::sync::android_jni::platform_init`],
+/// shared guards with the same-process WorkManager bridge) and returns
+/// `true` so upstream's own init is skipped; with `sync` off returns `false`
+/// and upstream's init runs unchanged.
+#[cfg(target_os = "android")]
+pub fn android_platform_init(
+    env: &mut jni::JNIEnv<'_>,
+    context: &jni::objects::JObject<'_>,
+) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::android_jni::platform_init(env, context);
+        true
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (env, context);
+        false
+    }
+}
+
 /// The local `albums.json` was saved (§2.9): relativize its in-root image
 /// paths to `rr://` and sync it as the `.rrcloud/v1/meta/albums.json`
 /// whole-document meta object. No-op when sync is off, so `--no-default-
@@ -244,6 +285,30 @@ pub fn stub_as_shot(path: &Path) -> Option<crate::decode::as_shot::AsShot> {
     }
 }
 
+/// The white balance a tagged smart-preview proxy should be finished with,
+/// in the slot upstream fills from `cfa_white_balance` for CFA data (§4.1).
+/// A proxy is camera-space linear RGB downscaled from a CFA develop, so it
+/// must take the same `finish_rgb` path as CFA data — upstream's highlight
+/// reconstruction (`develop::cpu::Highlights`), gamut fit and clamp — not
+/// the generic LinearRaw path meant for foreign linear/float DNGs, whose
+/// legacy `recover_clipped_pixel` engages from half of nominal white and
+/// desaturates every bright tone the original never touches. Measured on
+/// the golden corpus after the 2026-11-30 upstream merge: proxy-vs-original
+/// ΔE00 in the 0.6–0.9 band went from ~0.3 to ~5 without this. `None` for
+/// anything that is not a `RapidRawCloud/pxy1` 3-channel LinearRaw file,
+/// and always `None` with sync off (upstream parity).
+pub fn proxy_linear_balance(file_bytes: &[u8], raw_image: &rawler::RawImage) -> Option<[f32; 3]> {
+    #[cfg(feature = "sync")]
+    {
+        imp::proxy_linear_balance(file_bytes, raw_image)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (file_bytes, raw_image);
+        None
+    }
+}
+
 /// The as-shot inputs a smart preview stands in for (§4.4): upstream's own
 /// reader on the proxy bytes (white balance from the original's
 /// `AsShotNeutral` and color matrices, which the proxy carries), with the
@@ -331,6 +396,108 @@ pub fn sync_exit_flush(app: &tauri::AppHandle) {
     }
 }
 
+/// Every WGSL source the app hands to `create_shader_module` passes through
+/// here: functions taking a texture parameter are specialised per global
+/// texture (`sync::wgsl_textures`), the mechanical form of the Mali split
+/// the fork used to hand-edit into upstream's shaders (upstream
+/// CyberTimon/RapidRAW#1954). Same math on every platform, so a desktop
+/// build and upstream's `shaders_compile_on_gpu_backends` test exercise
+/// exactly what ships on Android. Not gated on the `sync` feature: the
+/// hand-split shaders were not either. A rewrite failure (a shader pattern
+/// the scanner does not understand) logs and falls back to the unmodified
+/// source, which `wgsl_textures::validation_tests` turns into a CI failure
+/// before it can reach a phone.
+pub fn wgsl(source: &str) -> String {
+    match crate::sync::wgsl_textures::specialize_texture_params(source) {
+        Ok(rewritten) => rewritten.into_owned(),
+        Err(e) => {
+            log::error!(
+                "[wgsl] texture-parameter rewrite failed, using the shader as written: {e}"
+            );
+            source.to_string()
+        }
+    }
+}
+
+/// The current proxy-edit-mode scale (ARCHITECTURE.md §4.4). `Some(s)` iff the
+/// loaded `original_image` is a smart-preview proxy decoded at scale `s =
+/// proxy_long_edge / orig_long_edge`; `None`/normal load returns `1.0`. Read by
+/// the render paths so original-pixel-space geometry maps onto the proxy base.
+pub fn current_proxy_scale(state: &tauri::State<crate::AppState>) -> f32 {
+    state
+        .proxy_scale
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or(1.0)
+}
+
+/// The smart-preview downscale of the image loaded in the editor (§4.4):
+/// `proxy_long_edge / orig_long_edge` while a stub is edited through its
+/// proxy, `1.0` for a full-resolution original or with sync off. Masks, crops
+/// and (since upstream's 2026-12-06 retouch rebuild) AI patches are stored in
+/// ORIGINAL pixel space, so every render path that builds its geometry scale
+/// from the loaded image's own size multiplies by this. Reads `AppState`
+/// through the process-wide app handle so upstream call sites that have no
+/// `State` in scope need no new parameter; `1.0` before setup (tests).
+pub fn loaded_proxy_scale() -> f32 {
+    use tauri::Manager;
+    crate::render::gpu::context::app_handle().map_or(1.0, |app| current_proxy_scale(&app.state()))
+}
+
+/// The smart-preview proxy currently loaded as the editor base, with the
+/// ORIGINAL's exact journal dimensions (§2.2), registered by the proxy load
+/// path. A `Weak` so a later load (or the image being dropped) can never
+/// match a stale entry.
+static PROXY_BASE: std::sync::Mutex<Option<RegisteredProxyBase>> = std::sync::Mutex::new(None);
+
+/// The loaded proxy base and its original's `(width, height)`.
+type RegisteredProxyBase = (std::sync::Weak<image::DynamicImage>, (u32, u32));
+
+/// Records `image` as the loaded smart-preview base whose original is
+/// `original_dims` (§4.4). Called by the proxy load path only.
+pub fn register_proxy_base(image: &std::sync::Arc<image::DynamicImage>, original_dims: (u32, u32)) {
+    *PROXY_BASE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((std::sync::Arc::downgrade(image), original_dims));
+}
+
+/// The ORIGINAL pixel size of the image loaded in the editor: `image`'s own
+/// size, or for a registered smart-preview proxy (§4.4) the original's exact
+/// journal dimensions (dividing by `proxy_scale` can be a pixel off, since
+/// the proxy's size was rounded when it was generated). Upstream's anchor
+/// resolver (`masks::anchor`) builds its rotation/lens geometry from this
+/// size and moves stored original-space mask and patch coordinates with it;
+/// the result can be saved back into the sidecar, so a proxy-sized geometry
+/// would write wrong positions every device then sees.
+pub fn loaded_original_dims(image: &image::DynamicImage) -> (u32, u32) {
+    let registered = PROXY_BASE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|(weak, dims)| {
+            let base = weak.upgrade()?;
+            std::ptr::eq(std::sync::Arc::as_ptr(&base), image).then_some(*dims)
+        });
+    registered.unwrap_or_else(|| {
+        original_dims_for(
+            image::GenericImageView::dimensions(image),
+            loaded_proxy_scale(),
+        )
+    })
+}
+
+/// `dims / proxy_scale`, rounded (the inverse of the proxy downscale, exact
+/// to within a pixel); identity at `1.0`. The fallback when no proxy base is
+/// registered for the image.
+pub fn original_dims_for((width, height): (u32, u32), proxy_scale: f32) -> (u32, u32) {
+    if (proxy_scale - 1.0).abs() <= f32::EPSILON || proxy_scale <= 0.0 {
+        return (width, height);
+    }
+    (
+        (width as f32 / proxy_scale).round() as u32,
+        (height as f32 / proxy_scale).round() as u32,
+    )
+}
+
 /// Whether the background image preloader may decode `path` right now.
 /// Upstream's preloader sizes its cache check from the *current* image,
 /// so a 100 MP neighbour of a 24 MP photo passes the check and its GPU
@@ -371,19 +538,15 @@ mod imp {
     }
 
     /// Source pixel count from the file header only. Raws are parsed from
-    /// a *lazy* mapping (`read_file_mapped`: no populate, no `WillNeed`)
+    /// a *lazy* mapping (`RawSource::new_lazy`: no populate, no `WillNeed`)
     /// so only the pages rawler's metadata parse touches are faulted in.
-    /// At the pinned rawler rev the two safe constructors both pull in the
-    /// whole file — `RawSource::new_from_slice` copies it into a `Vec`,
-    /// `RawSource::new` maps it with `populate()` + `WillNeed` — hundreds
-    /// of MB for the very files this guard exists to reject. The dry-run
-    /// `raw_image` parses metadata without decoding pixels.
+    /// The other constructors pull in the whole file — `new_from_slice`
+    /// copies it into a `Vec`, `new` maps it with `populate()` + `WillNeed`
+    /// — hundreds of MB for the very files this guard exists to reject. The
+    /// dry-run `raw_image` parses metadata without decoding pixels.
     fn header_pixel_count(path: &Path) -> Option<u64> {
         if crate::decode::formats::is_raw_file(path) {
-            let mapped = crate::library::file_ops::read_file_mapped(path).ok()?;
-            // SAFETY: `mapped` outlives `source` and `decoder`, which are
-            // the only borrowers and are dropped at the end of this block.
-            let source = unsafe { rawler::rawsource::RawSource::new_from_slice_unchecked(&mapped) };
+            let source = rawler::rawsource::RawSource::new_lazy(path).ok()?;
             let decoder = rawler::get_decoder(&source).ok()?;
             let raw = decoder
                 .raw_image(&source, &rawler::decoders::RawDecodeParams::default(), true)
@@ -413,7 +576,11 @@ mod imp {
         let Some(pixels) = probed.unwrap_or(None) else {
             return true;
         };
-        let mut sys = sysinfo::System::new();
+        // sysinfo 0.40: `System::new` is fallible on unsupported platforms;
+        // without a reading the preload is simply allowed (upstream behaviour).
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return true;
+        };
         sys.refresh_memory();
         let fits = develop_fits(pixels, sys.available_memory());
         if !fits {
@@ -564,6 +731,27 @@ mod imp {
         })
     }
 
+    pub fn proxy_linear_balance(
+        file_bytes: &[u8],
+        raw_image: &rawler::RawImage,
+    ) -> Option<[f32; 3]> {
+        use rawler::rawimage::RawPhotometricInterpretation;
+        if !matches!(
+            raw_image.photometric,
+            RawPhotometricInterpretation::LinearRaw
+        ) || raw_image.cpp != 3
+        {
+            return None;
+        }
+        let wb = raw_image.wb_coeffs;
+        if wb[..3].iter().any(|c| !c.is_finite() || *c <= 0.0) {
+            return None;
+        }
+        (rrcloud_core::proxy::read_software_tag(file_bytes).as_deref()
+            == Some(rrcloud_core::proxy::PROXY_SOFTWARE_TAG))
+        .then_some([wb[0], wb[1], wb[2]])
+    }
+
     pub fn proxy_as_shot(proxy_bytes: &[u8]) -> crate::decode::as_shot::AsShot {
         let mut as_shot = crate::decode::raw_processing::read_as_shot(proxy_bytes)
             .unwrap_or_else(crate::decode::as_shot::AsShot::reference);
@@ -629,7 +817,7 @@ mod imp {
         {
             if let Some(mgr) = global_manager()
                 && mgr.dirty_count() > 0
-                && let Err(e) = crate::platform::android::android_enqueue_expedited_sync()
+                && let Err(e) = crate::sync::android_jni::android_enqueue_expedited_sync()
             {
                 log::warn!("exit flush: could not enqueue expedited Android sync: {e}");
             }

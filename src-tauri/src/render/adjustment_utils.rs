@@ -319,6 +319,7 @@ const LEGACY_SECTION_TOOLS: &[(&str, &[&str])] = &[
             "presence",
             "noiseReduction",
             "superResolution",
+            "shakeReduction",
             "chromaticAberration",
             "negativeConversion",
         ],
@@ -328,6 +329,7 @@ const LEGACY_SECTION_TOOLS: &[(&str, &[&str])] = &[
         &[
             "creative",
             "motionBlur",
+            "pixelate",
             "lensBlur",
             "relight",
             "fog",

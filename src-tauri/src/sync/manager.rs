@@ -260,6 +260,22 @@ impl SyncManager {
         self.configured.load(Ordering::SeqCst)
     }
 
+    /// Whether a successful [`Self::configure`] is on record (so the engine
+    /// is either live or parked by [`Self::release_for_background`], and
+    /// `reacquire_after_foreground` owns bringing it back). `false` means no
+    /// configure has ever succeeded in this process — e.g. the first one at
+    /// launch lost the shared redb lock to a background cycle (§5.1).
+    pub fn has_configured_once(&self) -> bool {
+        #[cfg(feature = "sync")]
+        {
+            self.last_config.lock().is_ok_and(|c| c.is_some())
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            false
+        }
+    }
+
     /// Emits `sync-error {path?, message}` through the app handle stored in
     /// [`start_in_setup`]; a silent no-op in tests / headless (no handle).
     pub fn emit_error(&self, path: Option<&str>, message: &str) {
@@ -465,7 +481,10 @@ impl SyncManager {
         #[cfg(feature = "sync")]
         {
             let cfg = self.configured()?;
-            let status = cfg.run_cycle().await?;
+            // The mirror/event/thumb refresh below runs even when the cycle
+            // reports a per-item failure: every lane still ran (see
+            // `drain_uploads`), so stubs it created must read as stubs.
+            let status = cfg.run_cycle().await;
             // §3.5: reseed the in-memory stub mirror from the durable records so
             // the cloud stubs this cycle just materialized read as stubs (the
             // guard sites hydrate them on open/edit; the grid shows placeholders).
@@ -479,7 +498,7 @@ impl SyncManager {
             // §3.5: the stub thumbs this cycle fetched light up their grid
             // tiles now, not on the next scroll.
             self.surface_seeded_thumbs(&cfg);
-            Ok(status)
+            status
         }
         #[cfg(not(feature = "sync"))]
         {
@@ -861,7 +880,7 @@ impl SyncManager {
 
     /// Creates a 0-byte cloud stub for a remote-only original at
     /// `image_path` (§3.5): writes the empty file, sets its mtime to the
-    /// remote original's `remote_mtime_unix` via `filetime` (so
+    /// remote original's `remote_mtime_unix` via std `FileTimes` (so
     /// `compute_thumbnail_cache_hash` stays stable across a later
     /// hydration), and records an `ItemState::Stub` item carrying the
     /// remote `blake3_hex`/`size` so hydration and the eviction gate have
@@ -2744,7 +2763,7 @@ mod imp {
 
         /// §3.5 stub creation — writes the 0-byte placeholder at
         /// `image_path`, sets its mtime to `remote_mtime_unix` via
-        /// `filetime`, and records an `ItemState::Stub` item carrying the
+        /// std `FileTimes`, and records an `ItemState::Stub` item carrying the
         /// remote `blake3_hex`/`size`/`verified_remote` facts.
         pub fn create_stub(
             &self,
@@ -2793,11 +2812,7 @@ mod imp {
                 std::fs::create_dir_all(parent).map_err(se)?;
             }
             std::fs::File::create(image_path).map_err(se)?;
-            filetime::set_file_mtime(
-                image_path,
-                filetime::FileTime::from_unix_time(remote_mtime_unix, 0),
-            )
-            .map_err(se)?;
+            rrcloud_core::mtime::set_mtime_unix(image_path, remote_mtime_unix).map_err(se)?;
 
             // The durable `ItemState::Stub` record carrying the verified
             // remote facts the hydration + eviction gate read. A remote-only
@@ -3261,12 +3276,9 @@ mod imp {
                 .truncate(true)
                 .open(path)
                 .map_err(se)?;
-            filetime::set_file_mtime(
+            rrcloud_core::mtime::set_mtime_unix(
                 path,
-                filetime::FileTime::from_unix_time(
-                    record.mtime_unix_ns.div_euclid(1_000_000_000),
-                    0,
-                ),
+                record.mtime_unix_ns.div_euclid(1_000_000_000),
             )
             .map_err(se)?;
             Ok(())
@@ -3882,7 +3894,21 @@ mod imp {
 
         /// The upload half of a cycle (§3.3): admit quiesced-dirty items,
         /// pump the upload queue, then publish the staged journal.
-        async fn drain_uploads(&self, cfg: &TransferConfig) -> Result<usize, SyncError> {
+        /// Upload lane: admit, pump, then publish whatever got staged.
+        /// Returns the number uploaded and the first per-item failure, if
+        /// any. A per-item failure (one flaky PUT, or a queued original whose
+        /// file is gone from disk) no longer aborts before `publish_pending`:
+        /// the items that DID upload are still advertised, and the caller
+        /// keeps going. Before this, one such item made every cycle fail
+        /// here, so the inbound poll never ran again and photos other devices
+        /// synced never got a record on this device (seen on a Pixel,
+        /// 2026-12-02: a vanished `take7_pos.dng` stranded `_DSC0011.NEF`).
+        /// This is the bridge's bounded cycle's existing behaviour
+        /// (`rrcloud_core::android::bridge`, P5 review round 0).
+        async fn drain_uploads(
+            &self,
+            cfg: &TransferConfig,
+        ) -> Result<(usize, Option<String>), SyncError> {
             // P1 admission policy: quiesce every dirty item (§3.7 debounce
             // lives in the frontend flush hints, not modeled here yet).
             admit_pending(&self.db, |_, _| true).map_err(se)?;
@@ -3896,13 +3922,18 @@ mod imp {
             )
             .await
             .map_err(se)?;
-            if let Some((relkey, err)) = summary.failed.into_iter().next() {
-                return Err(SyncError::msg(format!("upload failed for {relkey}: {err}")));
+            for (relkey, err) in &summary.failed {
+                log::warn!("upload failed for {relkey}: {err}");
             }
+            let first_failure = summary
+                .failed
+                .into_iter()
+                .next()
+                .map(|(relkey, err)| format!("upload failed for {relkey}: {err}"));
             publish_pending(&self.db, self.s3.as_ref(), &self.bucket)
                 .await
                 .map_err(se)?;
-            Ok(summary.completed.len())
+            Ok((summary.completed.len(), first_failure))
         }
 
         /// One full sync cycle to quiescence (§3.3): upload lane, then poll
@@ -3911,7 +3942,9 @@ mod imp {
             let backend = self.ensure_backend().await?;
             let cfg = self.transfer_cfg(backend);
 
-            let uploaded = self.drain_uploads(&cfg).await?;
+            // A per-item upload failure is held until the end of the cycle
+            // (see `drain_uploads`): every later lane still runs.
+            let (uploaded, mut first_error) = self.drain_uploads(&cfg).await?;
 
             // §4.3 importing-client generation: once the upload lane has
             // drained (so the considered originals are fully backed up), build
@@ -3968,9 +4001,7 @@ mod imp {
             .await
             .map_err(se)?;
             if let Some((relkey, err)) = down.failed.into_iter().next() {
-                return Err(SyncError::msg(format!(
-                    "download failed for {relkey}: {err}"
-                )));
+                first_error.get_or_insert(format!("download failed for {relkey}: {err}"));
             }
 
             // §3.5 stub thumbnails: fetch the worker-generated `_small` /
@@ -4011,6 +4042,9 @@ mod imp {
                 Err(e) => log::warn!("stub thumbs: {e}"),
             }
 
+            if let Some(e) = first_error {
+                return Err(SyncError::msg(e));
+            }
             Ok(self.status_snapshot(uploaded, down.completed.len()))
         }
 
@@ -4060,7 +4094,10 @@ mod imp {
         pub async fn flush_uploads(&self) -> Result<(), SyncError> {
             let backend = self.ensure_backend().await?;
             let cfg = self.transfer_cfg(backend);
-            self.drain_uploads(&cfg).await.map(|_| ())
+            match self.drain_uploads(&cfg).await? {
+                (_, Some(e)) => Err(SyncError::msg(e)),
+                (_, None) => Ok(()),
+            }
         }
 
         /// Items in an upload-lane state (dirty-and-not-yet-backed-up).

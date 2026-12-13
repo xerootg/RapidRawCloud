@@ -19,6 +19,7 @@ fn meta() -> ImageMetadata {
         tags: Some(vec!["user:keep".to_string()]),
         exif: None,
         flag: None,
+        extra: Default::default(),
     }
 }
 

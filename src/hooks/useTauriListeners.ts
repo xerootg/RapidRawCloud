@@ -7,16 +7,26 @@ import { Invokes } from '../types/invokes';
 import { Progress } from '../types/library';
 import { ImageDefaults, WaveformData } from '../types/editor';
 import { Adjustments, MaskContainer } from '../utils/adjustments';
-import { AiJobsStatus, JobKind, JobStatus, useProcessStore } from '../store/useProcessStore';
+import { AiJobsStatus, JobKind, JobStatus, OpenedFiles, useProcessStore } from '../store/useProcessStore';
 import { useEditorStore } from '../store/useEditorStore';
 import { useUIStore } from '../store/useUIStore';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { useSyncStore } from '../store/useSyncStore';
-import { SyncConflict, SyncStatusDto } from '../types/sync';
+import { SyncConflict, SyncItemStateUpdate, SyncStatusDto } from '../types/sync';
+import { getVideo } from '../store/useVideoStore';
+import { photoEditorImage, shownContent } from '../store/videoIntegration';
 import { adjustmentsFromMetadata, fetchImageDefaults } from '../utils/developDefaults';
 import { globalImageCache } from '../utils/ImageLRUCache';
 
 const THUMBNAIL_REFRESH_LIMIT = 500;
+
+const normalizeFolderPath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+const isPathInside = (path: string, folder: string) => {
+  const normalizedPath = normalizeFolderPath(path);
+  const normalizedFolder = normalizeFolderPath(folder);
+  return normalizedPath === normalizedFolder || normalizedPath.startsWith(`${normalizedFolder}/`);
+};
 
 const parseAnalyticsPacket = async (buffer: ArrayBuffer) => {
   const view = new DataView(buffer);
@@ -30,6 +40,8 @@ const parseAnalyticsPacket = async (buffer: ArrayBuffer) => {
   const pathLength = readU32();
   const path = new TextDecoder().decode(new Uint8Array(buffer, offset, pathLength));
   offset += pathLength;
+  const sdrWhite = view.getFloat32(offset, true);
+  offset += 4;
 
   const bins = readU32();
   let histogram: { red: number[]; green: number[]; blue: number[]; luma: number[] } | null = null;
@@ -59,7 +71,7 @@ const parseAnalyticsPacket = async (buffer: ArrayBuffer) => {
     waveform = { width, height, rgb, luma, parade, vectorscope };
   }
 
-  return { path, histogram, waveform };
+  return { path, sdrWhite, histogram, waveform };
 };
 
 interface TauriListenerProps {
@@ -84,7 +96,7 @@ export function useTauriListeners({
   });
 
   const refreshOpenUneditedImage = async () => {
-    const { selectedImage } = useEditorStore.getState();
+    const selectedImage = photoEditorImage();
     if (!selectedImage) return;
     const path = selectedImage.path;
     const [metadata, imageDefaults]: [{ adjustments: unknown }, ImageDefaults] = await Promise.all([
@@ -117,6 +129,18 @@ export function useTauriListeners({
     let isEffectActive = true;
     let aiTaggingJobId: string | null = null;
     const modelDownloadJobIds: Record<string, string> = {};
+
+    const refreshIfInside = (target: string | null) => {
+      const currentPath = useLibraryStore.getState().currentFolderPath;
+      if (!target || !currentPath || currentPath.startsWith('Album: ') || !isPathInside(target, currentPath)) return;
+      refs.current.refreshAllFolderTrees();
+      refs.current.refreshImageList();
+    };
+
+    const refreshAfterExport = () => {
+      const { destination, isOriginalFolder } = useProcessStore.getState().exportState;
+      refreshIfInside(destination ?? (isOriginalFolder ? useLibraryStore.getState().currentFolderPath : null));
+    };
 
     const flushThumbnailBatch = () => {
       flushHandle.current = null;
@@ -209,8 +233,8 @@ export function useTauriListeners({
       listen('preview-update-uncropped', (event: any) => {
         if (isEffectActive) useEditorStore.getState().setEditor({ uncroppedAdjustedPreviewUrl: event.payload });
       }),
-      listen('open-with-file', (event: any) => {
-        if (isEffectActive) useProcessStore.getState().setProcess({ initialFileToOpen: event.payload as string });
+      listen('open-with-files', (event: any) => {
+        if (isEffectActive) useProcessStore.getState().setProcess({ filesToOpen: event.payload as OpenedFiles });
       }),
       listen('external-edit-session', (event: any) => {
         if (isEffectActive) useProcessStore.getState().setProcess({ externalEditSession: event.payload });
@@ -292,15 +316,22 @@ export function useTauriListeners({
         const jobId = modelDownloadJobIds[name];
         if (isEffectActive && jobId) useProcessStore.getState().updateJob(jobId, { progress: { current, total } });
       }),
-      listen<{ name: string; error: string | null }>('ai-model-download-finish', (event) => {
+      listen<{ name: string; error: string | null; cancelled?: boolean }>('ai-model-download-finish', (event) => {
         if (!isEffectActive) return;
-        const { name, error } = event.payload;
+        const { name, error, cancelled } = event.payload;
         const jobId = modelDownloadJobIds[name];
         delete modelDownloadJobIds[name];
         if (jobId)
           useProcessStore
             .getState()
-            .updateJob(jobId, error ? { status: JobStatus.Error, error } : { status: JobStatus.Success });
+            .updateJob(
+              jobId,
+              cancelled
+                ? { status: JobStatus.Cancelled }
+                : error
+                  ? { status: JobStatus.Error, error }
+                  : { status: JobStatus.Success },
+            );
       }),
       listen<Progress>('indexing-started', (event) => {
         if (!isEffectActive) return;
@@ -329,21 +360,33 @@ export function useTauriListeners({
       listen('batch-export-progress', (event: any) => {
         if (isEffectActive) useProcessStore.getState().setExportState({ progress: event.payload });
       }),
-      listen('export-complete', () => {
-        if (isEffectActive) useProcessStore.getState().setExportState({ status: Status.Success });
+      listen<{ exported: number; skipped: number }>('export-complete', (event) => {
+        if (!isEffectActive) return;
+        useProcessStore.getState().setExportState({
+          status: Status.Success,
+          exportedCount: event.payload.exported,
+          skippedCount: event.payload.skipped,
+        });
+        refreshAfterExport();
       }),
       listen('export-error', (event: any) => {
-        if (isEffectActive)
-          useProcessStore.getState().setExportState({
-            status: Status.Error,
-            errorMessage: typeof event.payload === 'string' ? event.payload : 'Unknown error',
-          });
+        if (!isEffectActive) return;
+        useProcessStore.getState().setExportState({
+          status: Status.Error,
+          errorMessage: typeof event.payload === 'string' ? event.payload : 'Unknown error',
+        });
+        refreshAfterExport();
       }),
       listen('export-cancelling', () => {
         if (isEffectActive) useProcessStore.getState().setExportState({ status: Status.Cancelling });
       }),
       listen('export-cancelled', () => {
-        if (isEffectActive) useProcessStore.getState().setExportState({ status: Status.Cancelled });
+        if (!isEffectActive) return;
+        useProcessStore.getState().setExportState({ status: Status.Cancelled });
+        refreshAfterExport();
+      }),
+      listen<string>('video-frame-exported', (event) => {
+        if (isEffectActive) refreshIfInside(event.payload);
       }),
       listen('import-start', (event: any) => {
         if (isEffectActive)
@@ -440,6 +483,37 @@ export function useTauriListeners({
           };
         });
       }),
+      listen<{ path: string; progress: number }>('ai-shake-reduction-progress', (event) => {
+        if (!isEffectActive) return;
+        const { path, progress } = event.payload;
+        useEditorStore.getState().setEditor((state) => ({
+          aiShakeReductionProgress: { ...state.aiShakeReductionProgress, [path]: progress },
+        }));
+      }),
+      listen<string>('ai-shake-reduction-ready', (event) => {
+        if (!isEffectActive) return;
+        useEditorStore.getState().setEditor((state) => {
+          const { [event.payload]: _, ...aiShakeReductionProgress } = state.aiShakeReductionProgress;
+          return {
+            aiShakeReductionProgress,
+            ...(state.selectedImage?.path === event.payload ? { adjustments: { ...state.adjustments } } : {}),
+          };
+        });
+      }),
+      listen<{ path: string; error: string }>('ai-shake-reduction-error', (event) => {
+        if (!isEffectActive) return;
+        const { path, error } = event.payload;
+        toast.error(`Shake Reduction failed: ${error}`);
+        useEditorStore.getState().setEditor((state) => {
+          const { [path]: _, ...aiShakeReductionProgress } = state.aiShakeReductionProgress;
+          return {
+            aiShakeReductionProgress,
+            ...(state.selectedImage?.path === path
+              ? { adjustments: { ...state.adjustments, shakeReductionEnabled: false } }
+              : {}),
+          };
+        });
+      }),
       listen<AiJobsStatus>('ai-jobs-status', (event) => {
         if (!isEffectActive) return;
         const { aiJobs, setProcess } = useProcessStore.getState();
@@ -471,8 +545,8 @@ export function useTauriListeners({
         'ai-job-result',
         (event) => {
           const { path, subMasks, maps, noResults } = event.payload;
-          const { selectedImage, patchesSentToBackend, setEditor } = useEditorStore.getState();
-          if (!isEffectActive || selectedImage?.path !== path) return;
+          const { patchesSentToBackend, setEditor } = useEditorStore.getState();
+          if (!isEffectActive || photoEditorImage()?.path !== path) return;
 
           noResults.forEach((noResult) => toast.error(`AI Mask: ${noResult}`));
           Object.keys(subMasks).forEach((id) => patchesSentToBackend.delete(id));
@@ -497,191 +571,66 @@ export function useTauriListeners({
           useUIStore.getState().setUI({ isViewerOpen: false });
         }
       }),
+      listen('display-changed', () => {
+        if (isEffectActive) {
+          const editorState = useEditorStore.getState();
+          editorState.setEditor({ displayRevision: editorState.displayRevision + 1 });
+        }
+      }),
       listen('wgpu-frame-ready', (event: any) => {
         const editorState = useEditorStore.getState();
         if (
           isEffectActive &&
           editorState.wgpuPhase === 'hidden' &&
-          event.payload?.path === editorState.selectedImage?.path
+          event.payload?.path === shownContent(editorState.selectedImage?.path)
         ) {
           editorState.setEditor({ wgpuPhase: 'arming' });
         }
       }),
-      listen('panorama-progress', (event: any) => {
+      listen('merge-progress', (event: { payload: string }) => {
         if (isEffectActive) {
           useUIStore.getState().setUI((state) => {
-            if (state.panoramaModalState.finalImageBase64 || state.panoramaModalState.error) return state;
-            return { panoramaModalState: { ...state.panoramaModalState, progressMessage: event.payload } };
+            if (!state.mergeModalState.isOpen) return state;
+            return { mergeModalState: { ...state.mergeModalState, progressMessage: event.payload } };
           });
-        }
-      }),
-      listen('panorama-complete', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            panoramaModalState: {
-              ...state.panoramaModalState,
-              error: null,
-              finalImageBase64: event.payload.base64,
-              isProcessing: false,
-              progressMessage: null,
-            },
-          }));
-        }
-      }),
-      listen('panorama-error', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            panoramaModalState: {
-              ...state.panoramaModalState,
-              error: String(event.payload),
-              finalImageBase64: null,
-              isProcessing: false,
-              progressMessage: null,
-            },
-          }));
-        }
-      }),
-      listen('hdr-progress', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            hdrModalState: {
-              ...state.hdrModalState,
-              error: null,
-              finalImageBase64: null,
-              isOpen: true,
-              progressMessage: event.payload,
-            },
-          }));
-        }
-      }),
-      listen('hdr-complete', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            hdrModalState: {
-              ...state.hdrModalState,
-              error: null,
-              finalImageBase64: event.payload.base64,
-              isProcessing: false,
-              progressMessage: 'Hdr Ready',
-            },
-          }));
-        }
-      }),
-      listen('hdr-error', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            hdrModalState: {
-              ...state.hdrModalState,
-              error: String(event.payload),
-              finalImageBase64: null,
-              isProcessing: false,
-              progressMessage: 'An error occurred.',
-            },
-          }));
-        }
-      }),
-      listen('focus-stack-progress', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => {
-            if (state.focusStackModalState.finalImageBase64 || state.focusStackModalState.error) return state;
-            return { focusStackModalState: { ...state.focusStackModalState, progressMessage: event.payload } };
-          });
-        }
-      }),
-      listen('focus-stack-complete', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            focusStackModalState: {
-              ...state.focusStackModalState,
-              error: null,
-              finalImageBase64: event.payload.base64,
-              depthMapBase64: event.payload.depthMap,
-              isProcessing: false,
-              progressMessage: null,
-            },
-          }));
-        }
-      }),
-      listen('focus-stack-error', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            focusStackModalState: {
-              ...state.focusStackModalState,
-              error: String(event.payload),
-              finalImageBase64: null,
-              depthMapBase64: null,
-              isProcessing: false,
-              progressMessage: null,
-            },
-          }));
-        }
-      }),
-      listen('culling-start', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            cullingModalState: {
-              ...state.cullingModalState,
-              isOpen: true,
-              progress: { current: 0, total: event.payload, stage: 'Initializing...' },
-              suggestions: null,
-              error: null,
-            },
-          }));
-        }
-      }),
-      listen('culling-progress', (event: any) => {
-        if (isEffectActive) {
-          useUIStore
-            .getState()
-            .setUI((state) => ({ cullingModalState: { ...state.cullingModalState, progress: event.payload } }));
-        }
-      }),
-      listen('culling-complete', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            cullingModalState: { ...state.cullingModalState, progress: null, suggestions: event.payload },
-          }));
-        }
-      }),
-      listen('culling-error', (event: any) => {
-        if (isEffectActive) {
-          useUIStore.getState().setUI((state) => ({
-            cullingModalState: { ...state.cullingModalState, progress: null, error: String(event.payload) },
-          }));
         }
       }),
       // ---- Cloud sync (ARCHITECTURE.md §3.8) ----
-      listen('sync-status', (event: any) => {
+      listen<SyncStatusDto>('sync-status', (event) => {
         if (!isEffectActive) return;
         const store = useSyncStore.getState();
-        store.setStatus(event.payload as SyncStatusDto);
+        store.setStatus(event.payload);
         if (store.available !== true) store.setAvailable(true);
       }),
-      listen('sync-item-state', (event: any) => {
+      listen<SyncItemStateUpdate | SyncItemStateUpdate[]>('sync-item-state', (event) => {
         if (!isEffectActive) return;
         // Batched payload: an array of {path, state}.
         const updates = Array.isArray(event.payload) ? event.payload : [event.payload];
         useSyncStore.getState().applyItemStates(updates);
       }),
-      listen('sync-hydrate-progress', (event: any) => {
+      listen<{ path: string; bytes: number; total: number }>('sync-hydrate-progress', (event) => {
         if (!isEffectActive) return;
         const { path, bytes, total } = event.payload;
         useSyncStore.getState().setHydrateProgress(path, { bytes, total });
       }),
-      listen('sync-hydrated', (event: any) => {
+      listen<{ path: string }>('sync-hydrated', (event) => {
         if (!isEffectActive) return;
         const { path } = event.payload;
         useSyncStore.getState().clearHydrateProgress(path);
         useSyncStore.getState().applyItemStates([{ path, state: 'hydrated' }]);
       }),
-      listen('sync-conflict', (event: any) => {
+      listen<SyncConflict>('sync-conflict', (event) => {
         if (!isEffectActive) return;
-        useSyncStore.getState().pushConflict(event.payload as SyncConflict);
+        useSyncStore.getState().pushConflict(event.payload);
       }),
-      listen('sync-error', (event: any) => {
+      listen<{ path?: string | null; message?: string } | string>('sync-error', (event) => {
         if (!isEffectActive) return;
-        const payload = event.payload ?? {};
-        useSyncStore.getState().setError({ path: payload.path ?? null, message: String(payload.message ?? payload) });
+        const payload = event.payload;
+        const error =
+          typeof payload === 'string'
+            ? { path: null, message: payload }
+            : { path: payload?.path ?? null, message: String(payload?.message ?? payload) };
+        useSyncStore.getState().setError(error);
       }),
     ];
 
@@ -695,11 +644,11 @@ export function useTauriListeners({
     const analyticsChannel = new Channel<ArrayBuffer>();
     analyticsChannel.onmessage = async (buffer) => {
       const sequence = ++analyticsSequence;
-      const { path, histogram, waveform } = await parseAnalyticsPacket(buffer);
+      const { path, sdrWhite, histogram, waveform } = await parseAnalyticsPacket(buffer);
       if (!isEffectActive || sequence < latestAppliedAnalytics) return;
-      if (path !== useEditorStore.getState().selectedImage?.path) return;
+      if (path !== useEditorStore.getState().selectedImage?.path && path !== getVideo().session?.path) return;
       latestAppliedAnalytics = sequence;
-      const update: { histogram?: any; waveform?: WaveformData } = {};
+      const update: { histogram?: any; waveform?: WaveformData; scopeWhite: number } = { scopeWhite: sdrWhite };
       if (histogram) update.histogram = histogram;
       if (waveform) update.waveform = waveform;
       useEditorStore.getState().setEditor(update);

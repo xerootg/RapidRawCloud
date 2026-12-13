@@ -25,7 +25,7 @@ on:
         type: string
         default: ''
       board:
-        description: "poe-eth (ESP32-P4-WIFI6-POE-ETH), poe-eth-dsi5 (the same board with a 5-inch Raspberry Pi DSI touch display), touch-lcd-43 (ESP32-P4-WIFI6-Touch-LCD-4.3, chip rev < 3) or touch-lcd-43-rev3 (same board, chip rev >= 3)"
+        description: 'poe-eth (ESP32-P4-WIFI6-POE-ETH), poe-eth-dsi5 (the same board with a 5-inch Raspberry Pi DSI touch display), touch-lcd-43 (ESP32-P4-WIFI6-Touch-LCD-4.3, chip rev < 3) or touch-lcd-43-rev3 (same board, chip rev >= 3)'
         type: string
         default: poe-eth
     outputs:
@@ -49,7 +49,7 @@ jobs:
         id: build
         shell: bash
         env:
-          RRC_FW_VERSION: ${{ inputs.version }}   # CMakeLists.txt prefers it over version.txt
+          RRC_FW_VERSION: ${{ inputs.version }} # CMakeLists.txt prefers it over version.txt
         run: |
           git config --global --add safe.directory '*'
           . $IDF_PATH/export.sh

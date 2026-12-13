@@ -20,7 +20,7 @@ export interface SyncSettings {
 }
 
 /// A device in the shared registry for the settings device panel (§2.10/§3.8).
-export interface SyncPeerDevice {
+interface SyncPeerDevice {
   deviceId: string;
   isSelf: boolean;
   lastSeenUnix: number;

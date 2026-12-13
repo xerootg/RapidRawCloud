@@ -5,12 +5,13 @@ import {
   RawStatus,
   SortCriteria,
   SortDirection,
+  Album,
   AlbumItem,
   ColumnWidths,
 } from '../types/library';
 import { Adjustments, INITIAL_ADJUSTMENTS } from '../utils/adjustments';
 
-export interface NavHistoryItem {
+interface NavHistoryItem {
   type: 'folder' | 'album';
   path: string;
   albumName?: string;
@@ -144,3 +145,16 @@ export const useLibraryStore = create<LibraryState>((set) => ({
       return { navHistory: newHistory, navIndex: newHistory.length - 1 };
     }),
 }));
+
+export const findAlbum = (items: Array<AlbumItem>, id: string): Album | null => {
+  for (const item of items) {
+    const found = item.type === 'album' ? (item.id === id ? item : null) : findAlbum(item.children, id);
+    if (found) return found;
+  }
+  return null;
+};
+
+export const selectionWith = (path: string) => {
+  const { multiSelectedPaths } = useLibraryStore.getState();
+  return multiSelectedPaths.includes(path) ? multiSelectedPaths : [path];
+};

@@ -25,6 +25,8 @@ use std::sync::Arc;
 
 use once_cell::sync::Lazy;
 
+#[cfg(target_os = "android")]
+pub mod android_jni;
 #[cfg(feature = "sync")]
 pub mod commands;
 pub mod credentials;
@@ -33,9 +35,22 @@ pub mod diagnostics;
 pub mod events;
 pub mod headless_gpu;
 pub mod hooks;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod import_date_format_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod lut_traversal_tests;
 pub mod manager;
 #[cfg(feature = "sync")]
 pub mod pairing;
+pub mod path_guard;
+#[cfg(test)]
+mod proxy_geometry_tests;
+pub mod proxy_load;
+#[cfg(test)]
+mod proxy_render_scale_tests;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod test_app;
+pub mod wgsl_textures;
 
 pub use credentials::{CredentialStore, Credentials, FileCredentialStore};
 
@@ -77,9 +92,7 @@ pub use crate::library::{
 /// `ProxyHandle` type only.
 #[doc(hidden)]
 pub mod proxy_support {
-    pub use crate::decode::image_loader::{
-        load_image_with_orientation, proxy_decode_settings, proxy_reported_dimensions,
-    };
+    pub use crate::decode::image_loader::load_image_with_orientation;
     pub use crate::decode::raw_processing::{develop_raw_image, read_as_shot};
     pub use crate::render::gpu::context::GpuContext;
     pub use crate::render::image_processing::{apply_srgb_to_linear, downscale_f32_image};
@@ -87,6 +100,7 @@ pub mod proxy_support {
         gpu_adapter_probe, init_gpu_context_headless, render_adjustments_headless,
     };
     pub use crate::sync::hooks::{ProxyHandle, proxy_as_shot};
+    pub use crate::sync::proxy_load::proxy_reported_dimensions;
     // The as-shot types the two readers above return (§4.4 parity test).
     pub use crate::decode::as_shot::AsShot;
     pub use crate::decode::baseline_exposure::RawExposure;

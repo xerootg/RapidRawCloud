@@ -22,6 +22,7 @@ struct Grid {
 
 const KEEP_ZW: u32 = 1u;
 const RGB_MODE: u32 = 2u;
+const GUIDE_CHANNEL: u32 = 4u;
 
 struct Tap {
     p00: vec2<i32>,
@@ -39,7 +40,7 @@ fn smooth_step(e0: f32, e1: f32, x: f32) -> f32 {
 }
 
 fn plain_luma(c: vec3<f32>) -> f32 {
-    return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    return dot(c, LUMA_COEFF);
 }
 
 fn relight_luma(c: vec3<f32>) -> f32 {
@@ -58,64 +59,11 @@ fn tap_uv(uv: vec2<f32>, size: vec2<u32>) -> Tap {
     return tap_from(uv * vec2<f32>(size) - 0.5, size);
 }
 
-// Mali Vulkan drivers (r54p3, Pixel 7-10a) segfault in vkCreateComputePipelines
-// when a texture is passed as a function argument, so each global texture gets
-// its own copy of the sampler. Same math.
-fn tap_sample_t0(tap: Tap) -> vec4<f32> {
-    let a = textureLoad(t0, tap.p00, 0);
-    let b = textureLoad(t0, vec2<i32>(tap.p11.x, tap.p00.y), 0);
-    let c = textureLoad(t0, vec2<i32>(tap.p00.x, tap.p11.y), 0);
-    let d = textureLoad(t0, tap.p11, 0);
-    let top = a + (b - a) * tap.w.x;
-    let bot = c + (d - c) * tap.w.x;
-    return top + (bot - top) * tap.w.y;
-}
-
-fn tap_sample_t1(tap: Tap) -> vec4<f32> {
-    let a = textureLoad(t1, tap.p00, 0);
-    let b = textureLoad(t1, vec2<i32>(tap.p11.x, tap.p00.y), 0);
-    let c = textureLoad(t1, vec2<i32>(tap.p00.x, tap.p11.y), 0);
-    let d = textureLoad(t1, tap.p11, 0);
-    let top = a + (b - a) * tap.w.x;
-    let bot = c + (d - c) * tap.w.x;
-    return top + (bot - top) * tap.w.y;
-}
-
-fn tap_sample_t2(tap: Tap) -> vec4<f32> {
-    let a = textureLoad(t2, tap.p00, 0);
-    let b = textureLoad(t2, vec2<i32>(tap.p11.x, tap.p00.y), 0);
-    let c = textureLoad(t2, vec2<i32>(tap.p00.x, tap.p11.y), 0);
-    let d = textureLoad(t2, tap.p11, 0);
-    let top = a + (b - a) * tap.w.x;
-    let bot = c + (d - c) * tap.w.x;
-    return top + (bot - top) * tap.w.y;
-}
-
-fn tap_sample_t3(tap: Tap) -> vec4<f32> {
-    let a = textureLoad(t3, tap.p00, 0);
-    let b = textureLoad(t3, vec2<i32>(tap.p11.x, tap.p00.y), 0);
-    let c = textureLoad(t3, vec2<i32>(tap.p00.x, tap.p11.y), 0);
-    let d = textureLoad(t3, tap.p11, 0);
-    let top = a + (b - a) * tap.w.x;
-    let bot = c + (d - c) * tap.w.x;
-    return top + (bot - top) * tap.w.y;
-}
-
-fn tap_sample_t4(tap: Tap) -> vec4<f32> {
-    let a = textureLoad(t4, tap.p00, 0);
-    let b = textureLoad(t4, vec2<i32>(tap.p11.x, tap.p00.y), 0);
-    let c = textureLoad(t4, vec2<i32>(tap.p00.x, tap.p11.y), 0);
-    let d = textureLoad(t4, tap.p11, 0);
-    let top = a + (b - a) * tap.w.x;
-    let bot = c + (d - c) * tap.w.x;
-    return top + (bot - top) * tap.w.y;
-}
-
-fn tap_sample_t5(tap: Tap) -> vec4<f32> {
-    let a = textureLoad(t5, tap.p00, 0);
-    let b = textureLoad(t5, vec2<i32>(tap.p11.x, tap.p00.y), 0);
-    let c = textureLoad(t5, vec2<i32>(tap.p00.x, tap.p11.y), 0);
-    let d = textureLoad(t5, tap.p11, 0);
+fn tap_sample(t: texture_2d<f32>, tap: Tap) -> vec4<f32> {
+    let a = textureLoad(t, tap.p00, 0);
+    let b = textureLoad(t, vec2<i32>(tap.p11.x, tap.p00.y), 0);
+    let c = textureLoad(t, vec2<i32>(tap.p00.x, tap.p11.y), 0);
+    let d = textureLoad(t, tap.p11, 0);
     let top = a + (b - a) * tap.w.x;
     let bot = c + (d - c) * tap.w.x;
     return top + (bot - top) * tap.w.y;
@@ -194,7 +142,8 @@ fn area_down(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(8, 8, 1)
 fn gf_pack(@builtin(global_invocation_id) id: vec3<u32>) {
     if (outside(id)) { return; }
-    let g = textureLoad(t0, id.xy, 0).x;
+    let guide = textureLoad(t0, id.xy, 0);
+    let g = select(guide.x, guide[params.grid.channel], (params.grid.flags & GUIDE_CHANNEL) != 0u);
     let p = textureLoad(t1, id.xy, 0)[params.grid.channel];
     textureStore(out_f32, id.xy, vec4<f32>(g, p, g * g, g * p));
 }

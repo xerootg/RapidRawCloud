@@ -41,11 +41,12 @@ pub mod sync;
 // a `--no-default-features` build links no rrcloud-core (ARCHITECTURE.md §7).
 #[cfg(feature = "sync")]
 pub use ::rrcloud_core;
+mod video;
 
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,14 +54,19 @@ use std::time::Duration;
 use tauri::Manager;
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::adjustments::lut_processing::{
+    LUT_CACHE_BUDGET_BYTES, LutCache, SWATCH_LUT_CACHE_BUDGET_BYTES,
+};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::app::launch_request::emit_launch_request;
+#[cfg(target_os = "macos")]
+use crate::app::launch_request::open_paths;
 use crate::app::launch_request::{
     LaunchRequest, parse_launch_args, process_exit_code, resolve_exit_code,
     resolve_gui_launch_paths, set_process_exit_code,
 };
 use crate::app::logging::setup_logging;
-use crate::app::settings::{AppSettings, load_settings, save_settings};
+use crate::app::settings::{AppSettings, load_settings};
 #[cfg(not(target_os = "android"))]
 use crate::app::state::WindowState;
 use crate::app::state::{
@@ -76,48 +82,6 @@ use crate::platform::window_customizer::PinchZoomDisablePlugin;
 use crate::render::cache_utils::DecodedImageCache;
 use crate::render::gpu::context::get_or_init_gpu_context;
 use crate::render::preview_worker::{start_analytics_worker, start_preview_worker};
-
-/// The current proxy-edit-mode scale (ARCHITECTURE.md §4.4). `Some(s)` iff the
-/// loaded `original_image` is a smart-preview proxy decoded at scale `s =
-/// proxy_long_edge / orig_long_edge`; `None`/normal load returns `1.0`. Read by
-/// the render paths so original-pixel-space geometry maps onto the proxy base.
-pub fn current_proxy_scale(state: &tauri::State<AppState>) -> f32 {
-    state
-        .proxy_scale
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .unwrap_or(1.0)
-}
-
-/// §4.4: the scale that maps ORIGINAL-pixel-space geometry (crop offset, mask
-/// coordinates, AI-patch offsets) onto the rendered output image.
-///
-/// In normal mode the render base *is* the original, so this is just
-/// `base_to_output` (the base→preview downscale). In proxy edit mode the render
-/// base is the smart-preview proxy — already downscaled from the original by
-/// `proxy_scale` — so original→output = `proxy_scale · (proxy→output)`. This is
-/// the editor-preview analogue of `generate_thumbnail_data`'s
-/// `total_scale = gpu_scale · raw_scale_factor` (`library/thumbnails.rs`), where
-/// `raw_scale_factor` carries the decode downscale; here it carries
-/// `proxy_scale`. Without this factor every mask/crop was displaced by
-/// `orig/proxy` (~2.3×) when editing an evicted photo (P3 review blocker).
-pub fn effective_geometry_scale(base_to_output: f32, proxy_scale: f32) -> f32 {
-    base_to_output * proxy_scale
-}
-
-/// §4.4: folds `proxy_scale` into a patched-base cache key so a proxy render
-/// and an original render of the same path/adjustments never share a cached
-/// stage. Identity at `1.0`, so normal-mode keys (and `cached_patched_image`
-/// hits) are exactly upstream's.
-pub fn proxy_cache_key(key: u64, proxy_scale: f32) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    if (proxy_scale - 1.0).abs() <= f32::EPSILON {
-        return key;
-    }
-    let mut hasher = DefaultHasher::new();
-    (key, proxy_scale.to_bits()).hash(&mut hasher);
-    hasher.finish()
-}
 
 #[cfg(target_os = "macos")]
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -187,7 +151,10 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     {
         if !is_headless {
-            builder = builder.plugin(tauri_plugin_wayland_nvidia_quirk::init());
+            builder = builder.setup(|app| {
+                platform::wayland_nvidia_quirk::setup(app.handle());
+                Ok(())
+            });
         }
     }
 
@@ -267,11 +234,19 @@ pub fn run() {
                     platform::viewer_window::handle_viewer_resized(window, *size);
                 }
             }
+            tauri::WindowEvent::Moved(_)
+            | tauri::WindowEvent::Focused(true)
+            | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                render::gpu::display::request_display_refresh(window.app_handle());
+            }
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 platform::viewer_window::handle_close_requested(window, api)
             }
             tauri::WindowEvent::Destroyed if window.label() == platform::viewer_window::VIEWER_LABEL => {
                 platform::viewer_window::handle_viewer_destroyed(window.app_handle())
+            }
+            tauri::WindowEvent::Destroyed if window.label() == "main" => {
+                platform::viewer_window::close_viewer_later(window.app_handle())
             }
             _ => {}
         })
@@ -296,6 +271,7 @@ pub fn run() {
                     }
                 });
             }
+            platform::monitor::watch_screen_changes(app.handle());
 
             #[cfg(feature = "tethering")]
             {
@@ -325,9 +301,9 @@ pub fn run() {
                         log::info!("Initial launch with external edit session for: {}", session.source);
                         *state.pending_edit_session.lock().unwrap() = Some(session);
                     }
-                    LaunchRequest::OpenFile(path) => {
-                        log::info!("Initial open: Storing path {} for later.", path);
-                        *state.initial_file_path.lock().unwrap() = Some(path);
+                    LaunchRequest::OpenFiles(paths) => {
+                        log::info!("Initial open: Storing {} paths for later.", paths.len());
+                        state.pending_open_paths.lock().unwrap().extend(paths);
                     }
                     _ => {}
                 }
@@ -344,29 +320,27 @@ pub fn run() {
             if let Ok(cache_dir) = app_handle.path().app_cache_dir() {
                 crate::ai::denoise::initialize_cache_dir(&cache_dir);
                 crate::ai::upscale::initialize_cache_dir(&cache_dir);
+                crate::ai::shake_reduction::initialize_cache_dir(&cache_dir);
                 crate::effects::maps::initialize_cache_dir(cache_dir.clone());
                 crate::metadata::exif_cache::initialize_cache_dir(cache_dir.clone());
-                crate::app::storage::initialize_thumbnail_cache(cache_dir);
+                crate::app::storage::initialize_caches(cache_dir);
             }
 
             {
                 let disks_app_handle = app_handle.clone();
                 std::thread::spawn(move || {
-                    let disks = sysinfo::Disks::new_with_refreshed_list();
+                    let disks = sysinfo::Disks::new_with_refreshed_list()
+                        .unwrap_or_else(|_| sysinfo::Disks::new().expect("sysinfo must support this platform"));
                     let state = disks_app_handle.state::<AppState>();
                     *state.disks_cache.lock().unwrap() = Some(disks);
                 });
             }
 
-            let config_dir = app_handle.path().app_config_dir().expect("Failed to get config dir");
-            let crash_flag_path = config_dir.join(".gpu_init_crash_flag");
-
-            {
-                let state = app.state::<AppState>();
-                *state.gpu_crash_flag_path.lock().unwrap() = Some(crash_flag_path.clone());
+            if let Ok(config_dir) = app_handle.path().app_config_dir() {
+                let _ = std::fs::remove_file(config_dir.join(".gpu_init_crash_flag"));
             }
 
-            let mut settings: AppSettings = load_settings(app_handle.clone()).unwrap_or_default();
+            let settings: AppSettings = load_settings(app_handle.clone()).unwrap_or_default();
 
             {
                 let state = app.state::<AppState>();
@@ -375,29 +349,29 @@ pub fn run() {
             }
             crate::app::storage::apply_cache_limits(&settings);
 
-            if crash_flag_path.exists() {
-                log::warn!("GPU Driver crash detected on last run! Falling back to OpenGL backend.");
-                settings.processing_backend = Some("gl".to_string());
-                let _ = save_settings(settings.clone(), app_handle.clone());
-                let _ = std::fs::remove_file(&crash_flag_path);
-            }
+            let backend =
+                render::gpu::fallback::choose_backend(settings.processing_backend.as_deref());
 
             adjustments::lens_correction::init_lensfun_db(&app_handle);
 
+            #[cfg(target_os = "linux")]
+            let webkit_transport = platform::linux_graphics::configure_webkit_transport(
+                settings.linux_gpu_optimization.unwrap_or(false),
+            );
+
             unsafe {
-                if let Some(backend) = &settings.processing_backend
-                    && backend != "auto" {
-                        std::env::set_var("WGPU_BACKEND", backend);
-                    }
+                if let Some(backend) = &backend {
+                    std::env::set_var("WGPU_BACKEND", backend);
+                }
 
                 #[cfg(target_os = "linux")]
                 {
                     if settings.linux_gpu_optimization.unwrap_or(false) {
-                        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-                        std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
                         std::env::set_var("NODEVICE_SELECT", "1");
                     }
                 }
+
+                std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
 
                 #[cfg(not(target_os = "android"))]
                 {
@@ -424,22 +398,24 @@ pub fn run() {
 
             setup_logging(&app_handle);
 
-            if let Some(backend) = &settings.processing_backend
-                && backend != "auto" {
-                    log::info!("Applied processing backend setting: {}", backend);
-                }
+            if let Some(backend) = &backend {
+                log::info!("Applied processing backend: {}", backend);
+            }
 
             #[cfg(target_os = "linux")]
-            if settings.linux_gpu_optimization.unwrap_or(false) {
-                log::info!("Applied Linux Compatibility Mode (forced software compositing).");
-            } else {
+            {
+                log::info!(
+                    "WebKitGTK {}, buffer transport: {:?}",
+                    platform::linux_graphics::webkit_version(),
+                    webkit_transport
+                );
                 log::info!(
                     "Wayland Nvidia quirk status: {:?}",
-                    tauri_plugin_wayland_nvidia_quirk::status()
+                    platform::wayland_nvidia_quirk::status()
                 );
             }
 
-            jxl_oxide::integration::register_image_decoding_hook();
+            jxl_image_rs_integration::register_image_decoding_hook();
 
             match launch_req {
                 LaunchRequest::HeadlessExport(session) => {
@@ -673,7 +649,6 @@ pub fn run() {
         })
         .manage(AppState {
             window_setup_complete: AtomicBool::new(false),
-            gpu_crash_flag_path: Mutex::new(None),
             original_image: Mutex::new(None),
             proxy_scale: Mutex::new(None),
             cached_preview: Mutex::new(None),
@@ -686,12 +661,13 @@ pub fn run() {
             ai_init_lock: TokioMutex::new(()),
             active_ai_tasks: Mutex::new(HashMap::new()),
             export_task_token: Arc::new(Mutex::new(None)),
-            hdr_result: Arc::new(Mutex::new(None)),
-            panorama_result: Arc::new(Mutex::new(None)),
-            focus_stack_result: Arc::new(Mutex::new(None)),
+            merge_session: Arc::new(Mutex::new(None)),
+            merge_generation: Arc::new(AtomicU64::new(0)),
             indexing_task_handle: Mutex::new(None),
-            lut_cache: Mutex::new(HashMap::new()),
-            initial_file_path: Mutex::new(None),
+            lut_cache: Mutex::new(LutCache::new(LUT_CACHE_BUDGET_BYTES)),
+            swatch_lut_cache: Mutex::new(LutCache::new(SWATCH_LUT_CACHE_BUDGET_BYTES)),
+            pending_open_paths: Mutex::new(Vec::new()),
+            open_generation: AtomicUsize::new(0),
             pending_edit_session: Mutex::new(None),
             thumbnail_cancellation_token: Arc::new(AtomicBool::new(false)),
             thumbnail_progress: Mutex::new(ThumbnailProgressTracker { total: 0, completed: 0 }),
@@ -703,11 +679,14 @@ pub fn run() {
             uncropped_source_cache: Mutex::new(HashMap::new()),
             thumbnail_source_cache: Mutex::new(HashMap::new()),
             load_image_generation: Arc::new(AtomicUsize::new(0)),
+            image_load_epoch: AtomicUsize::new(0),
             full_warped_cache: Mutex::new(None),
             full_warped_build_lock: Mutex::new(()),
+            lazy_mask_source_cache: Mutex::new(None),
+            lazy_mask_source_lock: Mutex::new(()),
             wgpu_presented_generation: AtomicUsize::new(usize::MAX),
-            patched_cache: Mutex::new(None),
-            cleanup_source_cache: Mutex::new(None),
+            base_cache: Mutex::new(None),
+            base_build_lock: Mutex::new(()),
             working_cache: Mutex::new(None),
             decoded_image_cache: Mutex::new(DecodedImageCache::new(5)),
             decode_flights: Default::default(),
@@ -724,17 +703,24 @@ pub fn run() {
                 session: ViewerSession::default(),
             }),
         })
+        .manage(video::VideoState::default())
+        .manage(crate::video::jobs::JobManager::default())
         .invoke_handler(tauri::generate_handler![
+            render::gpu::fallback::get_gpu_fallbacks,
+            render::gpu::fallback::reset_gpu_fallback,
             render::commands::apply_adjustments,
             render::commands::subscribe_analytics,
             render::commands::generate_preview_for_path,
             library::presets::generate_preset_preview,
+            render::commands::warp_grid,
             render::commands::generate_uncropped_preview,
             app::logging::get_log_file_path,
             app::logging::frontend_log,
             merge::save_collage,
-            merge::hdr::merge_hdr,
-            merge::hdr::save_hdr,
+            merge::start_merge,
+            merge::update_merge_preview,
+            merge::save_merge,
+            merge::discard_merge,
             adjustments::lut_processing::load_and_parse_lut,
             adjustments::lut_processing::list_luts,
             adjustments::lut_processing::import_luts,
@@ -745,6 +731,7 @@ pub fn run() {
             library::file_ops::save_temp_file,
             render::commands::get_image_dimensions,
             platform::main_window::frontend_ready,
+            platform::haptics::haptic,
             library::thumbnails::cancel_thumbnail_generation,
             render::commands::update_wgpu_transform,
             render::commands::release_original_preview,
@@ -753,7 +740,8 @@ pub fn run() {
             platform::viewer_window::set_viewer_view,
             platform::viewer_window::get_viewer_info,
             platform::viewer_window::get_viewer_frame,
-            render::commands::sample_hsl_mixer_area,
+            platform::viewer_window::release_viewer_video,
+            render::commands::sample_preview_area,
             platform::android::resolve_android_content_uri_name,
             render::cache_utils::clear_session_caches,
             render::cache_utils::clear_image_caches,
@@ -762,6 +750,7 @@ pub fn run() {
             app::settings::set_ui_scale,
             app::settings::is_tethering_supported,
             app::settings::is_wgpu_renderer_supported,
+            app::settings::get_display_status,
             ai::commands::generate_ai_subject_mask,
             ai::commands::precompute_ai_subject_mask,
             ai::commands::generate_ai_foreground_mask,
@@ -776,6 +765,7 @@ pub fn run() {
             ai::commands::get_depth_preview,
             ai::denoise::clear_ai_denoise_cache,
             ai::upscale::clear_ai_upscale_cache,
+            ai::shake_reduction::clear_ai_shake_reduction_cache,
             ai::jobs::get_ai_jobs_status,
             ai::jobs::get_pending_ai_paths,
             ai::jobs::pause_ai_jobs,
@@ -785,19 +775,17 @@ pub fn run() {
             ai::jobs::retry_failed_ai_jobs,
             ai::commands::cancel_ai_task,
             retouch::inpainting::invoke_generative_replace_with_mask_def,
-            retouch::inpainting::generate_manual_cleanup_patch,
-            retouch::inpainting::generate_liquify_patch,
-            retouch::inpainting::generate_retouch_patch,
-            merge::focus_stacking::stitch_focus_stack,
-            merge::focus_stacking::save_focus_stack,
+            retouch::inpainting::find_clone_source,
             decode::image_loader::load_image,
             decode::image_loader::is_image_cached,
             decode::image_preload::preload_images,
-            merge::panorama::stitch_panorama,
-            merge::panorama::save_panorama,
             export::export_images,
+            export::resolve_export_file_stem,
             export::tasks::cancel_export,
             export::size_estimate::estimate_export_sizes,
+            export::watermark::load_watermark_preview,
+            render::text::system_fonts,
+            render::text::font_weights,
             integrations::edit_in::edit_in_app,
             integrations::edit_in::cancel_edit_in_app,
             adjustments::auto_adjust::calculate_auto_adjustments,
@@ -805,6 +793,10 @@ pub fn run() {
             adjustments::auto_straighten::calculate_auto_straighten,
             library::sidecars::apply_auto_straighten_to_paths,
             masks::generation::generate_mask_overlay,
+            masks::anchor::reanchor_sub_masks,
+            masks::anchor::reanchor_relight_lights,
+            masks::anchor::anchored_boxes,
+            masks::generation::sample_mask_reference,
             library::listing::update_exif_fields,
             library::listing::get_supported_file_types,
             library::listing::read_exif_for_paths,
@@ -854,6 +846,7 @@ pub fn run() {
             library::albums::get_albums,
             library::albums::save_albums,
             library::albums::add_to_album,
+            library::albums::set_opened_album,
             library::albums::get_album_images,
             library::tagging::start_background_indexing,
             library::tagging::clear_ai_tags,
@@ -927,49 +920,90 @@ pub fn run() {
             integrations::immich::commands::immich_prepare_export,
             integrations::immich::commands::immich_remove_from_album,
             integrations::immich::commands::immich_timeline,
+            integrations::immich::commands::immich_media_refs,
+            integrations::immich::commands::immich_link_media,
+            integrations::immich::commands::immich_cancel_download,
+            video::commands::video_ffmpeg_version,
+            video::encoders::video_encoders,
+            video::commands::video_probe,
+            video::commands::video_seek,
+            video::commands::video_filmstrip,
+            video::commands::video_waveform,
+            video::commands::video_cancel_strip,
+            video::beats::video_beats,
+            video::audio::video_audio_chunk,
+            video::audio::video_duck_curves,
+            video::audio::video_item_loudness,
+            video::separation::video_separate,
+            video::separation::video_separation_status,
+            video::captions::video_transcribe,
+            video::captions::video_cancel_transcription,
+            video::captions::video_speech_model_ready,
+            video::captions::video_read_subtitles,
+            video::captions::video_write_subtitles,
+            video::project_files::video_save_project,
+            video::project_files::video_project_saved,
+            video::project_files::video_load_project,
+            video::project_files::video_recent_projects,
+            video::project_files::video_remove_recent_project,
+            video::project_files::video_new_project_path,
+            video::project_files::video_project_thumbnail_path,
+            video::project_files::video_rename_project,
+            video::revisions::video_set_project,
+            video::playback::video_play,
+            video::playback::video_stop,
+            video::playback::video_release,
+            video::playback::video_update_playback,
+            video::playback::video_render_frame,
+            video::playback::video_prepare,
+            video::playback::video_install_frame,
+            video::playback::video_export_frame,
+            video::playback::video_sequence_filmstrip,
+            video::engine::titles::video_upload_title,
+            video::engine::titles::video_missing_titles,
+            video::export::video_export,
+            video::export::video_cancel_export,
+            video::jobs::video_jobs,
+            video::jobs::video_cancel_job,
+            video::proxy::video_proxy_status,
+            video::proxy::video_create_proxies,
+            video::proxy::video_clear_cache,
+            video::stabilization::video_stabilize,
+            video::reframe::video_reframe_analyze,
+            video::reframe::video_reframe_status,
+            video::reframe::video_reframe_path,
+            video::reverse::video_reverse,
+            video::reverse::video_reverse_status,
+            video::timelapse::video_timelapse_prepare,
+            video::timelapse::video_timelapse_status,
+            video::tracking::video_track,
+            video::tracking::video_track_corners,
+            video::geometry::video_geometry,
+            video::tracking::video_cancel_track,
+            video::ai_masks::video_ai_mask_sequence,
+            video::ai_masks::video_ai_masks_ready,
+            video::ai_maps::video_clip_maps,
+            video::ai_maps::video_clip_maps_stop,
+            video::ai_maps::video_depth_preview,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(#[allow(unused_variables)] |app_handle, event| {
             match event {
                 #[cfg(target_os = "macos")]
-				tauri::RunEvent::Opened { urls } => {
-				    if let Some(url) = urls.first()
-				        && let Ok(path) = url.to_file_path()
-				        && let Some(path_str) = path.to_str()
-				    {
-				        let state = app_handle.state::<AppState>();
-
-				        if state
-				            .window_setup_complete
-				            .load(std::sync::atomic::Ordering::Relaxed)
-				        {
-				            if let Some(window) = app_handle.get_webview_window("main") {
-				                let _ = window.unminimize();
-				                let _ = window.show();
-				                let _ = window.set_focus();
-				            }
-
-				            log::info!("macOS runtime open: Opening {}.", path_str);
-
-				            emit_launch_request(
-				                app_handle,
-				                LaunchRequest::OpenFile(path_str.to_string()),
-				            );
-				        } else {
-				            *state.initial_file_path.lock().unwrap() =
-				                Some(path_str.to_string());
-
-				            log::info!(
-				                "macOS initial open: Stored path {} for later.",
-				                path_str
-				            );
-				        }
-				    }
-				}
+                tauri::RunEvent::Opened { urls } => open_paths(
+                    app_handle,
+                    urls.iter()
+                        .filter_map(|url| url.to_file_path().ok())
+                        .filter_map(|path| path.to_str().map(str::to_string))
+                        .collect(),
+                ),
                 tauri::RunEvent::ExitRequested { api, code, .. } => {
                     api.prevent_exit();
+                    video::export::cancel_for_exit(app_handle);
+                    video::project_files::finish_writes();
                     let code = resolve_exit_code(code, process_exit_code());
+                    render::gpu::fallback::abandon_attempt();
 
                     // Bounded (<=2s) opportunistic flush of queued small
                     // sidecar uploads before the process exits (§3.3).
@@ -982,7 +1016,10 @@ pub fn run() {
                     std::process::exit(code);
                 }
                 tauri::RunEvent::Exit => {
+                    video::export::cancel_for_exit(app_handle);
+                    video::project_files::finish_writes();
                     let code = process_exit_code();
+                    render::gpu::fallback::abandon_attempt();
 
                     #[cfg(target_os = "macos")]
                     unsafe { libc::_exit(code); }
@@ -993,102 +1030,4 @@ pub fn run() {
                 _ => {}
             }
         });
-}
-
-#[cfg(test)]
-mod proxy_render_scale_tests {
-    //! P3 review BLOCKER regression (ARCHITECTURE.md §4.4): in proxy edit mode
-    //! the render path must map original-pixel-space mask/crop geometry onto the
-    //! downscaled proxy base via `proxy_scale`. Before the fix the editor-preview
-    //! path derived the mask scale from the loaded PROXY dims alone
-    //! (`scale_for_gpu`), ignoring `proxy_scale`, so every mask/crop was
-    //! displaced by `orig/proxy` (~2.3x) when editing an evicted photo.
-    //!
-    //! These tests pin the pure scale seam the render path now routes through
-    //! (`effective_geometry_scale`) and rasterize a mask through it to prove the
-    //! geometry lands where the original-pixel coordinates say it should.
-
-    use super::effective_geometry_scale;
-    use crate::masks::generation::{MaskDefinition, SubMask, SubMaskMode, generate_mask_bitmap};
-
-    fn radial_def(center_x: f64, center_y: f64, radius: f64) -> MaskDefinition {
-        MaskDefinition {
-            id: "m".into(),
-            name: "radial".into(),
-            visible: true,
-            invert: false,
-            opacity: 100.0,
-            adjustments: serde_json::Value::Null,
-            sub_masks: vec![SubMask {
-                id: "s".into(),
-                mask_type: "radial".into(),
-                visible: true,
-                invert: false,
-                opacity: 100.0,
-                mode: SubMaskMode::Additive,
-                parameters: serde_json::json!({
-                    "centerX": center_x,
-                    "centerY": center_y,
-                    "radiusX": radius,
-                    "radiusY": radius,
-                    "rotation": 0.0,
-                    "feather": 0.0,
-                }),
-            }],
-        }
-    }
-
-    fn centroid(bmp: &image::GrayImage) -> Option<(f32, f32)> {
-        let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0u64);
-        for (x, y, p) in bmp.enumerate_pixels() {
-            if p[0] > 127 {
-                sx += x as f64;
-                sy += y as f64;
-                n += 1;
-            }
-        }
-        (n > 0).then(|| ((sx / n as f64) as f32, (sy / n as f64) as f32))
-    }
-
-    #[test]
-    fn effective_geometry_scale_folds_proxy_scale() {
-        // Normal mode: base IS the original, so the mask scale is just the
-        // base->preview downscale.
-        assert_eq!(effective_geometry_scale(0.5, 1.0), 0.5);
-        // Proxy mode: base is the proxy (orig * proxy_scale), so original->preview
-        // = proxy_scale * (proxy->preview). A missing proxy_scale factor (the
-        // blocker) would leave this at `base_to_preview`.
-        let proxy_scale = 2560.0 / 6000.0;
-        let eff = effective_geometry_scale(1.0, proxy_scale);
-        assert!((eff - proxy_scale).abs() < 1e-6);
-    }
-
-    #[test]
-    fn proxy_mode_mask_lands_at_original_pixel_coordinate() {
-        // Original 6000x4000; smart-preview proxy long edge 2560 => 2560x1707.
-        // proxy_scale = proxy_long_edge / orig_long_edge (§4.4); computed inline
-        // so this guard compiles in both feature configs.
-        let proxy_scale = 2560.0f32 / 6000.0f32;
-        let (pw, ph) = (2560u32, 1707u32);
-
-        // The editor preview equals the proxy base here (no further downscale),
-        // so base->preview = 1.0 and the mask scale is purely `proxy_scale`.
-        let eff = effective_geometry_scale(1.0, proxy_scale);
-
-        // A radial mask centered at ORIGINAL pixel (3000, 2000) must land at the
-        // corresponding proxy-space point (1280, 853) on the 2560x1707 canvas.
-        let def = radial_def(3000.0, 2000.0, 300.0);
-        let bmp = generate_mask_bitmap(&def, pw, ph, eff, (0.0, 0.0), None).expect("mask bitmap");
-        let (cx, cy) = centroid(&bmp).expect(
-            "mask must be visible on the proxy canvas; a missing proxy_scale displaces it \
-             off-canvas (to original coord 3000,2000 on a 2560x1707 base)",
-        );
-
-        let (ex, ey) = (3000.0 * proxy_scale, 2000.0 * proxy_scale);
-        assert!(
-            (cx - ex).abs() < 20.0 && (cy - ey).abs() < 20.0,
-            "radial mask centroid ({cx:.1},{cy:.1}) must match original->proxy ({ex:.1},{ey:.1}); \
-             a ~2.3x displacement here is the P3 proxy_scale blocker"
-        );
-    }
 }

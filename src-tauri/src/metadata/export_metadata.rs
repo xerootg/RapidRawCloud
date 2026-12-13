@@ -5,6 +5,7 @@ use crate::metadata::exif_processing::{
 };
 use crate::metadata::sidecar::{ImageFlag, ImageMetadata};
 use crate::metadata::xmp;
+use crate::render::color_space::working_icc_profile;
 use image::ImageDecoder;
 use little_exif::exif_tag::ExifTag;
 use little_exif::filetype::FileExtension;
@@ -50,6 +51,18 @@ fn copy_full_exif_from_source(
     copied_any
 }
 
+fn encode_user_comment(comment: &str) -> Vec<u8> {
+    if comment.is_ascii() {
+        let mut bytes = b"ASCII\0\0\0".to_vec();
+        bytes.extend_from_slice(comment.as_bytes());
+        bytes
+    } else {
+        let mut bytes = b"UNICODE\0".to_vec();
+        bytes.extend(comment.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+}
+
 fn apply_sidecar_field_overrides(metadata: &mut Metadata, map: &HashMap<String, String>) {
     let clean_s = |s: &String| s.replace('"', "").trim().to_string();
     let is_user_edit = |s: &str| !s.is_empty() && s != "...";
@@ -87,7 +100,7 @@ fn apply_sidecar_field_overrides(metadata: &mut Metadata, map: &HashMap<String, 
     match map.get("UserComment").map(clean_s) {
         Some(val) => {
             if is_user_edit(&val) && !val.starts_with("0x") {
-                metadata.set_tag(ExifTag::UserComment(val.into_bytes()));
+                metadata.set_tag(ExifTag::UserComment(encode_user_comment(&val)));
             }
         }
         None => {
@@ -110,11 +123,17 @@ fn apply_exif_from_rawler(metadata: &mut Metadata, meta: &RawMetadata) {
     if let Some(copyright) = &exif.copyright {
         metadata.set_tag(ExifTag::Copyright(copyright.clone()));
     }
+    if let Some(dt) = &exif.modify_date {
+        metadata.set_tag(ExifTag::ModifyDate(dt.clone()));
+    }
     if let Some(dt) = &exif.date_time_original {
         metadata.set_tag(ExifTag::DateTimeOriginal(dt.clone()));
     }
     if let Some(dt) = &exif.create_date {
         metadata.set_tag(ExifTag::CreateDate(dt.clone()));
+    }
+    if let Some(offset) = &exif.offset_time {
+        metadata.set_tag(ExifTag::OffsetTime(offset.clone()));
     }
     if let Some(offset) = &exif.offset_time_original {
         metadata.set_tag(ExifTag::OffsetTimeOriginal(offset.clone()));
@@ -122,8 +141,14 @@ fn apply_exif_from_rawler(metadata: &mut Metadata, meta: &RawMetadata) {
     if let Some(offset) = &exif.offset_time_digitized {
         metadata.set_tag(ExifTag::OffsetTimeDigitized(offset.clone()));
     }
+    if let Some(sub_sec) = &exif.sub_sec_time {
+        metadata.set_tag(ExifTag::SubSecTime(sub_sec.clone()));
+    }
     if let Some(sub_sec) = &exif.sub_sec_time_original {
         metadata.set_tag(ExifTag::SubSecTimeOriginal(sub_sec.clone()));
+    }
+    if let Some(sub_sec) = &exif.sub_sec_time_digitized {
+        metadata.set_tag(ExifTag::SubSecTimeDigitized(sub_sec.clone()));
     }
     if let Some(lens_make) = &exif.lens_make {
         metadata.set_tag(ExifTag::LensMake(lens_make.clone()));
@@ -265,15 +290,11 @@ pub fn write_image_with_metadata(
     image_bytes: &mut Vec<u8>,
     original_path_str: &str,
     output_format: &str,
-    keep_metadata: bool,
     strip_gps: bool,
     xmp: &ExportXmp,
     dpi: Option<u16>,
+    is_srgb: bool,
 ) -> Result<(), String> {
-    if !keep_metadata {
-        return Ok(());
-    }
-
     let file_type = match output_format.to_lowercase().as_str() {
         "jpg" | "jpeg" => FileExtension::JPEG,
         "png" => FileExtension::PNG {
@@ -287,7 +308,14 @@ pub fn write_image_with_metadata(
     if file_type == FileExtension::WEBP {
         convert_webp_to_extended(image_bytes);
     }
-    write_exif_metadata(image_bytes, original_path_str, file_type, strip_gps, dpi)?;
+    write_exif_metadata(
+        image_bytes,
+        original_path_str,
+        file_type,
+        strip_gps,
+        dpi,
+        is_srgb,
+    )?;
     embed_xmp(image_bytes, original_path_str, file_type, strip_gps, xmp);
 
     Ok(())
@@ -299,13 +327,15 @@ fn write_exif_metadata(
     file_type: FileExtension,
     strip_gps: bool,
     dpi: Option<u16>,
+    is_srgb: bool,
 ) -> Result<(), String> {
     let dimensions = image::ImageReader::new(Cursor::new(image_bytes.as_slice()))
         .with_guessed_format()
         .ok()
         .and_then(|reader| reader.into_dimensions().ok());
 
-    let Some(mut metadata) = collect_metadata_from_source(original_path_str, strip_gps, dimensions)
+    let Some(mut metadata) =
+        collect_metadata_from_source(original_path_str, strip_gps, dimensions, is_srgb)
     else {
         return Ok(());
     };
@@ -335,6 +365,7 @@ pub fn collect_metadata_from_source(
     original_path_str: &str,
     strip_gps: bool,
     dimensions: Option<(u32, u32)>,
+    is_srgb: bool,
 ) -> Option<Metadata> {
     let original_path = Path::new(original_path_str);
     if !original_path.exists() {
@@ -407,7 +438,7 @@ pub fn collect_metadata_from_source(
             metadata.set_tag(ExifTag::Copyright(clean_s(val)));
         }
         if let Some(val) = map.get("UserComment") {
-            metadata.set_tag(ExifTag::UserComment(clean_s(val).into_bytes()));
+            metadata.set_tag(ExifTag::UserComment(encode_user_comment(&clean_s(val))));
         }
         if let Some(val) = map.get("ImageDescription") {
             metadata.set_tag(ExifTag::ImageDescription(clean_s(val)));
@@ -569,7 +600,11 @@ pub fn collect_metadata_from_source(
 
     metadata.set_tag(ExifTag::Software("RapidRAW".to_string()));
     metadata.set_tag(ExifTag::Orientation(vec![1u16]));
-    metadata.set_tag(ExifTag::ColorSpace(vec![1u16]));
+    metadata.set_tag(ExifTag::ColorSpace(vec![if is_srgb {
+        EXIF_COLOR_SPACE_SRGB
+    } else {
+        EXIF_COLOR_SPACE_UNCALIBRATED
+    }]));
     metadata.set_tag(ExifTag::ExifVersion(b"0232".to_vec()));
     metadata.set_tag(ExifTag::FlashpixVersion(b"0100".to_vec()));
 
@@ -702,24 +737,24 @@ fn export_xmp_description(xmp: &ExportXmp, keywords: &[String]) -> String {
     )
 }
 
-fn is_replaced_xmp_property(name: &[u8], xmp: &ExportXmp) -> bool {
-    name.starts_with(b"crs:")
+fn is_replaced_xmp_property(name: &str, xmp: &ExportXmp) -> bool {
+    name.starts_with("crs:")
         || matches!(
             name,
-            b"dc:subject"
-                | b"tiff:Orientation"
-                | b"tiff:ImageWidth"
-                | b"tiff:ImageLength"
-                | b"exif:PixelXDimension"
-                | b"exif:PixelYDimension"
-                | b"xmpNote:HasExtendedXMP"
+            "dc:subject"
+                | "tiff:Orientation"
+                | "tiff:ImageWidth"
+                | "tiff:ImageLength"
+                | "exif:PixelXDimension"
+                | "exif:PixelYDimension"
+                | "xmpNote:HasExtendedXMP"
         )
-        || (xmp.rating.is_some() && name == b"xmp:Rating")
-        || (xmp.label.is_some() && name == b"xmp:Label")
+        || (xmp.rating.is_some() && name == "xmp:Rating")
+        || (xmp.label.is_some() && name == "xmp:Label")
 }
 
 fn without_replaced_attributes(element: &BytesStart, xmp: &ExportXmp) -> BytesStart<'static> {
-    let mut kept = BytesStart::new(String::from_utf8_lossy(element.name().as_ref()).into_owned());
+    let mut kept = BytesStart::new(element.name().as_ref().to_owned());
     for attribute in element.attributes().with_checks(false).flatten() {
         if !is_replaced_xmp_property(attribute.key.as_ref(), xmp) {
             kept.push_attribute(attribute);
@@ -746,7 +781,7 @@ fn merge_source_xmp(source: &str, description: &str, xmp: &ExportXmp) -> Option<
             Event::Empty(e) => writer
                 .write_event(Event::Empty(without_replaced_attributes(&e, xmp)))
                 .ok()?,
-            Event::End(e) if e.name().as_ref() == b"rdf:RDF" => {
+            Event::End(e) if e.name().as_ref() == "rdf:RDF" => {
                 writer
                     .write_event(Event::Text(BytesText::from_escaped(description)))
                     .ok()?;
@@ -807,7 +842,7 @@ pub fn insert_png_chunk(image_bytes: &mut Vec<u8>, chunk_type: &[u8; 4], data: &
         return;
     }
 
-    let mut crc = crc32fast::Hasher::new();
+    let mut crc = flate2::Crc::new();
     crc.update(chunk_type);
     crc.update(data);
 
@@ -815,7 +850,7 @@ pub fn insert_png_chunk(image_bytes: &mut Vec<u8>, chunk_type: &[u8; 4], data: &
     chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
     chunk.extend_from_slice(chunk_type);
     chunk.extend_from_slice(data);
-    chunk.extend_from_slice(&crc.finalize().to_be_bytes());
+    chunk.extend_from_slice(&crc.sum().to_be_bytes());
     image_bytes.splice(IHDR_END..IHDR_END, chunk);
 }
 
@@ -837,6 +872,31 @@ fn embed_webp_xmp(image_bytes: &mut Vec<u8>, packet: &str) {
     if !packet.len().is_multiple_of(2) {
         image_bytes.push(0);
     }
+    update_riff_size(image_bytes);
+}
+
+pub fn embed_webp_icc(image_bytes: &mut Vec<u8>, icc: &[u8]) {
+    const VP8X_FLAGS: usize = 20;
+    const VP8X_END: usize = 30;
+    const ICC_FLAG: u8 = 0x20;
+
+    convert_webp_to_extended(image_bytes);
+    if image_bytes.len() < VP8X_END
+        || &image_bytes[0..4] != b"RIFF"
+        || &image_bytes[12..16] != b"VP8X"
+    {
+        return;
+    }
+
+    let mut chunk = Vec::with_capacity(icc.len() + 9);
+    chunk.extend_from_slice(b"ICCP");
+    chunk.extend_from_slice(&(icc.len() as u32).to_le_bytes());
+    chunk.extend_from_slice(icc);
+    if !icc.len().is_multiple_of(2) {
+        chunk.push(0);
+    }
+    image_bytes[VP8X_FLAGS] |= ICC_FLAG;
+    image_bytes.splice(VP8X_END..VP8X_END, chunk);
     update_riff_size(image_bytes);
 }
 
@@ -900,7 +960,7 @@ pub fn encode_converted_image(
     source_path_str: &str,
 ) -> Result<Vec<u8>, String> {
     let dimensions = image::GenericImageView::dimensions(image);
-    let metadata = collect_metadata_from_source(source_path_str, false, Some(dimensions));
+    let metadata = collect_metadata_from_source(source_path_str, false, Some(dimensions), false);
 
     match extension.to_lowercase().as_str() {
         "tif" | "tiff" => {
@@ -920,14 +980,17 @@ pub fn encode_converted_image(
                 image,
                 samples,
                 metadata.as_ref(),
-                Some(crate::export::encode::SRGB_ICC_PROFILE),
+                Some(working_icc_profile()),
                 None,
             )
         }
         "png" => {
             let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            image::ImageEncoder::set_icc_profile(&mut encoder, working_icc_profile().to_vec())
+                .map_err(|e| format!("Failed to embed color profile: {}", e))?;
             image
-                .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .write_with_encoder(encoder)
                 .map_err(|e| format!("Failed to encode image: {}", e))?;
 
             if let Some(metadata) = metadata
@@ -978,3 +1041,5 @@ fn rawler_to_ir64(val: rawler::formats::tiff::SRational) -> iR64 {
 }
 
 const EXIF_DATETIME_FORMAT: &str = "%Y:%m:%d %H:%M:%S";
+const EXIF_COLOR_SPACE_SRGB: u16 = 1;
+const EXIF_COLOR_SPACE_UNCALIBRATED: u16 = 0xFFFF;

@@ -85,8 +85,7 @@ pub fn normalize_discovery_url(input: &str) -> Result<String, String> {
 /// base64url-no-pad. 32 random bytes → 43-char verifier (the RFC minimum
 /// length, maximum entropy per char).
 pub fn pkce_pair() -> (String, String) {
-    use rand::RngExt;
-    let bytes: [u8; 32] = rand::rng().random();
+    let bytes: [u8; 32] = secure_random_bytes();
     let verifier = general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     let challenge = pkce_challenge(&verifier);
     (verifier, challenge)
@@ -99,9 +98,21 @@ fn pkce_challenge(verifier: &str) -> String {
 
 /// Random URL-safe `state` parameter.
 fn random_state() -> String {
-    use rand::RngExt;
-    let bytes: [u8; 16] = rand::rng().random();
+    let bytes: [u8; 16] = secure_random_bytes();
     general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// `N` bytes from the OS CSPRNG via `ring` (an upstream dependency; upstream
+/// dropped `rand` in the 2026-11-30 merge). `SystemRandom::fill` only fails
+/// when the OS entropy source is unavailable, which no pairing flow can
+/// recover from, so that is a panic rather than a weak fallback.
+fn secure_random_bytes<const N: usize>() -> [u8; N] {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .expect("OS CSPRNG unavailable");
+    bytes
 }
 
 /// The browser authorize URL.

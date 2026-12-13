@@ -6,11 +6,11 @@ use crate::app::state::{
 use crate::render::adjustment_utils::hydrate_adjustments;
 use crate::render::analytics::{calculate_histogram, calculate_waveform, encode_analytics_packet};
 use crate::render::cache_utils::{
-    calculate_full_job_hash, calculate_patch_hash, calculate_transform_hash,
+    calculate_base_hash, calculate_full_job_hash, calculate_transform_hash,
 };
 use crate::render::gpu::context::get_or_init_gpu_context;
-use crate::render::gpu::display::DisplayLayer;
-use crate::render::options::resolve_render_options;
+use crate::render::gpu::display::{self, DisplayLayer};
+use crate::render::options::{RenderOptions, resolve_render_options};
 use crate::render::preview::{EditorRender, prepare_preview_source};
 use crate::render::source::RenderSource;
 use image::DynamicImage;
@@ -50,10 +50,32 @@ fn process_preview_job(
 
     let settings = load_settings(app_handle.clone()).unwrap_or_default();
     let is_raw = loaded_image.is_raw;
-    let render = resolve_render_options(&settings, is_raw);
+    let use_wgpu_renderer = settings.wgpu_renderer_enabled();
+    let render = if use_wgpu_renderer {
+        display::refresh_displays(app_handle, &context, &settings);
+        let (output_space, headroom) = display::frame_output(&context);
+        RenderOptions {
+            headroom,
+            output_space,
+            ..resolve_render_options(&settings, is_raw)
+        }
+    } else {
+        resolve_render_options(&settings, is_raw)
+    };
+    let gain = loaded_image
+        .has_gain_map
+        .then(|| {
+            crate::decode::image_loader::gain_layer_for(
+                &loaded_image.path,
+                &settings,
+                render.headroom,
+            )
+        })
+        .flatten();
+    let gain_weight = gain.as_ref().map_or(0.0, |(_, weight)| *weight).to_bits();
     let content = FrameContent {
         job_hash: calculate_full_job_hash(&loaded_image.path, &adjustments_json),
-        patch_hash: calculate_patch_hash(&adjustments_json),
+        patch_hash: calculate_base_hash(&adjustments_json),
         render,
     };
     let mirrors_editor = target == PreviewTarget::Editor && layer == DisplayLayer::Edited;
@@ -68,17 +90,21 @@ fn process_preview_job(
     }
 
     hydrate_adjustments(&state, &mut adjustments_json);
+    crate::video::frame_adjustments(app_handle, &loaded_image, &mut adjustments_json);
+    crate::masks::anchor::resolve_loaded(&mut adjustments_json, &loaded_image, None);
     let adjustments_clone = adjustments_json;
 
-    crate::ai::denoise::ensure_generated(app_handle, &loaded_image, &adjustments_clone);
-    crate::ai::upscale::ensure_generated(app_handle, &loaded_image, &adjustments_clone);
+    if !crate::decode::formats::is_video_file(&loaded_image.path) {
+        crate::ai::shake_reduction::ensure_generated(app_handle, &loaded_image, &adjustments_clone);
+        crate::ai::denoise::ensure_generated(app_handle, &loaded_image, &adjustments_clone);
+        crate::ai::upscale::ensure_generated(app_handle, &loaded_image, &adjustments_clone);
+    }
 
     let new_transform_hash = calculate_transform_hash(&adjustments_clone);
     let live_quality = settings.live_preview_quality.as_deref().unwrap_or("high");
 
     let default_preview_dim = settings.editor_preview_resolution.unwrap_or(1920);
     let preview_dim = target_resolution.unwrap_or(default_preview_dim);
-    let use_wgpu_renderer = settings.wgpu_renderer_enabled();
 
     let has_roi = roi.is_some();
     let (interactive_divisor, interactive_quality) = match live_quality {
@@ -96,10 +122,12 @@ fn process_preview_job(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    let preview = match cached_preview_lock
-        .as_ref()
-        .filter(|c| c.transform_hash == new_transform_hash && c.preview_dim == preview_dim)
-    {
+    let preview = match cached_preview_lock.as_ref().filter(|c| {
+        c.transform_hash == new_transform_hash
+            && c.preview_dim == preview_dim
+            && c.source == Arc::as_ptr(&loaded_image.image) as usize
+            && c.gain_weight == gain_weight
+    }) {
         Some(cached) => cached.preview.clone(),
         None => {
             if let Some(cache) = state
@@ -116,11 +144,14 @@ fn process_preview_job(
                 &loaded_image,
                 &adjustments_clone,
                 preview_dim,
+                gain.as_ref(),
             )?;
             *cached_preview_lock = Some(CachedPreview {
                 preview: preview.clone(),
                 transform_hash: new_transform_hash,
                 preview_dim,
+                source: Arc::as_ptr(&loaded_image.image) as usize,
+                gain_weight,
             });
             preview
         }
@@ -172,6 +203,16 @@ fn process_preview_job(
         preview.scale
     };
     let unscaled_crop_offset = preview.unscaled_crop_offset;
+    let processing_source = processing_source
+        .retouched(
+            effective_scale,
+            (
+                unscaled_crop_offset.0 * effective_scale,
+                unscaled_crop_offset.1 * effective_scale,
+            ),
+            is_raw,
+        )
+        .with_footage(loaded_image.footage);
 
     let pixel_roi = if is_interactive {
         roi.map(|(nx, ny, nw, nh)| crate::render::gpu::processor::Roi {
@@ -187,6 +228,7 @@ fn process_preview_job(
     let editor_render = EditorRender::prepare(
         &state,
         &loaded_image,
+        &processing_source,
         &adjustments_clone,
         (preview_width, preview_height),
         effective_scale,
@@ -213,6 +255,7 @@ fn process_preview_job(
                 compute_waveform,
                 active_waveform_channel: channel_filter,
                 sender: tx,
+                space: render.output_space,
             })
     } else {
         None
@@ -242,6 +285,9 @@ fn process_preview_job(
         PreviewTarget::Viewer => "viewer_preview",
     };
 
+    let cutout = (use_wgpu_renderer && layer == DisplayLayer::Edited)
+        .then(|| editor_render.cutout(&context, &adjustments_clone))
+        .flatten();
     let final_processed_image_result =
         crate::render::gpu::output::process_and_get_dynamic_image_with_analytics(
             &context,
@@ -254,6 +300,8 @@ fn process_preview_job(
                 layer,
                 to_viewer,
                 content: crate::render::gpu::display::display_content_key(&loaded_image.path),
+                precision: display::frame_precision(render.output_space, render.headroom),
+                cutout: cutout.as_ref(),
             }),
             analytics_config,
         );
@@ -388,10 +436,11 @@ pub fn start_analytics_worker(app_handle: tauri::AppHandle) {
             }
             last_run = Some(std::time::Instant::now());
 
-            let histogram_data = calculate_histogram(&job.frame).ok();
+            let frame = job.frame.into_srgb();
+            let histogram_data = calculate_histogram(&frame).ok();
 
             let waveform_data = if job.compute_waveform {
-                calculate_waveform(&job.frame, job.active_waveform_channel.as_deref()).ok()
+                calculate_waveform(&frame, job.active_waveform_channel.as_deref()).ok()
             } else {
                 None
             };
@@ -402,6 +451,7 @@ pub fn start_analytics_worker(app_handle: tauri::AppHandle) {
                 if let Some(channel) = channel {
                     let packet = encode_analytics_packet(
                         &job.path,
+                        1.0 / frame.peak,
                         histogram_data.as_ref(),
                         waveform_data.as_ref(),
                     );
@@ -518,6 +568,14 @@ pub fn start_preview_worker(app_handle: tauri::AppHandle) {
                         latest[slot] = Some(job);
                     }
                     PreviewTask::Viewer => viewer_pending = true,
+                    PreviewTask::InstallFrame(frame, load_epoch, installed) => {
+                        let done = crate::video::install_frame(
+                            &app_handle.state::<AppState>(),
+                            frame,
+                            load_epoch,
+                        );
+                        let _ = installed.send(done);
+                    }
                 }
             }
 

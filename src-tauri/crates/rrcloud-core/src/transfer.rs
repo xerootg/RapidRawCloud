@@ -118,7 +118,7 @@
 //! Install is an atomic rename over the destination, a parent-directory
 //! fsync (so a power loss cannot durably record the terminal state while
 //! losing the rename's directory entry — see `finalize_install`), then an
-//! mtime restore (`filetime`) to the provided remote mtime. A crash
+//! mtime restore (std `FileTimes`) to the provided remote mtime. A crash
 //! *after* the rename but before the
 //! terminal commit does not cost a re-fetch: a destination file of the
 //! expected size whose re-hash matches the expected blake3 is **adopted
@@ -131,7 +131,7 @@
 //! never stalls the pump's other in-flight transfers. Two classes of
 //! small, bounded calls remain synchronous on the caller's task and are a
 //! deliberate trade-off, not an oversight: the post-install mtime restore
-//! (one `utimensat`-class syscall via `filetime`) and every state-machine
+//! (one `utimensat`-class syscall via std `FileTimes`) and every state-machine
 //! commit (a synchronous redb fsync — one per part / transition). Both
 //! are micro-scale next to a multi-MiB part transfer; batching or
 //! off-loading them would need a tokio runtime feature this crate
@@ -1980,7 +1980,7 @@ pub fn stub_pending_originals_bounded(
             }
         }
         let mtime = record.mtime_unix_ns / 1_000_000_000;
-        let _ = filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(mtime, 0));
+        let _ = crate::mtime::set_mtime_unix(&path, mtime);
 
         // Flip to Stub + drop from the Down queue, atomically, against the
         // record AS IT IS NOW (not the scanned clone). The remote head is
@@ -2301,7 +2301,7 @@ pub async fn fetch_stub_thumbs_with(
             Err(e) if e.is_no_such_key() => {
                 // Remember the miss; keep whatever did land.
                 let _ = std::fs::write(&marker, b"");
-                let _ = filetime::set_file_mtime(&marker, filetime::FileTime::now());
+                let _ = crate::mtime::set_mtime(&marker, std::time::SystemTime::now());
                 return Ok(ThumbFetch::NotPublished);
             }
             Err(e) => return Err(e.into()),
@@ -2768,11 +2768,8 @@ async fn finalize_install(
             .map_err(|e| io_err(parent, e))?;
         dir.sync_all().await.map_err(|e| io_err(parent, e))?;
     }
-    filetime::set_file_mtime(
-        final_path,
-        filetime::FileTime::from_unix_time(expected.mtime_unix, 0),
-    )
-    .map_err(|e| io_err(final_path, e))?;
+    crate::mtime::set_mtime_unix(final_path, expected.mtime_unix)
+        .map_err(|e| io_err(final_path, e))?;
     let terminal = if kind == Kind::Original {
         ItemState::Hydrated
     } else {

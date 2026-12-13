@@ -88,13 +88,16 @@ pub fn save_metadata_and_update_thumbnail(
             crate::metadata::sidecar::fill_missing_exif(metadata, &source_path);
             had_ai_work = crate::ai::jobs::needs_generation(&metadata.adjustments, &source_path);
             let mut final_adjustments = adjustments;
+            let dropped =
+                crate::video::ai_maps::drop_clip_maps(&mut final_adjustments, &source_path);
             if let Some(source_id) = &source_id {
                 stripped_ai_results = crate::ai::jobs::reconcile_ai_results(
                     &mut final_adjustments,
                     &metadata.adjustments,
                     source_id,
                     true,
-                );
+                ) || (dropped
+                    && crate::ai::jobs::has_ai_results(&final_adjustments));
             }
             metadata.adjustments = final_adjustments;
         })
@@ -116,7 +119,7 @@ pub fn save_metadata_and_update_thumbnail(
 
     let loaded_image_lock = state.original_image.lock().unwrap();
     let preloaded_image_option = if let Some(loaded_image) = loaded_image_lock.as_ref() {
-        if loaded_image.path == path {
+        if loaded_image.path == path && !crate::decode::formats::is_video_file(&source_path) {
             Some(loaded_image.image.clone())
         } else {
             None
@@ -202,6 +205,7 @@ pub async fn apply_adjustments_to_paths(
             }
 
             let mut pasted = adjustments.clone();
+            crate::video::ai_maps::drop_clip_maps(&mut pasted, source_path);
             let source_id = regenerates_ai
                 .then(|| crate::ai::jobs::source_id(source_path))
                 .flatten();
@@ -326,7 +330,11 @@ const RAM_PER_BATCH_DECODE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub fn run_batch_workers<T: Send>(items: impl Iterator<Item = T> + Send, work: impl Fn(T) + Sync) {
     static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let workers = *WORKERS.get_or_init(|| {
-        let mut sys = sysinfo::System::new();
+        let mut sys = match sysinfo::System::new() {
+            Ok(sys) => sys,
+            Err(_) => sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing())
+                .expect("sysinfo must support this platform"),
+        };
         sys.refresh_memory();
         let ram_limit = (sys.total_memory() / RAM_PER_BATCH_DECODE_BYTES).max(1) as usize;
         rayon::current_num_threads().min(ram_limit).max(1)
@@ -457,7 +465,9 @@ async fn update_sidecars_from_images(
                 path,
                 &thumb_cache_dir,
                 gpu_context.as_ref(),
-                loaded_image.as_ref(),
+                loaded_image
+                    .as_ref()
+                    .filter(|_| !crate::decode::formats::is_video_file(path)),
                 true,
                 &app_handle,
                 &settings,

@@ -15,13 +15,6 @@ export const QuickCullInvokes = {
 
 export type PreviewLevel = 'local' | 'full';
 
-/** Exact target values for one image (not a delta). Keep, archive and undo are all this shape. */
-export interface CullEntry {
-  path: string;
-  rating: number;
-  flag: ImageFlag | null;
-}
-
 export interface CullSnapshot {
   rating: number;
   flag: ImageFlag | null;
@@ -30,7 +23,7 @@ export interface CullSnapshot {
 export type CullDecision = 'keep' | 'archive' | 'skip';
 
 /** Keep never downgrades: 4/5 stars stay, anything lower becomes 3. Keep clears Reject. */
-export const KEEP_MIN_RATING = 3;
+const KEEP_MIN_RATING = 3;
 
 export const targetFor = (decision: CullDecision, before: CullSnapshot): CullSnapshot => {
   switch (decision) {

@@ -5,9 +5,14 @@ use crate::library::file_ops::write_file_atomic;
 use crate::library::preset_converter;
 use crate::library::sidecars::parse_virtual_path;
 use crate::masks::generation::{
-    MaskDefinition, generate_mask_bitmap, get_cached_or_generate_masks,
+    MaskContent, MaskDefinition, generate_mask_bitmap, get_cached_or_generate_masks,
 };
-use crate::render::cache_utils::calculate_patch_hash;
+use crate::masks::source::MaskBase;
+#[cfg(target_os = "android")]
+use crate::platform::android::{
+    is_android_content_uri, read_android_content_uri, resolve_android_content_uri_name,
+};
+use crate::render::cache_utils::calculate_base_hash;
 use crate::render::geometry::Crop;
 use crate::render::gpu::context::get_or_init_gpu_context;
 use crate::render::gpu::output::process_and_get_dynamic_image;
@@ -80,6 +85,8 @@ pub async fn generate_preset_preview(
             }
         }
 
+        crate::masks::anchor::resolve_loaded(&mut js_adjustments, &loaded_image, None);
+
         const PRESET_PREVIEW_DIM: u32 = 400;
 
         let preview = prepare_preview_source(
@@ -88,6 +95,7 @@ pub async fn generate_preset_preview(
             &loaded_image,
             &js_adjustments,
             PRESET_PREVIEW_DIM,
+            None,
         )?;
         let source = preview.render_source(&js_adjustments);
         let (scale_for_gpu, unscaled_crop_offset) = (preview.scale, preview.unscaled_crop_offset);
@@ -102,6 +110,7 @@ pub async fn generate_preset_preview(
             unscaled_crop_offset.0 * scale_for_gpu,
             unscaled_crop_offset.1 * scale_for_gpu,
         );
+        let source = source.retouched(scale_for_gpu, scaled_crop_offset, is_raw);
 
         let mask_bitmaps = get_cached_or_generate_masks(
             &state,
@@ -112,6 +121,7 @@ pub async fn generate_preset_preview(
             scale_for_gpu,
             scaled_crop_offset,
             &js_adjustments,
+            None,
         )
         .bitmaps;
 
@@ -135,8 +145,7 @@ pub async fn generate_preset_preview(
                 roi: None,
                 hsl_probe: false,
                 motion_blur: crate::effects::motion_blur::MotionBlurs::new(
-                    &loaded_image.path,
-                    &js_adjustments,
+                    &source,
                     (img_w, img_h),
                     scaled_crop_offset,
                     loaded_image.image.width().max(loaded_image.image.height()) as f32
@@ -263,6 +272,12 @@ pub async fn generate_all_community_previews(
                 base_thumbnails.iter()
             {
                 let mut scaled_adjustments = js_adjustments.clone();
+                crate::masks::anchor::resolve_anchors(
+                    &mut scaled_adjustments,
+                    None,
+                    image_path,
+                    crate::masks::anchor::original_dims(base_image, *base_scale),
+                );
                 if let Some(crop_val) = scaled_adjustments.get_mut("crop")
                     && let Ok(c) = serde_json::from_value::<Crop>(crop_val.clone())
                 {
@@ -277,12 +292,13 @@ pub async fn generate_all_community_previews(
 
                 let converted = crate::adjustments::negative_conversion::apply_negative_conversion(
                     Cow::Borrowed(base_image),
+                    *is_raw,
                     &scaled_adjustments,
                 );
                 let source_id = {
                     let mut hasher = DefaultHasher::new();
                     sample_id.hash(&mut hasher);
-                    calculate_patch_hash(&scaled_adjustments).hash(&mut hasher);
+                    calculate_base_hash(&scaled_adjustments).hash(&mut hasher);
                     hasher.finish()
                 };
                 let source =
@@ -302,7 +318,23 @@ pub async fn generate_all_community_previews(
                     unscaled_crop_offset.0 * base_scale,
                     unscaled_crop_offset.1 * base_scale,
                 );
+                let source = source.retouched(*base_scale, actual_scaled_crop_offset, *is_raw);
 
+                let mask_source = mask_definitions
+                    .iter()
+                    .any(MaskDefinition::requires_warped_image)
+                    .then(|| {
+                        MaskBase {
+                            image: &converted,
+                            units: *base_scale,
+                            is_raw: *is_raw,
+                        }
+                        .source(
+                            image_path,
+                            &scaled_adjustments,
+                            *base_scale,
+                        )
+                    });
                 let mask_bitmaps: Vec<ImageBuffer<Luma<u8>, Vec<u8>>> = mask_definitions
                     .iter()
                     .filter_map(|def| {
@@ -312,7 +344,7 @@ pub async fn generate_all_community_previews(
                             img_h,
                             *base_scale,
                             actual_scaled_crop_offset,
-                            None,
+                            MaskContent::of(&scaled_adjustments, mask_source.as_ref()),
                         )
                     })
                     .collect();
@@ -338,8 +370,7 @@ pub async fn generate_all_community_previews(
                             roi: None,
                             hsl_probe: false,
                             motion_blur: crate::effects::motion_blur::MotionBlurs::new(
-                                image_path,
-                                &scaled_adjustments,
+                                &source,
                                 (img_w, img_h),
                                 actual_scaled_crop_offset,
                                 base_image.width().max(base_image.height()) as f32,
@@ -507,6 +538,14 @@ pub fn save_presets(presets: Vec<PresetItem>, app_handle: AppHandle) -> Result<(
 }
 
 fn preset_file_display_name(file_path: &str) -> String {
+    #[cfg(target_os = "android")]
+    {
+        if is_android_content_uri(file_path) {
+            return resolve_android_content_uri_name(file_path)
+                .unwrap_or_else(|_| file_path.to_string());
+        }
+    }
+
     Path::new(file_path)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -523,20 +562,37 @@ fn collect_top_level_preset_names(items: &[PresetItem]) -> HashSet<String> {
         .collect()
 }
 
+fn read_preset_file_to_string(file_path: &str) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        if is_android_content_uri(file_path) {
+            let bytes = read_android_content_uri(file_path)?;
+            return String::from_utf8(bytes)
+                .map_err(|e| format!("Preset file is not valid UTF-8: {}", e));
+        }
+    }
+
+    fs::read_to_string(file_path).map_err(|e| e.to_string())
+}
+
 fn parse_preset_file(file_path: &str) -> Result<Vec<PresetItem>, String> {
-    let lower_path = file_path.to_lowercase();
-    let is_legacy = lower_path.ends_with(".xmp") || lower_path.ends_with(".lrtemplate");
+    let lower_path = preset_file_display_name(file_path).to_lowercase();
+    let content = read_preset_file_to_string(file_path)
+        .map_err(|e| format!("Failed to read preset file: {}", e))?;
+
+    let is_legacy = if lower_path.ends_with(".xmp") || lower_path.ends_with(".lrtemplate") {
+        true
+    } else if lower_path.ends_with(".rrpreset") {
+        false
+    } else {
+        !content.trim_start().starts_with('{')
+    };
 
     if !is_legacy {
-        let content = fs::read_to_string(file_path)
-            .map_err(|e| format!("Failed to read preset file: {}", e))?;
         let preset_file: PresetFile = serde_json::from_str(&content)
             .map_err(|e| format!("Failed to parse preset file: {}", e))?;
         return Ok(preset_file.presets);
     }
-
-    let content = fs::read_to_string(file_path)
-        .map_err(|e| format!("Failed to read legacy preset file: {}", e))?;
 
     let xmp_content = if lower_path.ends_with(".lrtemplate") {
         if let Some(caps) = regex!(r#"(?s)s.xmp = "(.*)""#).captures(&content) {

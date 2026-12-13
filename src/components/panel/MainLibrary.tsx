@@ -6,6 +6,7 @@ import {
   Folder,
   FolderInput,
   Home,
+  Images,
   Loader2,
   RefreshCw,
   Settings,
@@ -38,12 +39,14 @@ import { TextColors, TextVariants, TextWeights } from '../../types/typography';
 import { useLibraryStore } from '../../store/useLibraryStore';
 import { Job, useProcessStore } from '../../store/useProcessStore';
 import { useUIStore } from '../../store/useUIStore';
+import { useShortcut } from '../../hooks/useShortcuts';
 import SettingsPanel from './SettingsPanel';
 
 import LibraryGrid from './library/LibraryGrid';
 import SyncStatusBadge from './sync/SyncStatusBadge';
 import QuickCullButton from '../quickcull/QuickCullButton';
-import { JobsMenu, SearchInput, ViewOptionsDropdown } from './library/LibraryHeader';
+import { JobsMenu } from './library/JobsMenu';
+import { SearchInput, ViewOptionsDropdown } from './library/LibraryHeader';
 
 interface MainLibraryProps {
   activePath: string | null;
@@ -158,8 +161,22 @@ function ThumbnailProgressCount() {
   );
 }
 
+const compareVersions = (v1: string, v2: string) => {
+  const parts1 = v1.split('.').map(Number);
+  const parts2 = v2.split('.').map(Number);
+  const len = Math.max(parts1.length, parts2.length);
+  for (let i = 0; i < len; i++) {
+    const p1 = parts1[i] || 0;
+    const p2 = parts2[i] || 0;
+    if (p1 < p2) return -1;
+    if (p1 > p2) return 1;
+  }
+  return 0;
+};
+
 export default function MainLibrary(props: MainLibraryProps) {
   const { t } = useTranslation();
+  const settingsShortcut = useShortcut('open_settings');
   const setUI = useUIStore((state) => state.setUI);
   const [appVersion, setAppVersion] = useState('');
   const [isUpdateAvailable, setIsUpdateAvailable] = useState(false);
@@ -183,6 +200,8 @@ export default function MainLibrary(props: MainLibraryProps) {
 
   const searchCriteria = useLibraryStore((state) => state.searchCriteria);
   const setLibrary = useLibraryStore((state) => state.setLibrary);
+  const hasUnfilteredImages = useLibraryStore((state) => state.imageList.length > 0);
+  const isAlbumOpen = useLibraryStore((state) => state.activeAlbumId !== null);
 
   const translatedRatingFilterOptions = useMemo(
     () => [
@@ -276,24 +295,20 @@ export default function MainLibrary(props: MainLibraryProps) {
   }, [isBusyDelayed]);
 
   useEffect(() => {
-    const compareVersions = (v1: string, v2: string) => {
-      const parts1 = v1.split('.').map(Number);
-      const parts2 = v2.split('.').map(Number);
-      const len = Math.max(parts1.length, parts2.length);
-      for (let i = 0; i < len; i++) {
-        const p1 = parts1[i] || 0;
-        const p2 = parts2[i] || 0;
-        if (p1 < p2) return -1;
-        if (p1 > p2) return 1;
-      }
-      return 0;
-    };
+    getVersion()
+      .then(setAppVersion)
+      .catch((error) => console.error('Failed to read app version:', error));
+  }, []);
 
+  const settingsLoaded = !!props.appSettings;
+  const checkForUpdates = props.appSettings?.checkForUpdates ?? true;
+
+  useEffect(() => {
+    if (!appVersion || !settingsLoaded || !checkForUpdates) return;
+
+    let cancelled = false;
     const checkVersion = async () => {
       try {
-        const currentVersion = await getVersion();
-        setAppVersion(currentVersion);
-
         const response = await fetch('https://api.github.com/repos/CyberTimon/RapidRAW/releases/latest');
         if (!response.ok) {
           console.error('Failed to fetch latest release info from GitHub.');
@@ -301,21 +316,23 @@ export default function MainLibrary(props: MainLibraryProps) {
         }
         const data = await response.json();
         const latestTag = data.tag_name;
-        if (!latestTag) return;
+        if (!latestTag || cancelled) return;
 
         const latestVersionStr = latestTag.startsWith('v') ? latestTag.substring(1) : latestTag;
         setLatestVersion(latestVersionStr);
-
-        if (compareVersions(currentVersion, latestVersionStr) < 0) {
-          setIsUpdateAvailable(true);
-        }
+        setIsUpdateAvailable(compareVersions(appVersion, latestVersionStr) < 0);
       } catch (error) {
         console.error('Error checking for updates:', error);
       }
     };
 
     checkVersion();
-  }, []);
+    return () => {
+      cancelled = true;
+      setLatestVersion('');
+      setIsUpdateAvailable(false);
+    };
+  }, [appVersion, settingsLoaded, checkForUpdates]);
 
   if (!props.rootPaths || props.rootPaths.length === 0) {
     if (!props.appSettings) {
@@ -418,6 +435,7 @@ export default function MainLibrary(props: MainLibraryProps) {
                           onClick={() => setUI({ isSettingsOpen: true })}
                           size="lg"
                           data-tooltip={t('settings.general.title')}
+                          {...settingsShortcut}
                           variant="ghost"
                         >
                           <Settings size={20} />
@@ -453,13 +471,15 @@ export default function MainLibrary(props: MainLibraryProps) {
                             }`}
                             onClick={() => {
                               if (isUpdateAvailable) {
-                                open('https://github.com/CyberTimon/RapidRAW/releases/latest');
+                                open('https://www.getrapidraw.com/download');
                               }
                             }}
                             data-tooltip={
                               isUpdateAvailable
                                 ? t('library.splash.downloadVersion', { version: latestVersion })
-                                : t('library.splash.latestVersion')
+                                : latestVersion
+                                  ? t('library.splash.latestVersion')
+                                  : undefined
                             }
                           >
                             <span className={isUpdateAvailable ? 'group-hover:hidden' : ''}>
@@ -671,6 +691,8 @@ export default function MainLibrary(props: MainLibraryProps) {
           </Text>
           <Text className="mt-2">{t('library.status.moment')}</Text>
         </div>
+      ) : props.isLoading ? (
+        <div className="flex-1" onContextMenu={props.onEmptyAreaContextMenu} />
       ) : searchCriteria.tags.length > 0 || searchCriteria.text ? (
         <div
           className="flex-1 flex flex-col items-center justify-center text-text-secondary text-center"
@@ -687,8 +709,18 @@ export default function MainLibrary(props: MainLibraryProps) {
         </div>
       ) : (
         <div className="flex-1 flex flex-col items-center justify-center" onContextMenu={props.onEmptyAreaContextMenu}>
-          <SlidersHorizontal className="h-12 w-12 mb-4 text-text-secondary" />
-          <Text>{t('library.filters.noMatch')}</Text>
+          {hasUnfilteredImages ? (
+            <SlidersHorizontal className="h-12 w-12 mb-4 text-text-secondary" />
+          ) : (
+            <Images className="h-12 w-12 mb-4 text-text-secondary" />
+          )}
+          <Text>
+            {hasUnfilteredImages
+              ? t('library.filters.noMatch')
+              : isAlbumOpen
+                ? t('library.grid.emptyAlbum')
+                : t('library.grid.emptyFolder')}
+          </Text>
         </div>
       )}
       {props.isAndroid && (

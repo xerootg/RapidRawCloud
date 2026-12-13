@@ -72,14 +72,37 @@ pub fn earlier_mtime(local_mtime_unix_ns: i64, candidate: Option<i64>) -> Option
 /// Best-effort: the record is the source of truth and a failed stamp only
 /// leaves the grid sorting by the old date. A missing file is silent (the
 /// worker has no library tree under its state dir).
+/// Sets `path`'s mtime to `secs` since the Unix epoch (negative = before it)
+/// through std's `FileTimes`. Replaces the `filetime` crate, which the host
+/// app dropped at the upstream merge 2026-12-12 and whose newer releases
+/// deprecate the calls this crate used.
+pub fn set_mtime_unix(path: &Path, secs: i64) -> std::io::Result<()> {
+    let delta = std::time::Duration::from_secs(secs.unsigned_abs());
+    let when = if secs >= 0 {
+        std::time::UNIX_EPOCH + delta
+    } else {
+        std::time::UNIX_EPOCH - delta
+    };
+    set_mtime(path, when)
+}
+
+/// Sets `path`'s mtime through `File::set_times` (stable since 1.75; the
+/// free `std::fs::set_times` needs 1.99, above this crate's `rust-version`
+/// and the worker image's toolchain). The handle is opened for writing
+/// without truncation because Windows needs write-attribute access.
+pub fn set_mtime(path: &Path, when: std::time::SystemTime) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_times(std::fs::FileTimes::new().set_modified(when))
+}
+
 pub fn restamp_local_file(sync_root: &Path, item: &RelKey, state: ItemState, mtime_unix: i64) {
     if !matches!(state, ItemState::Stub | ItemState::Hydrated) {
         return;
     }
     let path = crate::keys::local_path(item, sync_root);
-    if let Err(e) =
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(mtime_unix, 0))
-    {
+    if let Err(e) = set_mtime_unix(&path, mtime_unix) {
         if e.kind() != std::io::ErrorKind::NotFound {
             log::warn!("restamp mtime of {}: {e}", path.display());
         }
