@@ -25,10 +25,11 @@ import {
   RefreshCw,
   Menu,
   Clapperboard,
+  X,
 } from 'lucide-react';
 import clsx from 'clsx';
 import { motion, AnimatePresence, LayoutGroup } from 'framer-motion';
-import { memo, useState, useMemo, useEffect, useRef, type ReactNode } from 'react';
+import { memo, useState, useMemo, useEffect, useRef, useId, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { useDroppable } from '@dnd-kit/core';
@@ -71,6 +72,7 @@ interface FolderTreeProps {
   onOpenFolder(): void;
   onNavBack(): void;
   onNavForward(): void;
+  onClose?: () => void;
   style: any;
   isInstantTransition: boolean;
 }
@@ -547,11 +549,13 @@ function AlbumTreeNode({
 }
 
 function ProjectRow({
+  instanceId,
   path,
   name,
   isActive,
   isLayoutDragging,
 }: {
+  instanceId: string;
   path: string;
   name: string;
   isActive: boolean;
@@ -559,7 +563,7 @@ function ProjectRow({
 }) {
   const { showContextMenu } = useContextMenu();
   const { setNodeRef, isOver, active } = useDroppable({
-    id: `project-${path}`,
+    id: `project-${instanceId}-${path}`,
     data: { type: 'video-project', path },
     disabled: isLayoutDragging,
   });
@@ -796,10 +800,12 @@ function FolderTree({
   onOpenFolder,
   onNavBack,
   onNavForward,
+  onClose,
   style,
   isInstantTransition,
 }: FolderTreeProps) {
   const { t } = useTranslation();
+  const layoutGroupId = useId();
   const { appSettings, handleSettingsChange } = useSettingsStore(
     useShallow((state) => ({
       appSettings: state.appSettings,
@@ -1021,6 +1027,16 @@ function FolderTree({
         >
           <ArrowRight size={16} />
         </button>
+        {onClose && (
+          <button
+            className="p-1.5 rounded-full hover:bg-surface transition-colors text-text-secondary hover:text-text-primary"
+            onClick={onClose}
+            data-tooltip={t('library.header.cancel')}
+            aria-label={t('library.header.cancel')}
+          >
+            <X size={16} />
+          </button>
+        )}
       </PanelHeader>
       <div className="p-2 flex flex-col flex-1 min-h-0">
         <div className="pt-1 pb-2 flex items-center gap-1">
@@ -1042,7 +1058,7 @@ function FolderTree({
           />
         </div>
 
-        <LayoutGroup id="folder-tree">
+        <LayoutGroup id={`folder-tree-${layoutGroupId}`}>
           <div className="flex-1 overflow-y-auto" onContextMenu={handleEmptyAreaContextMenu}>
             {hasVisiblePinnedTrees && (
               <>
@@ -1083,7 +1099,7 @@ function FolderTree({
                               }}
                             >
                               <TreeNode
-                                sectionId="pinned"
+                                sectionId={`${layoutGroupId}-pinned`}
                                 expandedFolders={effectiveExpandedFolders}
                                 isExpanded={effectiveExpandedFolders.has(pinnedTree.path)}
                                 node={pinnedTree}
@@ -1149,7 +1165,7 @@ function FolderTree({
                               layout="position"
                             >
                               <AlbumTreeNode
-                                sectionId="albums"
+                                sectionId={`${layoutGroupId}-albums`}
                                 item={item}
                                 expandedGroups={effectiveExpandedAlbumGroups}
                                 onToggle={toggleAlbumGroup}
@@ -1212,6 +1228,7 @@ function FolderTree({
                               layout="position"
                             >
                               <ProjectRow
+                                instanceId={layoutGroupId}
                                 path={project.path}
                                 name={project.name}
                                 isActive={project.path === openProjectPath}
@@ -1287,7 +1304,7 @@ function FolderTree({
                               }}
                             >
                               <TreeNode
-                                sectionId="current"
+                                sectionId={`${layoutGroupId}-current`}
                                 expandedFolders={effectiveExpandedFolders}
                                 isExpanded={effectiveExpandedFolders.has(tree.path)}
                                 node={tree}

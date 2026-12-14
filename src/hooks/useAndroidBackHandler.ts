@@ -10,7 +10,8 @@ export function useAndroidBackHandler() {
     (window as any).__handleAndroidBack = () => {
       if (closeTopModal()) return;
 
-      window.dispatchEvent(
+      const target = document.activeElement instanceof HTMLElement ? document.activeElement : document;
+      target.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }),
       );
     };

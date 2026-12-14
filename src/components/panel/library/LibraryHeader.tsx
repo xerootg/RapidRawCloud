@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Search, Loader2, X, SlidersHorizontal, HelpCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -26,7 +26,7 @@ import Switch from '../../ui/Switch';
 import Dropdown from '../../ui/Dropdown';
 import SegmentedControl from '../../ui/SegmentedControl';
 import { useSettingsStore } from '../../../store/useSettingsStore';
-import { useUIStore } from '../../../store/useUIStore';
+import { useModalGate, useUIStore } from '../../../store/useUIStore';
 import { ADVANCED_QUERY_REGEX } from '../../../hooks/useSortedLibrary';
 import FolderSectionsToggle from './FolderSectionsToggle';
 import { useShortcut } from '../../../hooks/useShortcuts';
@@ -42,15 +42,18 @@ function DropdownMenu({ buttonContent, buttonTitle, children, contentClassName =
   const [isOpen, setOpen] = useState(false);
   const dropdownRef = useRef<any>(null);
 
+  useModalGate(isOpen, () => setOpen(false));
+
   useEffect(() => {
     if (!isOpen) return;
     const handleClickOutside = (event: any) => {
+      if (event.target?.closest?.('[data-dropdown-menu]')) return;
       if (dropdownRef.current && !dropdownRef.current.contains(event.target)) {
         setOpen(false);
       }
     };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('pointerdown', handleClickOutside);
+    return () => document.removeEventListener('pointerdown', handleClickOutside);
   }, [isOpen]);
 
   return (
@@ -58,7 +61,7 @@ function DropdownMenu({ buttonContent, buttonTitle, children, contentClassName =
       <Button
         aria-expanded={isOpen}
         aria-haspopup="true"
-        className="h-12 w-12 bg-surface text-text-primary shadow-none p-0 flex items-center justify-center"
+        className="h-9 w-9 sm:h-12 sm:w-12 bg-surface text-text-primary shadow-none px-0 py-0 flex items-center justify-center"
         onClick={() => setOpen(!isOpen)}
         data-tooltip={buttonTitle}
       >
@@ -99,7 +102,15 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
   const contentRef = useRef<HTMLDivElement>(null);
   const { tags, text, mode } = searchCriteria;
   const searchFocusRequest = useUIStore((state) => state.searchFocusRequest);
+  const activeView = useUIStore((state) => state.activeView);
   const lastSearchFocusRequest = useRef(searchFocusRequest);
+  const [viewportWidth, setViewportWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1024));
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const [contentWidth, setContentWidth] = useState(0);
 
@@ -120,11 +131,12 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
     function handleClickOutside(event: any) {
       if (containerRef.current && !containerRef.current.contains(event.target) && tags.length === 0 && !text) {
         setIsSearchActive(false);
+        inputRef.current?.blur();
       }
     }
-    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('pointerdown', handleClickOutside);
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('pointerdown', handleClickOutside);
     };
   }, [tags, text]);
 
@@ -144,7 +156,16 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if ((e.key === ',' || e.key === 'Enter') && text.trim()) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!text && tags.length === 0) {
+        setIsSearchActive(false);
+        inputRef.current?.blur();
+      } else {
+        clearSearch();
+      }
+    } else if ((e.key === ',' || e.key === 'Enter') && text.trim()) {
       e.preventDefault();
       setSearchCriteria((prev) => ({
         ...prev,
@@ -169,11 +190,27 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
     }));
   };
 
-  const clearSearch = () => {
+  const clearSearch = useCallback(() => {
     setSearchCriteria({ tags: [], text: '', mode: 'OR' });
     setIsSearchActive(false);
     inputRef.current?.blur();
-  };
+  }, [setSearchCriteria]);
+
+  const isActive = isSearchActive || tags.length > 0 || !!text;
+
+  useEffect(() => {
+    if (!isActive || activeView !== 'library') return;
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      if ((event.key !== 'Escape' && event.code !== 'Escape') || event.defaultPrevented) return;
+      const ui = useUIStore.getState();
+      if (ui.openModals > 0 || ui.isSettingsOpen) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearSearch();
+    };
+    document.addEventListener('keydown', onDocumentKeyDown);
+    return () => document.removeEventListener('keydown', onDocumentKeyDown);
+  }, [isActive, activeView, clearSearch]);
 
   const toggleMode = () => {
     setSearchCriteria((prev) => ({
@@ -181,8 +218,6 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
       mode: prev.mode === 'AND' ? 'OR' : 'AND',
     }));
   };
-
-  const isActive = isSearchActive || tags.length > 0 || !!text;
   const placeholderText =
     isIndexing && indexingProgress.total > 0
       ? t('library.header.search.indexingProgress', {
@@ -195,22 +230,27 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
           ? t('library.header.search.addFilterOrSearch')
           : t('library.header.search.searchOrQuery');
 
-  const INACTIVE_WIDTH = 48;
-  const PADDING_AND_ICONS_WIDTH = 100;
-  const MAX_WIDTH = 680;
+  const effectiveViewportWidth = viewportWidth || (typeof window !== 'undefined' ? window.innerWidth : 1024);
+  const isCompactSearch = effectiveViewportWidth < 640;
+  const INACTIVE_WIDTH = isCompactSearch ? 36 : 48;
+  const PADDING_AND_ICONS_WIDTH = 96;
+  const maxAllowedWidth = Math.min(680, Math.max(200, effectiveViewportWidth - (isCompactSearch ? 44 : 330)));
 
-  const calculatedWidth = Math.min(MAX_WIDTH, contentWidth + PADDING_AND_ICONS_WIDTH);
+  const calculatedWidth = isCompactSearch
+    ? maxAllowedWidth
+    : Math.min(maxAllowedWidth, Math.max(240, contentWidth + PADDING_AND_ICONS_WIDTH));
 
   return (
     <motion.div
+      ref={containerRef}
       animate={{ width: isActive ? calculatedWidth : INACTIVE_WIDTH }}
-      className="relative flex items-center bg-surface rounded-md h-12 overflow-hidden"
+      className="relative flex items-center bg-surface rounded-md h-9 sm:h-12 max-w-full overflow-hidden"
       initial={false}
       transition={{ type: 'spring', stiffness: 400, damping: 35 }}
       onClick={() => inputRef.current?.focus()}
     >
       <button
-        className="h-12 w-12 flex items-center justify-center text-text-primary z-10 shrink-0 bg-surface outline-hidden"
+        className="h-9 w-9 sm:h-12 sm:w-12 flex items-center justify-center text-text-primary z-10 shrink-0 bg-surface outline-hidden"
         onClick={(e) => {
           e.stopPropagation();
           if (!isActive) setIsSearchActive(true);
@@ -222,10 +262,10 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
         <Search className="w-4 h-4" />
       </button>
       <div
-        className="flex-1 min-w-0 h-full overflow-hidden flex items-center pl-1"
+        className="flex-1 min-w-0 h-full overflow-x-auto flex items-center pl-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         style={{ opacity: isActive ? 1 : 0, pointerEvents: isActive ? 'auto' : 'none', transition: 'opacity 0.2s' }}
       >
-        <div ref={contentRef} className="flex items-center gap-2 h-full flex-nowrap min-w-[250px] pr-2">
+        <div ref={contentRef} className="flex items-center gap-2 h-full flex-nowrap min-w-[120px] pr-2">
           {tags.map((tag) => {
             const match = tag.match(ADVANCED_QUERY_REGEX);
             const isQuery = !!match;
@@ -261,11 +301,9 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
             );
           })}
           <input
-            className="grow w-full h-full bg-transparent text-text-primary placeholder-text-secondary border-none focus:outline-hidden min-w-[150px]"
+            className="grow w-full h-full bg-transparent text-text-primary placeholder-text-secondary border-none focus:outline-hidden min-w-[100px]"
             disabled={isIndexing}
-            onBlur={() => {
-              if (tags.length === 0 && !text) setIsSearchActive(false);
-            }}
+            onBlur={() => setIsSearchActive(false)}
             onChange={handleInputChange}
             onFocus={() => setIsSearchActive(true)}
             onKeyDown={handleKeyDown}
@@ -298,10 +336,13 @@ export function SearchInput({ indexingProgress, isIndexing }: any) {
         >
           <HelpCircle size={16} />
         </div>
-        {(tags.length > 0 || text) && !isIndexing && (
+        {isActive && !isIndexing && (
           <button
             onMouseDown={(e) => e.preventDefault()}
-            onClick={clearSearch}
+            onClick={(e) => {
+              e.stopPropagation();
+              clearSearch();
+            }}
             className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-primary shrink-0 outline-hidden"
             data-tooltip={t('library.header.search.tooltipClearSearch')}
           >
@@ -409,7 +450,7 @@ export function ViewOptionsDropdown({
     <DropdownMenu
       buttonContent={
         <>
-          <SlidersHorizontal className="w-8 h-8" />
+          <SlidersHorizontal className="w-5 h-5 shrink-0" />
           {isFilterActive && <div className="absolute top-1 right-1 bg-accent rounded-full w-2.5 h-2.5" />}
         </>
       }

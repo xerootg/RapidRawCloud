@@ -42,6 +42,7 @@ interface LibraryViewProps {
   handleCopyAdjustments: () => void;
   handlePasteAdjustments: () => void;
   handleResetAdjustments: () => void;
+  onOpenFolderDrawer?: () => void;
   requestThumbnails: any;
 }
 
@@ -71,6 +72,7 @@ export default function LibraryView({
   handleCopyAdjustments,
   handlePasteAdjustments,
   handleResetAdjustments,
+  onOpenFolderDrawer,
   requestThumbnails,
 }: LibraryViewProps) {
   const { activeView, setUI } = useUIStore(
@@ -174,6 +176,7 @@ export default function LibraryView({
             thumbnailAspectRatio={thumbnailAspectRatio}
             thumbnailSize={thumbnailSize}
             onNavigateToCommunity={handleNavigateToCommunity}
+            onOpenFolderDrawer={onOpenFolderDrawer}
           />
         )}
         {rootPaths && rootPaths.length > 0 && (

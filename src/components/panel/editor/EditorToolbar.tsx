@@ -407,7 +407,7 @@ const EditorToolbar = memo(
           inProject ? '@container flex items-center' : 'flex items-center justify-between',
         )}
       >
-        <div className={clsx('flex items-center gap-2 shrink-0 z-40', inProject && 'flex-1 basis-0 min-w-max')}>
+        <div className={clsx('flex items-center gap-2 shrink-0 z-50', inProject && 'flex-1 basis-0 min-w-max')}>
           <button
             className="bg-surface text-text-primary p-2 rounded-full hover:bg-card-active transition-colors shrink-0"
             onClick={onBackToLibrary}
@@ -452,16 +452,18 @@ const EditorToolbar = memo(
               'bg-surface flex flex-col items-center overflow-hidden transition-all duration-200 ease-out pt-2',
               inProject ? 'w-max' : 'w-auto',
               isExpanded
-                ? 'h-18 px-8 rounded-2xl absolute min-w-85 whitespace-nowrap shadow-2xl shadow-black/50'
-                : 'h-9 px-4 rounded-[18px] absolute min-w-0 max-w-full shadow-none',
+                ? 'h-18 px-6 sm:px-8 rounded-2xl absolute min-w-0 sm:min-w-85 max-w-[calc(100vw-1.5rem)] whitespace-nowrap shadow-2xl shadow-black/50'
+                : 'h-9 px-3 sm:px-4 rounded-[18px] absolute min-w-0 max-w-full shadow-none',
             )}
-            onMouseEnter={() => setIsInfoHovered(true)}
-            onMouseLeave={() => setIsInfoHovered(false)}
+            onPointerEnter={(e) => {
+              if (e.pointerType === 'mouse') setIsInfoHovered(true);
+            }}
+            onPointerLeave={() => setIsInfoHovered(false)}
             style={{
               top: '6px',
               transform: 'translateX(-50%)',
               left: '50%',
-              zIndex: isExpanded ? 50 : 0,
+              zIndex: isExpanded ? 45 : 0,
             }}
           >
             {titleRow}
@@ -524,7 +526,10 @@ const EditorToolbar = memo(
         </div>
 
         <div
-          className={clsx('flex items-center justify-end gap-2 shrink-0 z-40', inProject && 'flex-1 basis-0 min-w-max')}
+          className={clsx(
+            'flex items-center justify-end gap-1.5 sm:gap-2 shrink-0 z-50',
+            inProject && 'flex-1 basis-0 min-w-max',
+          )}
         >
           {inVideo && <JobsMenu compact />}
           {inProject && !isAndroid && (

@@ -20,6 +20,7 @@ import clsx from 'clsx';
 
 import TitleBar from './window/TitleBar';
 import FolderTree from './components/panel/right/FolderTree';
+import FolderDrawer from './components/panel/library/FolderDrawer';
 import SettingsPanel from './components/panel/SettingsPanel';
 import SyncConflictToast from './components/panel/sync/SyncConflictToast';
 import QuickCullOverlay from './components/quickcull/QuickCullOverlay';
@@ -833,13 +834,18 @@ function App() {
   );
 
   const handleTreeSelectAlbum = useCallback(
-    (id: string, name: string, images: string[], skipHistory?: boolean) =>
-      handleSelectAlbum(id, name, images, false, skipHistory),
+    (id: string, name: string, images: string[], skipHistory?: boolean) => {
+      setIsFolderDrawerOpen(false);
+      return handleSelectAlbum(id, name, images, false, skipHistory);
+    },
     [handleSelectAlbum],
   );
 
   const handleTreeFolderSelect = useCallback(
-    (path: string, skipHistory?: boolean) => handleSelectSubfolder(path, false, undefined, true, false, skipHistory),
+    (path: string, skipHistory?: boolean) => {
+      setIsFolderDrawerOpen(false);
+      return handleSelectSubfolder(path, false, undefined, true, false, skipHistory);
+    },
     [handleSelectSubfolder],
   );
 
@@ -983,6 +989,14 @@ function App() {
   const hasMainContent = hasRoots || (activeView === 'editor' && !!selectedImage);
 
   const shouldHideFolderTree = useCompactPanels || useWidePanels;
+  const [isFolderDrawerOpen, setIsFolderDrawerOpen] = useState(false);
+  const openFolderDrawer = useCallback(() => setIsFolderDrawerOpen(true), []);
+  const closeFolderDrawer = useCallback(() => setIsFolderDrawerOpen(false), []);
+  useEffect(() => {
+    if ((!shouldHideFolderTree || activeView !== 'library') && isFolderDrawerOpen) {
+      setIsFolderDrawerOpen(false);
+    }
+  }, [shouldHideFolderTree, activeView, isFolderDrawerOpen]);
   const isWgpuActive =
     activeView === 'editor' && appSettings?.useWgpuRenderer !== false && !!selectedImage && wgpuPhase === 'live';
   const useMacWindowShell = osPlatform === 'macos' && !appSettings?.decorations && !isWindowFullScreen && !isFullScreen;
@@ -1109,9 +1123,14 @@ function App() {
   const shouldHideCollapsedPanels = appSettings?.hideCollapsedPanels && !activeLayoutDragItem;
   const collapsedLeftWidth = shouldHideCollapsedPanels ? 0 : 48;
   const collapsedRightWidth = shouldHideCollapsedPanels ? 0 : useWidePanels ? 58 : 48;
+  const clampedRightPanelWidth =
+    useWidePanels && viewportSize.width > 0
+      ? Math.min(rightPanelWidth, Math.max(250, Math.round(viewportSize.width * 0.48)))
+      : rightPanelWidth;
   const effectiveLeftWidth = uiVisibility.leftPanel ? leftPanelWidth : collapsedLeftWidth;
-  const effectiveRightWidth = uiVisibility.rightPanel ? rightPanelWidth : collapsedRightWidth;
+  const effectiveRightWidth = uiVisibility.rightPanel ? clampedRightPanelWidth : collapsedRightWidth;
   const hasLeftPanels = !shouldHideFolderTree && hasMainContent;
+  const hideRightPanelsInLibrary = useWidePanels && activeView !== 'editor';
   const panelsBesideViewer =
     portraitLayout &&
     videoKind === 'project' &&
@@ -1281,6 +1300,7 @@ function App() {
                     handleCopyAdjustments={handleCopyAdjustments}
                     handlePasteAdjustments={handlePasteAdjustments}
                     handleResetAdjustments={handleResetAdjustments}
+                    onOpenFolderDrawer={shouldHideFolderTree ? openFolderDrawer : undefined}
                     requestThumbnails={requestThumbnails}
                   />
                 </div>
@@ -1298,8 +1318,30 @@ function App() {
                   </div>
                 )}
               </div>
-              {!useCompactPanels && hasMainContent && !panelsBesideViewer && rightPanels(false)}
+              {!useCompactPanels &&
+                !hideRightPanelsInLibrary &&
+                hasMainContent &&
+                !panelsBesideViewer &&
+                rightPanels(false)}
             </div>
+            {shouldHideFolderTree && activeView === 'library' && hasRoots && (
+              <FolderDrawer isOpen={isFolderDrawerOpen} onClose={closeFolderDrawer}>
+                <FolderTree
+                  isResizing={isResizing}
+                  onContextMenu={handleFolderTreeContextMenu}
+                  onAlbumContextMenu={handleAlbumTreeContextMenu}
+                  onSelectAlbum={handleTreeSelectAlbum}
+                  onFolderSelect={handleTreeFolderSelect}
+                  onToggleFolder={handleToggleFolder}
+                  onOpenFolder={handleOpenFolder}
+                  onNavBack={handleNavBack}
+                  onNavForward={handleNavForward}
+                  onClose={closeFolderDrawer}
+                  style={FOLDER_TREE_STYLE}
+                  isInstantTransition={isInstantTransition}
+                />
+              </FolderDrawer>
+            )}
             <DragOverlay dropAnimation={null}>
               {activeLayoutDragItem && ActiveOverlayIcon ? (
                 <div className="w-10 h-10 bg-surface shadow-2xl rounded-md flex items-center justify-center text-text-primary ring-1 ring-border-color">

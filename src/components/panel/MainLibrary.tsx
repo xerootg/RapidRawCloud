@@ -84,6 +84,7 @@ interface MainLibraryProps {
   thumbnailAspectRatio: ThumbnailAspectRatio;
   thumbnailSize: ThumbnailSize;
   onNavigateToCommunity(): void;
+  onOpenFolderDrawer?: () => void;
 }
 
 interface DisplayModeSwitchProps {
@@ -118,7 +119,7 @@ function DisplayModeSwitch({ displayMode, setDisplayMode, t }: DisplayModeSwitch
   const safeIndex = selectedIndex >= 0 ? selectedIndex : 0;
 
   return (
-    <div className="flex items-center bg-surface p-1 rounded-lg border border-border-color/20 h-14 w-40 select-none">
+    <div className="flex items-center bg-surface p-1 rounded-lg border border-border-color/20 h-11 w-28 sm:h-14 sm:w-36 shrink-0 select-none">
       <div className="relative flex w-full h-full">
         <motion.div
           className="absolute top-0 bottom-0 z-0 bg-bg-primary rounded-md shadow-sm"
@@ -172,6 +173,20 @@ const compareVersions = (v1: string, v2: string) => {
     if (p1 > p2) return 1;
   }
   return 0;
+};
+
+const getCompactFolderLabel = (current: string | null, rootPaths: string[]): string | null => {
+  if (!current) return null;
+  if (current.startsWith('Album: ')) return current.slice('Album: '.length);
+  for (const root of rootPaths) {
+    if (current === root) return null;
+    const prefix = root.endsWith('/') || root.endsWith('\\') ? root : `${root}/`;
+    const winPrefix = `${root}\\`;
+    if (current.startsWith(prefix)) return current.slice(prefix.length);
+    if (current.startsWith(winPrefix)) return current.slice(winPrefix.length);
+  }
+  const lastSep = Math.max(current.lastIndexOf('/'), current.lastIndexOf('\\'));
+  return lastSep >= 0 ? current.slice(lastSep + 1) : current;
 };
 
 export default function MainLibrary(props: MainLibraryProps) {
@@ -524,10 +539,12 @@ export default function MainLibrary(props: MainLibraryProps) {
     );
   }
 
+  const compactFolderLabel = getCompactFolderLabel(props.currentFolderPath, props.rootPaths);
+
   return (
     <div className="relative z-20 flex-1 flex flex-col min-w-0 min-h-0 bg-bg-secondary rounded-lg overflow-visible">
       <header
-        className="p-3 shrink-0 flex justify-between items-center border-b border-surface gap-4"
+        className="p-2.5 sm:p-3 shrink-0 flex flex-wrap justify-between items-center border-b border-surface gap-x-3 gap-y-2 min-w-0"
         onMouseEnter={() => setIsProgressHovered(true)}
         onMouseLeave={() => setIsProgressHovered(false)}
       >
@@ -536,10 +553,10 @@ export default function MainLibrary(props: MainLibraryProps) {
             <div className="min-w-0">
               <Text variant={TextVariants.headline}>{t('library.header.selectItems')}</Text>
             </div>
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3 shrink-0 ml-auto">
               {props.multiSelectedPaths.length < props.imageList.length && (
                 <Button
-                  className="h-12 px-4 bg-surface text-text-primary shadow-none"
+                  className="h-10 sm:h-12 px-3 sm:px-4 bg-surface text-text-primary shadow-none"
                   onClick={() => setLibrary({ multiSelectedPaths: props.imageList.map((img: ImageFile) => img.path) })}
                 >
                   <CheckCheck size={16} className="mr-2" />
@@ -548,14 +565,14 @@ export default function MainLibrary(props: MainLibraryProps) {
               )}
               {props.multiSelectedPaths.length === props.imageList.length && props.imageList.length > 0 && (
                 <Button
-                  className="h-12 px-4 bg-surface text-text-primary shadow-none"
+                  className="h-10 sm:h-12 px-3 sm:px-4 bg-surface text-text-primary shadow-none"
                   onClick={() => setLibrary({ multiSelectedPaths: [] })}
                 >
                   {t('library.header.deselectAll')}
                 </Button>
               )}
               <Button
-                className="h-12 px-4 bg-surface text-text-primary shadow-none"
+                className="h-10 sm:h-12 px-3 sm:px-4 bg-surface text-text-primary shadow-none"
                 onClick={() => {
                   setSelectionModeActive(false);
                   if (props.multiSelectedPaths.length > 0) props.onClearSelection();
@@ -568,90 +585,120 @@ export default function MainLibrary(props: MainLibraryProps) {
           </>
         ) : (
           <>
-            <div className="min-w-0">
-              <Text variant={TextVariants.headline}>{t('library.header.title')}</Text>
-              {!props.isAndroid && (
-                <div className="flex items-center gap-2">
-                  {props.currentFolderPath ? (
-                    <Text className="truncate" data-tooltip={props.currentFolderPath}>
-                      {props.currentFolderPath}
-                    </Text>
-                  ) : (
-                    <p className="text-sm invisible select-none pointer-events-none h-5 overflow-hidden"></p>
-                  )}
-                  <div
-                    className={`flex items-center gap-2 overflow-hidden transition-all duration-300 whitespace-nowrap ${
-                      isBusyDelayed ? 'max-w-xs opacity-100' : 'max-w-0 opacity-0'
-                    }`}
-                    onTransitionEnd={(e) => {
-                      if (e.propertyName === 'opacity' && !isBusyDelayed) {
-                        setIsBusyLoaderMounted(false);
-                      }
-                    }}
+            <div className="flex items-center gap-2.5 min-w-0 max-w-full">
+              {props.onOpenFolderDrawer && (
+                <Button
+                  className="h-10 w-10 sm:h-12 sm:w-12 shrink-0 bg-surface text-text-primary border border-border-color/20 shadow-none px-0 py-0 flex items-center justify-center"
+                  onClick={props.onOpenFolderDrawer}
+                  data-tooltip={t('library.folders.sourcesTitle')}
+                  aria-label={t('library.folders.sourcesTitle')}
+                >
+                  <Folder className="w-5 h-5 shrink-0" />
+                </Button>
+              )}
+              <div className="min-w-0">
+                <Text variant={TextVariants.headline} className="truncate">
+                  {t('library.header.title')}
+                </Text>
+                {props.onOpenFolderDrawer && compactFolderLabel && (
+                  <button
+                    type="button"
+                    onClick={props.onOpenFolderDrawer}
+                    className="block max-w-[50vw] truncate text-left text-xs text-text-secondary hover:text-text-primary transition-colors"
+                    title={props.currentFolderPath ?? undefined}
                   >
-                    {isBusyLoaderMounted && <Loader2 size={14} className="animate-spin text-text-secondary shrink-0" />}
+                    {compactFolderLabel}
+                  </button>
+                )}
+                {!props.isAndroid && !props.onOpenFolderDrawer && (
+                  <div className="flex items-center gap-2">
+                    {props.currentFolderPath ? (
+                      <Text className="truncate" data-tooltip={props.currentFolderPath}>
+                        {props.currentFolderPath}
+                      </Text>
+                    ) : (
+                      <p className="text-sm invisible select-none pointer-events-none h-5 overflow-hidden"></p>
+                    )}
                     <div
-                      className={`flex items-center transition-all duration-300 ease-out overflow-hidden ${
-                        isProgressHovered && isBusyDelayed && hasThumbnailWork
-                          ? 'max-w-xs opacity-100'
-                          : 'max-w-0 opacity-0'
+                      className={`flex items-center gap-2 overflow-hidden transition-all duration-300 whitespace-nowrap ${
+                        isBusyDelayed ? 'max-w-xs opacity-100' : 'max-w-0 opacity-0'
                       }`}
+                      onTransitionEnd={(e) => {
+                        if (e.propertyName === 'opacity' && !isBusyDelayed) {
+                          setIsBusyLoaderMounted(false);
+                        }
+                      }}
                     >
-                      <ThumbnailProgressCount />
+                      {isBusyLoaderMounted && (
+                        <Loader2 size={14} className="animate-spin text-text-secondary shrink-0" />
+                      )}
+                      <div
+                        className={`flex items-center transition-all duration-300 ease-out overflow-hidden ${
+                          isProgressHovered && isBusyDelayed && hasThumbnailWork
+                            ? 'max-w-xs opacity-100'
+                            : 'max-w-0 opacity-0'
+                        }`}
+                      >
+                        <ThumbnailProgressCount />
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-            <div className="flex items-center gap-4 shrink-0">
-              <QuickCullButton />
-              <SyncStatusBadge />
-              <DisplayModeSwitch displayMode={libraryDisplayMode} setDisplayMode={setLibraryDisplayMode} t={t} />
+            <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3 ml-auto min-w-0 max-w-full">
+              <div className="flex items-center gap-2 shrink-0">
+                <QuickCullButton />
+                <SyncStatusBadge />
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 max-w-full">
+                <DisplayModeSwitch displayMode={libraryDisplayMode} setDisplayMode={setLibraryDisplayMode} t={t} />
 
-              <div className="flex items-center bg-surface p-1 rounded-lg gap-1 border border-border-color/20">
-                <SearchInput indexingProgress={props.aiTaggingJob?.progress} isIndexing={!!props.aiTaggingJob} />
-                <ViewOptionsDropdown
-                  libraryViewMode={props.libraryViewMode}
-                  onSelectSize={props.onThumbnailSizeChange}
-                  onSelectAspectRatio={props.onThumbnailAspectRatioChange}
-                  onLibraryRefresh={props.onLibraryRefresh}
-                  setLibraryViewMode={props.setLibraryViewMode}
-                  thumbnailSize={props.thumbnailSize}
-                  thumbnailAspectRatio={props.thumbnailAspectRatio}
-                  thumbnailSizeOptions={THUMBNAIL_SIZE_STEPS}
-                  thumbnailAspectRatioOptions={translatedThumbnailAspectRatioOptions}
-                  ratingFilterOptions={translatedRatingFilterOptions}
-                  rawStatusOptions={translatedRawStatusOptions}
-                  editedStatusOptions={translatedEditedStatusOptions}
-                  flagStatusOptions={translatedFlagStatusOptions}
-                  sortOptions={translatedSortOptions}
-                />
-                <JobsMenu onNavigateToFolder={props.onNavigateToFolder} />
-                {props.isAndroid && (
+                <div className="flex flex-wrap items-center bg-surface p-1 rounded-lg gap-1 border border-border-color/20 max-w-full">
+                  <SearchInput indexingProgress={props.aiTaggingJob?.progress} isIndexing={!!props.aiTaggingJob} />
+                  <ViewOptionsDropdown
+                    libraryViewMode={props.libraryViewMode}
+                    onSelectSize={props.onThumbnailSizeChange}
+                    onSelectAspectRatio={props.onThumbnailAspectRatioChange}
+                    onLibraryRefresh={props.onLibraryRefresh}
+                    setLibraryViewMode={props.setLibraryViewMode}
+                    thumbnailSize={props.thumbnailSize}
+                    thumbnailAspectRatio={props.thumbnailAspectRatio}
+                    thumbnailSizeOptions={THUMBNAIL_SIZE_STEPS}
+                    thumbnailAspectRatioOptions={translatedThumbnailAspectRatioOptions}
+                    ratingFilterOptions={translatedRatingFilterOptions}
+                    rawStatusOptions={translatedRawStatusOptions}
+                    editedStatusOptions={translatedEditedStatusOptions}
+                    flagStatusOptions={translatedFlagStatusOptions}
+                    sortOptions={translatedSortOptions}
+                  />
+                  <JobsMenu onNavigateToFolder={props.onNavigateToFolder} />
+                  {props.isAndroid && (
+                    <Button
+                      className="h-9 w-9 sm:h-12 sm:w-12 bg-accent text-button-text shadow-none px-0 py-0 flex items-center justify-center"
+                      onClick={() => setSelectionModeActive(true)}
+                      data-tooltip={t('library.tooltips.select')}
+                    >
+                      <CheckCheck className="w-5 h-5 shrink-0" />
+                    </Button>
+                  )}
+                  {!props.isAndroid && (
+                    <Button
+                      className="h-9 w-9 sm:h-12 sm:w-12 bg-transparent text-text-primary shadow-none px-0 py-0 flex items-center justify-center"
+                      onClick={props.onNavigateToCommunity}
+                      data-tooltip={t('library.tooltips.communityPresets')}
+                    >
+                      <Users className="w-5 h-5 shrink-0" />
+                    </Button>
+                  )}
                   <Button
-                    className="h-12 w-12 bg-accent text-button-text shadow-none p-0 flex items-center justify-center"
-                    onClick={() => setSelectionModeActive(true)}
-                    data-tooltip={t('library.tooltips.select')}
+                    className="h-9 w-9 sm:h-12 sm:w-12 bg-transparent text-text-primary shadow-none px-0 py-0 flex items-center justify-center"
+                    onClick={props.onGoHome}
+                    data-tooltip={t('library.tooltips.goHome')}
                   >
-                    <CheckCheck className="w-6 h-6" />
+                    <Home className="w-5 h-5 shrink-0" />
                   </Button>
-                )}
-                {!props.isAndroid && (
-                  <Button
-                    className="h-12 w-12 bg-transparent text-text-primary shadow-none p-0 flex items-center justify-center"
-                    onClick={props.onNavigateToCommunity}
-                    data-tooltip={t('library.tooltips.communityPresets')}
-                  >
-                    <Users className="w-5 h-5" />
-                  </Button>
-                )}
-                <Button
-                  className="h-12 w-12 bg-transparent text-text-primary shadow-none p-0 flex items-center justify-center"
-                  onClick={props.onGoHome}
-                  data-tooltip={t('library.tooltips.goHome')}
-                >
-                  <Home className="w-5 h-5" />
-                </Button>
+                </div>
               </div>
             </div>
           </>
