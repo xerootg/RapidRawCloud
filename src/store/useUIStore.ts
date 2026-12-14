@@ -383,6 +383,15 @@ const switchSlot = (state: UIState, mode: WorkspaceMode, videoLayout: VideoLayou
 export const usableActivePanel = (state: UIState) =>
   state.activePanel && isPanelAvailable(state, state.activePanel) ? state.activePanel : null;
 
+export const usableMobilePanel = (state: UIState): Panel | null => {
+  const active = usableActivePanel(state);
+  if (active && active !== Panel.FolderTree) return active;
+  const right = getRegionActivePanel(state, 'rightTop') ?? getRegionActivePanel(state, 'rightBottom');
+  if (right && right !== Panel.FolderTree) return right;
+  const fallback = state.workspaceMode === 'video' ? Panel.Inspector : Panel.Adjustments;
+  return isPanelAvailable(state, fallback) ? fallback : null;
+};
+
 export const getRegionActivePanel = (state: UIState, region: PanelRegion) => {
   const panels = state.panelLayout[region];
   const active = state.activePanels[region];

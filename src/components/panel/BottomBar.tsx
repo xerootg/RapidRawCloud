@@ -324,7 +324,7 @@ export default function BottomBar({
           },
         ]
       : []),
-    ...(layoutMode === 'full' || layoutMode === 'wide'
+    ...(layoutMode === 'full' || (layoutMode === 'wide' && !isLibraryView)
       ? [
           {
             side: 'right' as const,
@@ -336,7 +336,7 @@ export default function BottomBar({
         ]
       : []),
   ];
-  const showFilmstripTab = layoutMode !== 'compact' && hasBottomFilmstrip;
+  const showFilmstripTab = layoutMode !== 'compact' && hasBottomFilmstrip && !(layoutMode === 'wide' && isLibraryView);
   const numSelected = multiSelectedPaths.length;
   const total = totalImages ?? 0;
   const showSelectionCounter = numSelected > 1;

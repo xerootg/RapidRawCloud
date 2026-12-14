@@ -18,7 +18,7 @@ import {
   MIN_VIEWER_WIDTH,
   clampPortraitSplit,
   isFilmstripDocked,
-  usableActivePanel,
+  usableMobilePanel,
   useUIStore,
 } from '../../store/useUIStore';
 import { useLibraryStore } from '../../store/useLibraryStore';
@@ -170,7 +170,7 @@ export default function EditorView({
       bottomPanelHeight: state.bottomPanelHeight,
       timelineHeight: state.timelineHeight,
       timelineCollapsed: state.timelineCollapsed,
-      activePanel: usableActivePanel(state),
+      activePanel: usableMobilePanel(state),
       isFilmstripInSidePanel: layoutMode === 'full' && isFilmstripDocked(state),
       isDraggingFilmstrip: state.activeLayoutDragItem === Panel.Filmstrip,
       viewerWidth: state.viewerWidth,

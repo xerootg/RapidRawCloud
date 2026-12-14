@@ -780,16 +780,19 @@
     border-left-width: 0;
     border-top-width: 1px;
   }
+}
 
+@media (orientation: portrait), (max-width: 900px) {
   .library-view-options-menu {
     position: fixed;
-    top: 5rem;
-    left: 1rem;
-    right: 1rem;
+    top: 5.5rem;
+    left: 0.75rem;
+    right: 0.75rem;
     width: auto;
-    max-height: calc(100dvh - 6rem);
+    max-height: calc(100dvh - 6.5rem);
     overflow-y: auto;
     transform-origin: top right;
+    z-index: 60;
   }
 
   .library-view-options-content {
@@ -804,6 +807,13 @@
 
   .library-view-options-content > .library-view-options-section:last-child {
     border-bottom-width: 0;
+  }
+}
+
+@media (max-width: 639px) {
+  .library-view-options-menu {
+    top: 7.5rem;
+    max-height: calc(100dvh - 8.25rem);
   }
 }
 

@@ -8,6 +8,7 @@ import {
   getRegionActivePanel,
   getReopenedPanelWidth,
   SwitcherPlacement,
+  usableMobilePanel,
   useUIStore,
 } from '../../store/useUIStore';
 import { Panel, PanelRegion } from '../../types/ui';
@@ -260,7 +261,7 @@ export default function SidePanelArea({
 
   const topHeight = useUIStore((s) => (side === 'left' ? s.leftTopHeight : s.rightTopHeight));
   const setUI = useUIStore((s) => s.setUI);
-  const activePanel = useUIStore((s) => s.activePanel);
+  const mobilePanel = useUIStore(usableMobilePanel);
   const setPanel = useUIStore((s) => s.setPanel);
   const colContainerRef = useRef<HTMLDivElement>(null);
 
@@ -343,19 +344,25 @@ export default function SidePanelArea({
               isCollapsed ? 'opacity-0 pointer-events-none' : 'opacity-100 pointer-events-auto',
             )}
           >
-            {activePanel && (
-              <div className="absolute inset-0 overflow-y-auto custom-scrollbar">{renderPanel(activePanel)}</div>
+            {mobilePanel && (
+              <div className="absolute inset-0 overflow-y-auto custom-scrollbar">{renderPanel(mobilePanel)}</div>
             )}
           </div>
           <MobilePanelSwitcher
-            activePanel={activePanel}
+            activePanel={isCollapsed ? null : mobilePanel}
             onPanelSelect={(id) => {
-              setPanel(id);
               if (isCollapsed) {
+                setPanel(id);
                 setUI((s) => ({
                   uiVisibility: { ...s.uiVisibility, rightPanel: true },
                   rightPanelWidth: getReopenedPanelWidth(s.rightPanelWidth),
                 }));
+              } else if (mobilePanel === id) {
+                setUI((s) => ({
+                  uiVisibility: { ...s.uiVisibility, rightPanel: false },
+                }));
+              } else {
+                setPanel(id);
               }
             }}
             placement="right"
