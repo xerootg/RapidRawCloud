@@ -1033,7 +1033,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW kon dit RAW-bestand niet decoderen, dus je ziet en bewerkt de ingesloten JPEG-preview van de camera. Verwacht een lagere kwaliteit en minder bewerkingsruimte dan bij een echte RAW."
+      "embeddedPreview": "RapidRAW kon dit RAW-bestand niet decoderen, dus je ziet en bewerkt de ingesloten JPEG-preview van de camera. Verwacht een lagere kwaliteit en minder bewerkingsruimte dan bij een echte RAW.",
+      "imageNotDownloaded": "Deze foto is nog niet gedownload. Maak opnieuw verbinding met je cloudopslag, laat de synchronisatie voltooien en open hem opnieuw."
     },
     "toolbar": {
       "history": "Geschiedenis",

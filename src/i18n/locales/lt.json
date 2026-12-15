@@ -1131,7 +1131,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW nepavyko iškoduoti šio RAW failo, todėl matote ir redaguojate įterptą fotoaparato JPEG peržiūrą. Tikėkitės prastesnės kokybės ir mažesnės redagavimo atsargos nei tikro RAW."
+      "embeddedPreview": "RapidRAW nepavyko iškoduoti šio RAW failo, todėl matote ir redaguojate įterptą fotoaparato JPEG peržiūrą. Tikėkitės prastesnės kokybės ir mažesnės redagavimo atsargos nei tikro RAW.",
+      "imageNotDownloaded": "Ši nuotrauka dar neatsisiųsta. Iš naujo prisijunkite prie debesijos saugyklos, palaukite, kol baigsis sinchronizavimas, ir atidarykite ją dar kartą."
     },
     "toolbar": {
       "history": "Istorija",

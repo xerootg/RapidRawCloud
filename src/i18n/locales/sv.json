@@ -1033,7 +1033,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW kunde inte avkoda den här RAW-filen, så du ser och redigerar kamerans inbäddade JPEG-förhandsvisning. Räkna med lägre kvalitet och mindre redigeringsmarginal än med en riktig RAW-bild."
+      "embeddedPreview": "RapidRAW kunde inte avkoda den här RAW-filen, så du ser och redigerar kamerans inbäddade JPEG-förhandsvisning. Räkna med lägre kvalitet och mindre redigeringsmarginal än med en riktig RAW-bild.",
+      "imageNotDownloaded": "Det här fotot är inte nedladdat än. Anslut igen till din molnlagring, låt synkroniseringen slutföras och öppna det sedan igen."
     },
     "toolbar": {
       "history": "Historik",

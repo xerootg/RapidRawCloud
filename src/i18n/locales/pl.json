@@ -1131,7 +1131,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW nie mógł zdekodować tego pliku RAW, więc widzisz i edytujesz osadzony podgląd JPEG z aparatu. Spodziewaj się niższej jakości i mniejszego zapasu do edycji niż w prawdziwym pliku RAW."
+      "embeddedPreview": "RapidRAW nie mógł zdekodować tego pliku RAW, więc widzisz i edytujesz osadzony podgląd JPEG z aparatu. Spodziewaj się niższej jakości i mniejszego zapasu do edycji niż w prawdziwym pliku RAW.",
+      "imageNotDownloaded": "To zdjęcie nie zostało jeszcze pobrane. Połącz się ponownie z chmurą, poczekaj na zakończenie synchronizacji i otwórz je ponownie."
     },
     "toolbar": {
       "history": "Historia",

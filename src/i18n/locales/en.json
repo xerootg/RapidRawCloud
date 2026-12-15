@@ -1033,7 +1033,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW couldn't decode this RAW file, so you're seeing and editing the camera's embedded JPEG preview. Expect lower quality and less editing headroom than a real RAW."
+      "embeddedPreview": "RapidRAW couldn't decode this RAW file, so you're seeing and editing the camera's embedded JPEG preview. Expect lower quality and less editing headroom than a real RAW.",
+      "imageNotDownloaded": "This photo isn't downloaded yet. Reconnect to your cloud storage, let sync finish, then open it again."
     },
     "toolbar": {
       "history": "History",

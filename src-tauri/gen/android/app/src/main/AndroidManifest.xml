@@ -219,32 +219,6 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:mimeType="image/bmp" />
-                <data android:pathPattern=".*\\.pro" />
-                <data android:pathPattern=".*\\.ari" />
-                <data android:pathPattern=".*\\.bay" />
-                <data android:pathPattern=".*\\.kdc" />
-                <data android:pathPattern=".*\\.k25" />
-                <data android:pathPattern=".*\\.dcs" />
-                <data android:pathPattern=".*\\.mef" />
-                <data android:pathPattern=".*\\.ptx" />
-                <data android:pathPattern=".*\\.x3f" />
-                <data android:pathPattern=".*\\.jpg" />
-                <data android:pathPattern=".*\\.jpeg" />
-                <data android:pathPattern=".*\\.png" />
-                <data android:pathPattern=".*\\.gif" />
-                <data android:pathPattern=".*\\.bmp" />
-                <data android:pathPattern=".*\\.tiff" />
-                <data android:pathPattern=".*\\.tif" />
-                <data android:pathPattern=".*\\.exr" />
-                <data android:pathPattern=".*\\.qoi" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <action android:name="android.intent.action.SEND_MULTIPLE" />
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:mimeType="image/gif" />
                 <data android:pathPattern=".*\\.pro" />
                 <data android:pathPattern=".*\\.ari" />
@@ -272,6 +246,32 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:mimeType="image/png" />
+                <data android:pathPattern=".*\\.pro" />
+                <data android:pathPattern=".*\\.ari" />
+                <data android:pathPattern=".*\\.bay" />
+                <data android:pathPattern=".*\\.kdc" />
+                <data android:pathPattern=".*\\.k25" />
+                <data android:pathPattern=".*\\.dcs" />
+                <data android:pathPattern=".*\\.mef" />
+                <data android:pathPattern=".*\\.ptx" />
+                <data android:pathPattern=".*\\.x3f" />
+                <data android:pathPattern=".*\\.jpg" />
+                <data android:pathPattern=".*\\.jpeg" />
+                <data android:pathPattern=".*\\.png" />
+                <data android:pathPattern=".*\\.gif" />
+                <data android:pathPattern=".*\\.bmp" />
+                <data android:pathPattern=".*\\.tiff" />
+                <data android:pathPattern=".*\\.tif" />
+                <data android:pathPattern=".*\\.exr" />
+                <data android:pathPattern=".*\\.qoi" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:mimeType="image/bmp" />
                 <data android:pathPattern=".*\\.pro" />
                 <data android:pathPattern=".*\\.ari" />
                 <data android:pathPattern=".*\\.bay" />

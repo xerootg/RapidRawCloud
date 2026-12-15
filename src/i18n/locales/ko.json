@@ -1033,7 +1033,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW가 이 RAW 파일을 디코딩하지 못해 카메라에 포함된 JPEG 미리보기를 표시하고 편집하고 있습니다. 실제 RAW보다 화질이 낮고 편집 여유도 적습니다."
+      "embeddedPreview": "RapidRAW가 이 RAW 파일을 디코딩하지 못해 카메라에 포함된 JPEG 미리보기를 표시하고 편집하고 있습니다. 실제 RAW보다 화질이 낮고 편집 여유도 적습니다.",
+      "imageNotDownloaded": "이 사진은 아직 다운로드되지 않았습니다. 클라우드 스토리지에 다시 연결하고 동기화가 끝난 뒤 다시 열어 주세요."
     },
     "toolbar": {
       "history": "기록",

@@ -1010,10 +1010,30 @@ function App() {
     document.addEventListener('keydown', keepDragEscape);
     return () => document.removeEventListener('keydown', keepDragEscape);
   }, []);
+  // dnd-kit's PointerSensor ends a drag from its own pointerup/pointercancel
+  // listeners, but on Android touch a cancel can be swallowed after the drag is
+  // already active (reproduced on a Galaxy Tab S11: the CursorChip overlay then
+  // follows every touch forever, across views). dnd-kit's handlers run in the
+  // same event dispatch before this deferred check, so a healthy end/cancel
+  // clears isDndDragging first and the heal is a no-op; a swallowed one heals
+  // on the next pointer event instead of leaving a ghost thumbnail on screen.
+  const armDragEndHeal = () => {
+    const heal = () => {
+      window.removeEventListener('pointerup', heal, true);
+      window.removeEventListener('pointercancel', heal, true);
+      window.setTimeout(() => {
+        if (isDndDragging.current) resetDragState();
+      }, 0);
+    };
+    window.addEventListener('pointerup', heal, true);
+    window.addEventListener('pointercancel', heal, true);
+  };
+
   const handleDragStart = (e: any) => {
     isDndDragging.current = true;
     lastPointer = null;
     window.addEventListener('pointermove', trackPointer, true);
+    armDragEndHeal();
     setDragGrab(grabOf(e));
     if (e.active.data.current?.type === 'layout-tab') {
       setLayoutDragItem(e.active.data.current.panel as Panel);
