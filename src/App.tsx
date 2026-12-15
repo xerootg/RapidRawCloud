@@ -119,6 +119,7 @@ import { isImmichAlbumId } from './utils/immichApi';
 import { guardWindowClose, watchWindowClose } from './utils/windowClose';
 import { MODAL_ROOT_ID } from './utils/modalRoot';
 import { useImmichEvents } from './hooks/useImmichEvents';
+import { armDragEndHeal } from './utils/dragEndHeal';
 
 const DND_MEASURING = { droppable: { strategy: MeasuringStrategy.Always } };
 const LAYOUT_SENSOR_OPTIONS = { activationConstraint: { distance: 5 } };
@@ -1014,6 +1015,7 @@ function App() {
     isDndDragging.current = true;
     lastPointer = null;
     window.addEventListener('pointermove', trackPointer, true);
+    armDragEndHeal(() => isDndDragging.current, resetDragState);
     setDragGrab(grabOf(e));
     if (e.active.data.current?.type === 'layout-tab') {
       setLayoutDragItem(e.active.data.current.panel as Panel);

@@ -7,6 +7,7 @@ import { toast } from 'react-toastify';
 import { useEditorStore } from '../store/useEditorStore';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { useSettingsStore } from '../store/useSettingsStore';
+import { reportImageLoadFailure } from '../utils/imageLoadFailure';
 import { Invokes } from '../types/invokes';
 
 export function notifyEmbeddedPreview(loadImageResult: any) {
@@ -98,7 +99,7 @@ export function useImageLoader(cachedEditStateRef: React.RefObject<any>) {
         } catch (err) {
           if (isEffectActive) {
             console.error('Failed to load image:', err);
-            toast.error(`Failed to load image: ${err}`);
+            reportImageLoadFailure(err);
             setEditor({ selectedImage: null });
           }
         } finally {

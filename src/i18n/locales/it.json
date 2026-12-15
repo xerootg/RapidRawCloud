@@ -1082,7 +1082,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW non è riuscito a decodificare questo file RAW, quindi stai vedendo e modificando l'anteprima JPEG incorporata della fotocamera. Aspettati una qualità inferiore e meno margine di modifica rispetto a un vero RAW."
+      "embeddedPreview": "RapidRAW non è riuscito a decodificare questo file RAW, quindi stai vedendo e modificando l'anteprima JPEG incorporata della fotocamera. Aspettati una qualità inferiore e meno margine di modifica rispetto a un vero RAW.",
+      "imageNotDownloaded": "Questa foto non è ancora stata scaricata. Riconnettiti allo spazio di archiviazione cloud, attendi il termine della sincronizzazione e riaprila."
     },
     "toolbar": {
       "history": "Cronologia",

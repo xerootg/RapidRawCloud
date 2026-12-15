@@ -1131,7 +1131,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW nedokázal dekódovat tento soubor RAW, takže vidíte a upravujete vložený náhled JPEG z fotoaparátu. Počítejte s nižší kvalitou a menší rezervou pro úpravy než u skutečného RAW."
+      "embeddedPreview": "RapidRAW nedokázal dekódovat tento soubor RAW, takže vidíte a upravujete vložený náhled JPEG z fotoaparátu. Počítejte s nižší kvalitou a menší rezervou pro úpravy než u skutečného RAW.",
+      "imageNotDownloaded": "Tato fotografie ještě není stažena. Znovu se připojte ke cloudovému úložišti, počkejte na dokončení synchronizace a otevřete ji znovu."
     },
     "toolbar": {
       "history": "Historie",

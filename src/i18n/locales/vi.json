@@ -1033,7 +1033,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW không giải mã được tệp RAW này, nên bạn đang xem và chỉnh ảnh JPEG xem trước nằm trong tệp. Chất lượng sẽ thấp hơn và ít dư địa chỉnh hơn RAW thật."
+      "embeddedPreview": "RapidRAW không giải mã được tệp RAW này, nên bạn đang xem và chỉnh ảnh JPEG xem trước nằm trong tệp. Chất lượng sẽ thấp hơn và ít dư địa chỉnh hơn RAW thật.",
+      "imageNotDownloaded": "Ảnh này chưa được tải xuống. Hãy kết nối lại với bộ lưu trữ đám mây, chờ đồng bộ hóa hoàn tất rồi mở lại ảnh."
     },
     "toolbar": {
       "history": "Lịch sử",

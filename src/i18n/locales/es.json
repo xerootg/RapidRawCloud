@@ -1082,7 +1082,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW no pudo decodificar este archivo RAW, así que estás viendo y editando la vista previa JPEG incrustada de la cámara. Espera menor calidad y menos margen de edición que con un RAW real."
+      "embeddedPreview": "RapidRAW no pudo decodificar este archivo RAW, así que estás viendo y editando la vista previa JPEG incrustada de la cámara. Espera menor calidad y menos margen de edición que con un RAW real.",
+      "imageNotDownloaded": "Esta foto aún no se ha descargado. Vuelve a conectarte a tu almacenamiento en la nube, deja que la sincronización termine y ábrela de nuevo."
     },
     "toolbar": {
       "history": "Historial",

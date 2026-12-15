@@ -1082,7 +1082,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW n'a pas pu décoder ce fichier RAW : vous voyez et modifiez l'aperçu JPEG intégré de l'appareil. Attendez-vous à une qualité inférieure et à moins de latitude d'édition qu'avec un vrai RAW."
+      "embeddedPreview": "RapidRAW n'a pas pu décoder ce fichier RAW : vous voyez et modifiez l'aperçu JPEG intégré de l'appareil. Attendez-vous à une qualité inférieure et à moins de latitude d'édition qu'avec un vrai RAW.",
+      "imageNotDownloaded": "Cette photo n'est pas encore téléchargée. Reconnectez-vous à votre stockage cloud, laissez la synchronisation se terminer, puis rouvrez-la."
     },
     "toolbar": {
       "history": "Historique",

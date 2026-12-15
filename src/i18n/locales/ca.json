@@ -1082,7 +1082,8 @@
       }
     },
     "toasts": {
-      "embeddedPreview": "RapidRAW no ha pogut descodificar aquest fitxer RAW, així que estàs veient i editant la previsualització JPEG incrustada de la càmera. Espera menys qualitat i menys marge d'edició que amb un RAW real."
+      "embeddedPreview": "RapidRAW no ha pogut descodificar aquest fitxer RAW, així que estàs veient i editant la previsualització JPEG incrustada de la càmera. Espera menys qualitat i menys marge d'edició que amb un RAW real.",
+      "imageNotDownloaded": "Aquesta foto encara no s'ha baixat. Torna a connectar l'emmagatzematge al núvol, deixa que la sincronització acabi i torna-la a obrir."
     },
     "toolbar": {
       "history": "Historial",
