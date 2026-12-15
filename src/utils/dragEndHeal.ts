@@ -1,9 +1,9 @@
 /**
  * Fork hook for App's DndContext `onDragStart` (see docs/UPSTREAM_TOUCHES.md).
  *
- * dnd-kit 6.3.1's PointerSensor attaches its `pointerup`/`pointercancel` listeners to the element
- * the drag started on. On Android touch that element can be re-rendered or the cancel swallowed
- * after activation (reproduced on a Galaxy Tab S11), so dnd-kit never hears the end: its sensor
+ * dnd-kit 6.3.1's PointerSensor ends a drag from `pointerup`/`pointercancel` listeners on the drag
+ * element's owner document. On Android touch that end event can be swallowed after activation
+ * (reproduced on a Galaxy Tab S11), so dnd-kit never hears the end: its sensor
  * stays attached, its active-drag ref stays set (refusing every new drag), and the `CursorChip`
  * overlay follows every touch forever, across views.
  *
