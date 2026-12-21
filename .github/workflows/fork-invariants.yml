@@ -2,11 +2,14 @@ name: fork-invariants
 
 # Fork-only settings that an upstream merge can drop without any build or
 # test failing (see .github/scripts/check_fork_config.py). Runs on pushes to
-# `main`, where upstream merges land, and on every pull request.
+# `main`, where upstream merges land, on every pull request, and on app
+# release tags: a hotfix tag can point at a commit that went through neither.
 on:
   push:
     branches:
       - main
+    tags:
+      - 'v*-cloud.*'
   pull_request:
 
 permissions:
