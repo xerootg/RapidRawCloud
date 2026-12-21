@@ -16,9 +16,10 @@ no build or test failure:
 - The `rapidraw://auth-callback` intent filter in the checked-in Android
   manifest.
 
-Both config keys are guarded in `tauri.conf.json` only: a platform config
-(`tauri.<platform>.conf.json` or `Tauri.<platform>.toml`), which Tauri merges
-over it, may not touch either.
+Both config keys are guarded in `tauri.conf.json` only: a platform config,
+which Tauri merges over it, may not touch either. The platform config has to
+be `tauri.<platform>.conf.json`; the JSON5 and TOML forms fail outright,
+because this check does not parse them.
 
 The check covers what decides whether the callback is delivered: the plugin's
 matching rules and the intent filter's own. It does not model the rest of the
@@ -30,7 +31,6 @@ pinned by test_check_fork_config.py beside it.
 
 import json
 import sys
-import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -38,14 +38,17 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC_TAURI = ROOT / "src-tauri"
 CONF = "tauri.conf.json"
 MANIFEST = "gen/android/app/src/main/AndroidManifest.xml"
-PLATFORM_CONFS = ("tauri.*.conf.json", "Tauri.*.toml")
+PLATFORM_CONFS = ("tauri.*.conf.json", "tauri.*.conf.json5", "Tauri.*.toml")
 SCHEME = "rapidraw"
 HOST = "auth-callback"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
-# The callback's path is empty and it names no port, so an entry or <data>
-# element carrying any of these never matches it.
+# The callback's path is empty, so a `mobile` entry carrying any of these
+# never matches it.
 PATH_KEYS = ("path", "pathPattern", "pathPrefix", "pathSuffix")
-DATA_KEYS = PATH_KEYS + ("pathAdvancedPattern", "port")
+# What a <data> element of a matching intent filter may carry: the callback
+# is a bare scheme://host URL, so a path, a port, a MIME type or a
+# scheme-specific part would stop Android from resolving it.
+DATA_ATTRIBUTES = frozenset({ANDROID + "scheme", ANDROID + "host"})
 
 
 def mapping(parent: dict, key: str) -> dict:
@@ -132,18 +135,17 @@ def check_manifest(text: str, name: str) -> list[str]:
             if (
                 SCHEME in schemes
                 and HOST in hosts
-                and not any(ANDROID + key in a for a in data for key in DATA_KEYS)
+                and all(DATA_ATTRIBUTES >= a.keys() for a in data)
             ):
                 return []
     return [missing]
 
 
 def read_config(path: Path) -> tuple[dict | None, str | None]:
-    """The parsed config, or an error saying why it cannot be used."""
+    """The parsed JSON config, or an error saying why it cannot be used."""
     try:
-        text = path.read_text()
-        conf = tomllib.loads(text) if path.suffix == ".toml" else json.loads(text)
-    except (OSError, ValueError) as error:  # TOMLDecodeError is a ValueError
+        conf = json.loads(path.read_text())
+    except (OSError, ValueError) as error:  # malformed, undecodable or unreadable
         return None, f"cannot read it ({error})"
     if not isinstance(conf, dict):
         return None, "its top level must be an object"
@@ -157,15 +159,21 @@ def check_tree(src_tauri: Path) -> list[str]:
 
     try:
         manifest = (src_tauri / MANIFEST).read_text()
-    except OSError as error:
+    except (OSError, ValueError) as error:  # missing, or not UTF-8 text
         errors.append(f"src-tauri/{MANIFEST}: cannot read it ({error})")
     else:
         errors += check_manifest(manifest, f"src-tauri/{MANIFEST}")
 
     for pattern in PLATFORM_CONFS:
         for path in sorted(src_tauri.glob(pattern)):
-            conf, error = read_config(path)
             name = f"src-tauri/{path.name}"
+            if path.suffix != ".json":
+                errors.append(
+                    f"{name}: not read by this check; "
+                    "keep platform overrides in a tauri.<platform>.conf.json"
+                )
+                continue
+            conf, error = read_config(path)
             if error:
                 errors.append(f"{name}: {error}")
                 continue

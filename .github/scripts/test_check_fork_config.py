@@ -96,8 +96,15 @@ class ManifestTest(unittest.TestCase):
         host = VIEW + CATEGORIES + '<data android:host="auth-callback" />'
         self.assertEqual(len(check.check_manifest(manifest(scheme, host), "m")), 1)
 
-    def test_restricting_data_attributes(self):
-        for attribute in ('android:pathPrefix="/cb"', 'android:pathAdvancedPattern=".*"', 'android:port="80"'):
+    def test_any_other_data_attribute(self):
+        attributes = (
+            'android:pathPrefix="/cb"',
+            'android:pathAdvancedPattern=".*"',
+            'android:port="80"',
+            'android:mimeType="text/plain"',
+            'android:sspPrefix="x"',
+        )
+        for attribute in attributes:
             with self.subTest(attribute=attribute):
                 data = ONE_DATA.replace("/>", f"{attribute} />")
                 self.assertEqual(len(check.check_manifest(manifest(VIEW + CATEGORIES + data), "m")), 1)
@@ -148,25 +155,41 @@ class TreeTest(unittest.TestCase):
         for name, text in (
             ("tauri.linux.conf.json", '{"plugins": null}'),
             ("tauri.macos.conf.json", '{"app": {"security": {"capabilities": []}}}'),
-            ("Tauri.linux.toml", "[plugins.deep-link]\nmobile = []\n"),
         ):
             with self.subTest(file=name):
                 errors = check.check_tree(self.tree(**{name: text}))
                 self.assertEqual(len(errors), 1)
                 self.assertIn(name, errors[0])
 
+    def test_platform_config_in_a_form_this_check_does_not_parse(self):
+        for name, text in (
+            ("tauri.android.conf.json5", "{plugins: null}"),
+            ("Tauri.linux.toml", "[plugins.deep-link]\nmobile = []\n"),
+        ):
+            with self.subTest(file=name):
+                errors = check.check_tree(self.tree(**{name: text}))
+                self.assertEqual(len(errors), 1)
+                self.assertIn("not read by this check", errors[0])
+
     def test_unusable_files_are_reported_not_raised(self):
         cases = {
             "malformed conf": dict(conf_text="{"),
             "conf that is not an object": dict(conf_text="null"),
             "missing manifest": dict(manifest_text=None),
-            "malformed platform config": dict(**{"Tauri.linux.toml": "[unterminated"}),
+            "malformed platform config": dict(**{"tauri.linux.conf.json": "{"}),
         }
         for label, files in cases.items():
             with self.subTest(case=label):
                 errors = check.check_tree(self.tree(**files))
                 self.assertEqual(len(errors), 1)
                 self.assertIn("src-tauri/", errors[0])
+
+    def test_manifest_that_is_not_text(self):
+        root = self.tree()
+        (root / check.MANIFEST).write_bytes(b"\x89PNG\r\n\x1a\n")
+        errors = check.check_tree(root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("AndroidManifest.xml", errors[0])
 
 
 if __name__ == "__main__":
