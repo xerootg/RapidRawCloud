@@ -25,8 +25,8 @@ Design docs (read the relevant section before touching sync logic):
 - **`main` is the trunk.** Branch from it, target PRs at it. It was published from
   `ccr-70e6b1a3-bux8cz`, which is still the GitHub default branch until the owner switches it;
   the two point at the same history. The `ccr-*` branches are per-session agent branches, not trunks.
-- Push to `main` triggers `ci.yml` (full desktop + Android build matrix), `lint.yml`, and the
-  path-filtered `protocol.yml` / `firmware.yml`.
+- Push to `main` triggers `ci.yml` (full desktop + Android build matrix), `lint.yml`,
+  `fork-invariants.yml`, and the path-filtered `protocol.yml` / `firmware.yml`.
 - App release tags: `vX.Y.Z-cloud.N`. `release.yml` fails unless `X.Y.Z` equals `version` in
   `src-tauri/tauri.conf.json` — bump it (and let `Cargo.lock` follow) before tagging.
 - Firmware release tags: `firmware-vX.Y.Z`, matching `firmware/rrcloud-ingest/version.txt`.
@@ -129,13 +129,14 @@ Pairing (`cd pairing`): `cargo fmt --check && cargo clippy --all-targets -- -D w
 
 ## Which CI checks your change triggers
 
-| You changed                        | Workflow                  | Checks                                                                                           |
-| ---------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------ |
-| anything (PR)                      | `pr-ci.yml` → `build.yml` | full app build on Windows/macOS/Linux/Android                                                    |
-| anything (PR)                      | `lint.yml`                | frontend lint/format/i18n (non-blocking), `cargo fmt`, `cargo clippy -D warnings` on `src-tauri` |
-| `src-tauri/crates/rrcloud-core/**` | `rrcloud.yml`             | fmt, clippy, tests with Garage                                                                   |
-| `protocol/**`                      | `protocol.yml`            | generated output up to date, Rust + C/C++ conformance, engine-vs-SDK conformance                 |
-| `firmware/**` or `protocol/**`     | `firmware.yml`            | host tests, interop fixtures up to date, UI simulator, ESP-IDF build of both boards              |
+| You changed                        | Workflow                  | Checks                                                                                                                        |
+| ---------------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| anything (PR)                      | `pr-ci.yml` → `build.yml` | full app build on Windows/macOS/Linux/Android                                                                                 |
+| anything (PR)                      | `lint.yml`                | frontend lint/format/i18n (non-blocking), `cargo fmt`, `cargo clippy -D warnings` on `src-tauri`                              |
+| anything (PR)                      | `fork-invariants.yml`     | fork-only `tauri.conf.json` and Android manifest settings an upstream merge can drop (`.github/scripts/check_fork_config.py`) |
+| `src-tauri/crates/rrcloud-core/**` | `rrcloud.yml`             | fmt, clippy, tests with Garage                                                                                                |
+| `protocol/**`                      | `protocol.yml`            | generated output up to date, Rust + C/C++ conformance, engine-vs-SDK conformance                                              |
+| `firmware/**` or `protocol/**`     | `firmware.yml`            | host tests, interop fixtures up to date, UI simulator, ESP-IDF build of both boards                                           |
 
 Run the matching local commands before pushing.
 
