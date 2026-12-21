@@ -25,8 +25,8 @@ Design docs (read the relevant section before touching sync logic):
 - **`main` is the trunk.** Branch from it, target PRs at it. It was published from
   `ccr-70e6b1a3-bux8cz`, which is still the GitHub default branch until the owner switches it;
   the two point at the same history. The `ccr-*` branches are per-session agent branches, not trunks.
-- Push to `main` triggers `ci.yml` (full desktop + Android build matrix), `lint.yml`, and the
-  path-filtered `protocol.yml` / `firmware.yml`.
+- Push to `main` triggers `ci.yml` (full desktop + Android build matrix), `lint.yml`,
+  `fork-invariants.yml`, and the path-filtered `protocol.yml` / `firmware.yml`.
 - App release tags: `vX.Y.Z-cloud.N`. `release.yml` fails unless `X.Y.Z` equals `version` in
   `src-tauri/tauri.conf.json` — bump it (and let `Cargo.lock` follow) before tagging.
 - Firmware release tags: `firmware-vX.Y.Z`, matching `firmware/rrcloud-ingest/version.txt`.

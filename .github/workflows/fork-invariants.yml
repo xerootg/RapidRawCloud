@@ -1,8 +1,8 @@
 name: fork-invariants
 
 # Fork-only settings that an upstream merge can drop without any build or
-# test failing (see .github/scripts/check_fork_config.py). Runs on every push
-# and PR, unfiltered, because the files it guards change in merge commits.
+# test failing (see .github/scripts/check_fork_config.py). Runs on pushes to
+# `main`, where upstream merges land, and on every pull request.
 on:
   push:
     branches:
@@ -17,5 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Test the check
+        run: python3 .github/scripts/test_check_fork_config.py
       - name: Check fork config invariants
         run: python3 .github/scripts/check_fork_config.py
