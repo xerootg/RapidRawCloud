@@ -53,7 +53,6 @@
 //! (§6) — just wasteful, never unsafe; the worker never assumes
 //! exclusivity.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,14 +70,14 @@ use crate::keys::{
     classify_key, library_key, preview_key, thumb_key, KeyClass, KeyError, RelKey, ThumbSize,
     CONTROL_PREFIX, LIBRARY_PREFIX,
 };
-use crate::manifest::{get_manifest, merge as merge_manifests, Manifest, ManifestError};
+use crate::manifest::{poll_and_catch_up, CatchUpError, ManifestError};
 use crate::mtime::backfill_earliest_mtimes;
 use crate::proxy::{generate_proxy_with, ProxyError, ProxyParams, PROXY_GENERATOR_EPOCH};
 use crate::publisher::{
     enqueue_entry_in, get_device_entry, publish_pending, put_device_entry, DeviceProfile,
     PublisherError,
 };
-use crate::reader::{poll, ReaderError};
+use crate::reader::ReaderError;
 use crate::s3::{
     ListObjectsV2Request, ObjectSummary, PutObjectOptions, S3Client, S3Config, S3Error,
 };
@@ -927,48 +926,19 @@ async fn catch_up(worker: &Worker) -> Result<(), WorkerError> {
     let report = {
         let mut events = ();
         let mut consumer = EngineConsumer::new(db, worker.work_root(), &mut events)?;
-        poll(db, s3, bucket, &mut consumer).await?
+        poll_and_catch_up(db, s3, bucket, &mut consumer)
+            .await
+            .map_err(|e| match e {
+                CatchUpError::Reader(r) => WorkerError::from(r),
+                CatchUpError::Manifest(m) => WorkerError::from(m),
+            })?
     };
 
-    // The peers whose journals are gapped (bootstrap or mid-stream).
-    let mut gapped: BTreeSet<DeviceId> = BTreeSet::new();
-    for gap in &report.gaps {
-        gapped.insert(gap.device.clone());
-    }
-    for gap in &report.mid_stream_gaps {
-        gapped.insert(gap.device.clone());
-    }
-    if gapped.is_empty() {
-        return Ok(());
-    }
-
-    // GET each gapped peer's manifest (the §2.3 catch-up attestation).
-    let mut manifests: Vec<(DeviceId, Manifest)> = Vec::new();
-    for device in gapped {
-        match get_manifest(s3, bucket, &device).await {
-            Ok(m) => manifests.push((device, m)),
-            // A gapped peer with no manifest yet: nothing to merge this pass;
-            // the gap re-reports next cycle until the peer (or its retiring GC
-            // worker) writes/folds one. Never a cycle-aborting error.
-            Err(ManifestError::S3(e)) if e.is_no_such_key() => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    if manifests.is_empty() {
-        return Ok(());
-    }
-
-    // Merge through the same engine consumer as journal replay (§2.3), then
-    // re-poll to apply entries past the now-seeded cursors.
-    {
-        let mut events = ();
-        let mut consumer = EngineConsumer::new(db, worker.work_root(), &mut events)?;
-        merge_manifests(&manifests, db, &mut consumer)?;
-    }
-    {
-        let mut events = ();
-        let mut consumer = EngineConsumer::new(db, worker.work_root(), &mut events)?;
-        poll(db, s3, bucket, &mut consumer).await?;
+    // Fail closed before `adopt_foreign_originals` if any gapped peer's
+    // manifest could not be fetched/decoded (non-404): adopting while a
+    // peer's manifest is unreadable could mis-adopt its compacted originals.
+    if let Some(fail) = report.manifest_failed.into_iter().next() {
+        return Err(fail.error.into());
     }
     Ok(())
 }
