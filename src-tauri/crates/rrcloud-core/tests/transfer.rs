@@ -3926,6 +3926,35 @@ fn stub_pass_adopts_a_leftover_empty_placeholder() {
 }
 
 #[test]
+fn stub_pass_batches_commits_across_hundreds_of_items_without_truncating_real_files() {
+    let (_tmp, _path, db) = open_db(&dev(DEV_B));
+    let root = tempfile::tempdir().unwrap();
+    // Crosses multiple STUB_COMMIT_BATCH (256) boundaries plus a partial tail.
+    const TOTAL: usize = 600;
+    for i in 0..TOTAL {
+        stage_pending_down(
+            &db,
+            &rel(&format!("2026/12/IMG_{i:04}.NEF")),
+            Kind::Original,
+            false,
+        );
+    }
+    // Put real bytes at one path in the middle of the second batch: must never
+    // be truncated and must stay PendingDown.
+    let populated_rk = rel("2026/12/IMG_0300.NEF");
+    let populated_path = local_target_path(root.path(), &populated_rk, Kind::Original);
+    std::fs::create_dir_all(populated_path.parent().unwrap()).unwrap();
+    std::fs::write(&populated_path, b"real raw bytes").unwrap();
+
+    let stubbed = stub_pending_originals(&db, root.path()).unwrap();
+    assert_eq!(stubbed, TOTAL - 1);
+    assert_eq!(db.items_in_state(ItemState::Stub).unwrap().len(), TOTAL - 1);
+    assert_eq!(h::state_of(&db, &populated_rk), ItemState::PendingDown);
+    assert_eq!(std::fs::read(&populated_path).unwrap(), b"real raw bytes");
+    assert_eq!(db.queue_len(Queue::Down).unwrap(), 1);
+}
+
+#[test]
 fn repair_promotes_a_stub_record_whose_file_holds_its_verified_bytes() {
     let (_tmp, _path, db) = open_db(&dev(DEV_B));
     let root = tempfile::tempdir().unwrap();
