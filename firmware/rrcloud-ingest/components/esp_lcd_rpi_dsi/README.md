@@ -58,14 +58,19 @@ Both were needed to get a picture, and neither is obvious from the Linux drivers
   between packets stops the panel cold. Hence `clock_lane_force_hs`.
 
 Non-burst video mode and disabling low-power blanking transitions are both exposed
-as Kconfig knobs, and both measured unnecessary once the clock lane is continuous.
+as Kconfig knobs. (rrcloud: upstream measured both unnecessary once the clock lane is
+continuous; the dock runs non-burst, see its `main/display.c`.)
 
 ## Bring-up notes
 
-The panel is initialised the way the legacy
-`drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c` does it, deliberately not
-the newer `tc358762.c` path, which also programs the bridge's `LCD_*` timing
-registers and produces wrong colours on clone panels.
+The panel is initialised with the register sequence of the legacy
+`drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c`.
+
+rrcloud: this copy also programs the bridge's `LCD_*` timing registers, as the newer
+`tc358762.c` does (upstream left them out: wrong colours on a clone panel), and brings
+the link up in a different order: video stream and high-speed clock first, then the
+bridge out of reset and configured, with the host asking for no acknowledge to frames
+or commands, and the touch controller's reset released last.
 
 The controller's `PORTA`/`PORTB`/`PORTC` are write-only; reading them back returns
 values unrelated to what was written. `REG_ID` is readable and is the only reliable

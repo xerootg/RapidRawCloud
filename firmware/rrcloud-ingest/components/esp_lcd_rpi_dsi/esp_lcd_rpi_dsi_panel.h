@@ -49,6 +49,11 @@ esp_err_t esp_lcd_panel_rpi_dsi_set_brightness(esp_lcd_panel_handle_t panel, uin
  * panels (LCDCTRL polarities, the video timing generator registers 0x0424..0x0434). */
 esp_err_t esp_lcd_panel_rpi_dsi_bridge_write(esp_lcd_panel_handle_t panel, uint16_t reg, uint32_t val);
 
+/* rrcloud: read or write one register of the display's ATTINY power/backlight
+ * controller over I2C, for bring-up of clone panels (REG_PWM 0x86, REG_PORTC 0x83). */
+esp_err_t esp_lcd_panel_rpi_dsi_attiny_write(esp_lcd_panel_handle_t panel, uint8_t reg, uint8_t val);
+esp_err_t esp_lcd_panel_rpi_dsi_attiny_read(esp_lcd_panel_handle_t panel, uint8_t reg, uint8_t *val);
+
 #ifdef __cplusplus
 }
 #endif

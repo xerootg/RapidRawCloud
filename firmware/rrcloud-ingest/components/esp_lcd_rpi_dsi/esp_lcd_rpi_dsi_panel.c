@@ -63,15 +63,20 @@ static const char *TAG = "rpi_dsi";
 #define LCDCTRL              0x0420
 #define SPICMR               0x0450
 #define SYSCTRL              0x0464
+#define LCD_HS_HBP           0x0424   // rrcloud
+#define LCD_HDISP_HFP        0x0428   // rrcloud
+#define LCD_VS_VBP           0x042c   // rrcloud
+#define LCD_VDISP_VFP        0x0430   // rrcloud
 
 #define DSI_LANEENABLE_CLOCK (1 << 0)
 #define DSI_LANEENABLE_D0    (1 << 1)
 
-/* The bridge init sequence, verbatim from rpi_touchscreen_prepare(). Note that
- * LCDCTRL 0x00100150 decodes to VSDELAY(1) | RGB888 | UNK6 | VTGEN, and that the
- * LCD_HS_HBP / LCD_HDISP_HFP / LCD_VS_VBP / LCD_VDISP_VFP timing registers are
- * deliberately left at their reset values -- programming them is what the newer
- * tc358762.c does differently. */
+/* The bridge init sequence from rpi_touchscreen_prepare(). LCDCTRL 0x00100150
+ * decodes to VSDELAY(1) | RGB888 | UNK6 | VTGEN.
+ * rrcloud: upstream left the LCD_HS_HBP / LCD_HDISP_HFP / LCD_VS_VBP / LCD_VDISP_VFP
+ * timing registers at their reset values. panel_rpi_dsi_init() now writes them from
+ * the video timing just before STARTPPI, as the newer tc358762.c does: with them unset
+ * the bridge only held a picture on one hand-found timing. */
 typedef struct {
     uint16_t reg;
     uint32_t val;
@@ -109,6 +114,8 @@ typedef struct {
     i2c_master_dev_handle_t attiny;
     uint8_t virtual_channel;
     uint8_t brightness;
+    esp_lcd_video_timing_t timing;   // rrcloud: for the bridge's LCD timing registers
+    bool disable_lp;                 // rrcloud: the host's low-power setting, restored after bridge init
     // saved originals of the MIPI DPI panel
     esp_err_t (*del)(esp_lcd_panel_t *panel);
     esp_err_t (*init)(esp_lcd_panel_t *panel);
@@ -171,18 +178,28 @@ static esp_err_t rpi_dsi_power_on(rpi_dsi_panel_t *ctx)
     vTaskDelay(pdMS_TO_TICKS(10));
     ESP_RETURN_ON_ERROR(rpi_dsi_attiny_write(ctx, REG_PORTC, PC_LED_EN), TAG, "PORTC write failed");
     vTaskDelay(pdMS_TO_TICKS(80));
+    // rrcloud: "the initial state of the Atmel is not defined" (Linux probe), so start dark
+    ESP_RETURN_ON_ERROR(rpi_dsi_attiny_write(ctx, REG_PWM, 0), TAG, "PWM write failed");
+    return ESP_OK;
+}
 
+/* rrcloud: split from rpi_dsi_power_on() so it can run after the video stream and the
+ * high-speed clock are up; see panel_rpi_dsi_init(). The touch controller's reset is
+ * released separately, last. */
+static esp_err_t rpi_dsi_bridge_release(rpi_dsi_panel_t *ctx)
+{
     /* Deassert the bridge and LCD resets. In Linux this is NOT part of
      * attiny_lcd_power_enable(): the ATTINY exposes a gpio_chip whose GPIO 0
      * (RST_BRIDGE_N) maps to PC_RST_BRIDGE_N | PC_RST_LCD_N, and the tc358762's
      * vddc-supply is a regulator-fixed hanging off that GPIO, so the release only
      * happens later, when the bridge driver probes. Without it the TC358762 sits
-     * in reset and ignores every register write. PC_RST_TP_N rides along: it is
-     * GPIO 1, the touch controller's reset, harmless when touch is unused. */
+     * in reset and ignores every register write.
+     * rrcloud: PC_RST_TP_N (GPIO 1, the touch controller's reset) no longer rides
+     * along; panel_rpi_dsi_init() releases it last. */
     ESP_RETURN_ON_ERROR(rpi_dsi_attiny_write(ctx, REG_PORTC,
-                                             PC_LED_EN | PC_RST_BRIDGE_N | PC_RST_LCD_N | PC_RST_TP_N),
+                                             PC_LED_EN | PC_RST_BRIDGE_N | PC_RST_LCD_N),   // rrcloud
                         TAG, "releasing the bridge reset failed");
-    vTaskDelay(pdMS_TO_TICKS(8));
+    vTaskDelay(pdMS_TO_TICKS(10));   // rrcloud: was 8
 
     /* The tail of attiny_gpio_set() for RST_BRIDGE_N: the ATTINY has its own
      * back-channel to the bridge's registers, and pokes 0x0000 into bridge
@@ -238,10 +255,17 @@ esp_err_t esp_lcd_new_panel_rpi_dsi(esp_lcd_panel_io_handle_t io,
     ctx->io = io;
     ctx->virtual_channel = vendor_config->mipi_config.dpi_config->virtual_channel;
     ctx->brightness = vendor_config->brightness ? vendor_config->brightness : 255;
+    ctx->timing = vendor_config->mipi_config.dpi_config->video_timing;   // rrcloud
+    ctx->disable_lp = vendor_config->mipi_config.dpi_config->flags.disable_lp;   // rrcloud
 
     ESP_GOTO_ON_ERROR(esp_lcd_new_panel_dpi(vendor_config->mipi_config.dsi_bus,
                                             vendor_config->mipi_config.dpi_config, ret_panel), err, TAG,
                       "create MIPI DPI panel failed");
+
+    /* rrcloud: esp_lcd_new_panel_dpi() asks the panel to acknowledge every frame. This
+     * bridge never turns the bus around during video, and the host waiting for an answer
+     * that does not come is a way to stall the stream. No Raspberry Pi host requests it. */
+    mipi_dsi_host_ll_dpi_enable_frame_ack(ctx->hal->host, false);
 
     if (vendor_config->flags.non_burst_video) {
         // esp_lcd_new_panel_dpi() has just hardcoded burst mode; the video stream is
@@ -281,7 +305,10 @@ static esp_err_t panel_rpi_dsi_del(esp_lcd_panel_t *panel)
 static esp_err_t panel_rpi_dsi_reset(esp_lcd_panel_t *panel)
 {
     rpi_dsi_panel_t *ctx = panel->user_data;
-    rpi_dsi_power_off(ctx);
+    /* rrcloud: was the whole power-off sequence. No reference runs that before a first
+     * power-on: Linux only darkens the backlight at probe. rpi_dsi_power_on() asserts
+     * the resets itself. */
+    rpi_dsi_attiny_write(ctx, REG_PWM, 0);
     return ESP_OK;
 }
 
@@ -305,20 +332,47 @@ static esp_err_t panel_rpi_dsi_init(esp_lcd_panel_t *panel)
 
     ESP_RETURN_ON_ERROR(rpi_dsi_power_on(ctx), TAG, "powering on the panel failed");
 
+    /* rrcloud: order changed. The bridge takes its register writes as low-power packets
+     * and needs the high-speed clock running to do it, so the video stream starts first,
+     * the clock lane is held in high speed, and only then is the bridge let out of reset
+     * and configured. The host must not wait for an acknowledge to those writes either.
+     * In video mode the host sends commands in low power only if that is enabled, which
+     * the disable_lp flag turns off, so it is forced on for the writes and put back after.
+     * The clock lane is forced whatever the bus was created with: this panel does not
+     * work without it (the continuous_clock flag says as much). */
+    ESP_RETURN_ON_ERROR(ctx->init(panel), TAG, "starting the DPI video stream failed");
+    mipi_dsi_host_ll_set_clock_lane_state(ctx->hal->host, MIPI_DSI_LL_CLOCK_LANE_STATE_HS);
+    mipi_dsi_host_ll_enable_cmd_ack(ctx->hal->host, false);
+    mipi_dsi_host_ll_dpi_enable_lp_command(ctx->hal->host, true);
+
+    ESP_RETURN_ON_ERROR(rpi_dsi_bridge_release(ctx), TAG, "releasing the bridge failed");
+
     for (size_t i = 0; i < sizeof(s_bridge_init) / sizeof(s_bridge_init[0]); i++) {
+        if (s_bridge_init[i].reg == PPI_STARTPPI) {
+            // rrcloud: the bridge's own LCD timing, as tc358762_init() programs it before starting
+            const esp_lcd_video_timing_t *t = &ctx->timing;
+            rpi_dsi_bridge_write(ctx, LCD_HS_HBP, (uint32_t)t->hsync_back_porch << 16 | t->hsync_pulse_width);
+            rpi_dsi_bridge_write(ctx, LCD_HDISP_HFP, (uint32_t)t->hsync_front_porch << 16 | t->h_size);
+            rpi_dsi_bridge_write(ctx, LCD_VS_VBP, (uint32_t)t->vsync_back_porch << 16 | t->vsync_pulse_width);
+            rpi_dsi_bridge_write(ctx, LCD_VDISP_VFP, (uint32_t)t->vsync_front_porch << 16 | t->v_size);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
         rpi_dsi_bridge_write(ctx, s_bridge_init[i].reg, s_bridge_init[i].val);
         if (s_bridge_init[i].delay_ms) {
             vTaskDelay(pdMS_TO_TICKS(s_bridge_init[i].delay_ms));
         }
     }
 
-    // Read a register back before any video starts. If the bridge answers, the DSI
-    // link works in low-power mode and the init writes landed, which separates a
-    // link problem from a video-mode problem.
-    // now let the DPI panel start streaming video into the bridge
-    ESP_RETURN_ON_ERROR(ctx->init(panel), TAG, "starting the DPI video stream failed");
+    mipi_dsi_host_ll_dpi_enable_lp_command(ctx->hal->host, !ctx->disable_lp);   // rrcloud
 
-    // PA_LCD_LR was already set by the power-on sequence, so only the backlight is left
+    /* rrcloud: the touch controller comes out of reset last. The caller probes it as soon
+     * as this returns, and an FT5x06 needs time after reset before it answers (Linux's
+     * edt-ft5x06 waits 300 ms). */
+    ESP_RETURN_ON_ERROR(rpi_dsi_attiny_write(ctx, REG_PORTC,
+                                             PC_LED_EN | PC_RST_BRIDGE_N | PC_RST_LCD_N | PC_RST_TP_N),
+                        TAG, "releasing the touch reset failed");
+    vTaskDelay(pdMS_TO_TICKS(300));
+
     ESP_RETURN_ON_ERROR(rpi_dsi_attiny_write(ctx, REG_PWM, ctx->brightness), TAG, "backlight on failed");
     return ESP_OK;
 }
@@ -342,6 +396,18 @@ esp_err_t esp_lcd_panel_rpi_dsi_bridge_write(esp_lcd_panel_handle_t panel, uint1
     ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid panel handle");
     rpi_dsi_bridge_write(panel->user_data, reg, val);   // rrcloud
     return ESP_OK;
+}
+
+esp_err_t esp_lcd_panel_rpi_dsi_attiny_write(esp_lcd_panel_handle_t panel, uint8_t reg, uint8_t val)   // rrcloud
+{
+    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid panel handle");
+    return rpi_dsi_attiny_write(panel->user_data, reg, val);
+}
+
+esp_err_t esp_lcd_panel_rpi_dsi_attiny_read(esp_lcd_panel_handle_t panel, uint8_t reg, uint8_t *val)   // rrcloud
+{
+    ESP_RETURN_ON_FALSE(panel && val, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
+    return rpi_dsi_attiny_read(panel->user_data, reg, val);
 }
 
 #endif // SOC_MIPI_DSI_SUPPORTED

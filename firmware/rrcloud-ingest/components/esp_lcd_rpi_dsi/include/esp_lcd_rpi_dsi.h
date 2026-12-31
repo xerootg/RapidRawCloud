@@ -16,10 +16,14 @@
  * has been told to power the panel rail. The sequence implemented here is
  * the one from the legacy Linux driver
  * drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c, which mirrors what
- * the Raspberry Pi firmware does under FKMS -- deliberately *not* the newer
- * drivers/gpu/drm/bridge/tc358762.c path, which additionally programs the
- * bridge's own LCD_* timing registers and is the one that produces wrong
- * colors on these clone panels.
+ * the Raspberry Pi firmware does under FKMS.
+ * rrcloud: plus the bridge's own LCD_* timing registers, as the newer
+ * drivers/gpu/drm/bridge/tc358762.c programs them, and in a different order:
+ * the video stream and the high-speed clock come up first, then the bridge is
+ * released from reset and configured (see panel_rpi_dsi_init()). Upstream
+ * left the timing registers out because they gave wrong colours on a clone;
+ * on the Hosyond 5-inch panel the picture is right with them and only held
+ * on one hand-found timing without.
  *
  * Two things are needed that neither kernel driver makes obvious, and without
  * either one the panel just sits there white with its backlight on:
@@ -27,7 +31,7 @@
  *  - The bridge and LCD resets have to be released explicitly. In Linux that is
  *    not part of the panel power-on at all: it happens when the bridge driver
  *    probes, through a regulator hanging off the controller's gpio_chip, whose
- *    GPIO 0 drives PC_RST_BRIDGE_N | PC_RST_LCD_N. See rpi_dsi_power_on().
+ *    GPIO 0 drives PC_RST_BRIDGE_N | PC_RST_LCD_N. See rpi_dsi_bridge_release().
  *  - The DSI clock lane must stay in high speed continuously. The bridge builds
  *    its DPI pixel clock from that lane, so the IDF default of parking it in
  *    low-power between packets stops the panel cold. Set
@@ -133,6 +137,9 @@ typedef struct {
     /* rrcloud: I2C clock for the FT5x06 (0 = 100 kHz). The controller runs at 400 kHz; the
      * panel's ATTINY, which bit-bangs, stays at 100 kHz regardless. */
     uint32_t touch_scl_speed_hz;
+    /* rrcloud: frame buffers the DPI panel allocates (0 = 1). With two, the caller draws
+     * into the one not being sent and swaps with esp_lcd_panel_draw_bitmap(). */
+    uint8_t num_fbs;
     struct {
         uint32_t continuous_clock: 1; /*!< Keep the clock lane in HS. Required, see the notes above */
         uint32_t non_burst_video: 1;  /*!< Non-burst with sync pulses instead of the IDF's burst default */

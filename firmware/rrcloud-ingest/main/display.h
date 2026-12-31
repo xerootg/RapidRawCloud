@@ -26,7 +26,13 @@ typedef struct {
 esp_err_t display_dsi_retime(const display_dsi_timing_t *t);
 void display_dsi_get_timing(display_dsi_timing_t *out);
 esp_err_t display_dsi_bridge_write(uint16_t reg, uint32_t val);
+/* One register of the Pi display's ATTINY power/backlight controller: written when
+ * `write` is set, otherwise read into `read`. */
+esp_err_t display_dsi_attiny_reg(uint8_t reg, const uint8_t *write, uint8_t *read);
 void display_dsi_test_pattern(bool on);
 void display_dsi_dump_framebuffer(void);
 void display_touch_poll(bool on);
+/* Time the LVGL task spent working since the last call (and the longest single
+ * stretch, and the number of passes), out of window_us; reading restarts the count. */
+void display_ui_load(int64_t *window_us, int64_t *busy_us, int64_t *max_us, uint32_t *calls);
 #endif

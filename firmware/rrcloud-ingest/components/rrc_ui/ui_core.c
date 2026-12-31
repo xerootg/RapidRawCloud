@@ -454,15 +454,60 @@ static void update_statusbar(void)
     }
 }
 
+/* The sleep shield (go_sleep) is a black cover over the whole screen. It comes off
+ * once the screen is awake, the touch that woke it has been lifted, and a status
+ * fetched after the wake has been drawn: a panel whose backlight cannot be switched
+ * off stays readable while "off", and must show neither the page it fell asleep on
+ * nor, on waking, values from before the sleep. The wait for that status is bounded:
+ * the request queues behind whatever the API worker is doing (a Wi-Fi scan takes
+ * seconds), and a black screen that ignores touches must not last that long. */
+#define WAKE_STATUS_WAIT_MS 1000
+static bool shield_released, wake_pending;
+static lv_timer_t *wake_timer;
+
+static void shield_drop_if_ready(void);
+
+static void wake_timeout_cb(lv_timer_t *t)
+{
+    (void)t;
+    wake_timer = NULL;   /* one-shot: LVGL deletes it after this call */
+    wake_pending = false;
+    shield_drop_if_ready();
+}
+
+static void wake_wait_start(void)
+{
+    wake_pending = true;
+    if (wake_timer) lv_timer_delete(wake_timer);
+    wake_timer = lv_timer_create(wake_timeout_cb, WAKE_STATUS_WAIT_MS, NULL);
+    if (wake_timer) { lv_timer_set_repeat_count(wake_timer, 1); lv_timer_set_auto_delete(wake_timer, true); }
+    else wake_pending = false;
+}
+
+static void wake_wait_stop(void)
+{
+    wake_pending = false;
+    if (wake_timer) { lv_timer_delete(wake_timer); wake_timer = NULL; }
+}
+
+static void shield_drop_if_ready(void)
+{
+    if (shield && !asleep && shield_released && !wake_pending) { lv_obj_delete_async(shield); shield = NULL; }
+}
+
 static void status_loaded(int status, const cJSON *json, void *ud)
 {
     (void)ud;
     status_inflight = false;
-    if (status != 200 || !json) return;
-    cJSON_Delete(status_doc);
-    status_doc = cJSON_Duplicate(json, true);
-    update_statusbar();
-    if (!showing_placeholder && cur_page()->on_status) cur_page()->on_status(status_doc);
+    if (status == 200 && json) {
+        cJSON_Delete(status_doc);
+        status_doc = cJSON_Duplicate(json, true);
+        update_statusbar();
+        if (!showing_placeholder && cur_page()->on_status) cur_page()->on_status(status_doc);
+    }
+    /* also after a failed fetch: there is nothing fresher to wait for */
+    if (!asleep) wake_wait_stop();
+    shield_drop_if_ready();
 }
 
 static void poll_cb(lv_timer_t *t)
@@ -653,12 +698,14 @@ static void shield_cb(lv_event_t *e)
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_PRESSED && asleep) {
         asleep = false;
+        wake_wait_start();
         apply_display_config();
         lv_display_trigger_activity(disp);
         poll_cb(NULL);
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         /* the touch that woke the screen must not also press what is underneath */
-        if (shield) { lv_obj_delete_async(shield); shield = NULL; }
+        shield_released = true;
+        shield_drop_if_ready();
     }
 }
 
@@ -672,10 +719,14 @@ static void go_sleep(void)
         if (ui_editor_is_open()) ui_editor_done(NULL);
         ui_nav_rebuild();
     }
+    shield_released = false;
+    wake_wait_stop();
     if (!shield) {
         shield = lv_obj_create(lv_layer_sys());
         lv_obj_remove_style_all(shield);
         lv_obj_set_size(shield, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_style_bg_color(shield, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(shield, LV_OPA_COVER, 0);
         lv_obj_add_flag(shield, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(shield, shield_cb, LV_EVENT_ALL, NULL);
     }
@@ -685,7 +736,8 @@ static void wake(void)
 {
     if (!asleep) return;
     asleep = false;
-    if (shield) { lv_obj_delete(shield); shield = NULL; }
+    wake_wait_start();
+    shield_released = true;
     apply_display_config();
     lv_display_trigger_activity(disp);
     poll_cb(NULL);

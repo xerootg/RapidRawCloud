@@ -133,6 +133,7 @@ esp_err_t esp_lcd_rpi_dsi_start(const esp_lcd_rpi_dsi_config_t *config,
         .in_color_format = config->in_color_format ? config->in_color_format : LCD_COLOR_FMT_RGB888,
         .out_color_format = LCD_COLOR_FMT_RGB888,
         .video_timing = config->timing,
+        .num_fbs = config->num_fbs,   // rrcloud
         .flags.disable_lp = config->flags.disable_lp,
     };
     esp_lcd_rpi_dsi_vendor_config_t vendor_config = {

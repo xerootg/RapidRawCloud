@@ -47,7 +47,8 @@ menu "Raspberry Pi DSI display"
         default n
         help
             Troubleshooting knob. Measured to be unnecessary: burst works fine once the
-            clock lane is continuous.
+            clock lane is continuous. (rrcloud: the dock sets this from its own config,
+            and runs non-burst.)
 
     config ESP_LCD_RPI_DSI_DISABLE_LP
         bool "Disable low-power transitions during blanking"

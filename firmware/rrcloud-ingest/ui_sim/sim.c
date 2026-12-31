@@ -510,6 +510,10 @@ int main(int argc, char **argv)
     run(33000);   /* ≤ 15 s until the periodic config refresh sees the new timeout, then 15 s idle */
     CHECK(rrc_ui_asleep(), "screen did not sleep after the timeout");
     CHECK(fake.backlight == 0, "backlight still on while asleep (%d)", fake.backlight);
+    /* a panel whose backlight cannot be switched off must show nothing while asleep */
+    run(50);
+    { size_t lit = 0; for (size_t i = 0; i < PIXELS; i++) lit += shown[i] != 0;
+      CHECK(lit == 0, "%zu pixels still lit while asleep", lit); }
     nav(3);      /* lands on the shield: wakes only */
     CHECK(!rrc_ui_asleep(), "touch did not wake the screen");
     CHECK(find("Uploaded by this dock"), "the waking touch navigated away");
@@ -530,8 +534,16 @@ int main(int argc, char **argv)
     CHECK(find("Identity"), "correct password did not unlock");
     rrc_ui_user_key();
     CHECK(rrc_ui_asleep(), "user key did not sleep the screen");
+    run(50);
     rrc_ui_user_key();
     CHECK(!rrc_ui_asleep(), "user key did not wake the screen");
+    /* awake, but nothing from before the sleep may show until a fresh status is drawn */
+    run(5);
+    { size_t lit = 0; for (size_t i = 0; i < PIXELS; i++) lit += shown[i] != 0;
+      CHECK(lit == 0, "%zu pixels of the old screen shown right after waking", lit); }
+    run(300);
+    { size_t lit = 0; for (size_t i = 0; i < PIXELS; i++) lit += shown[i] != 0;
+      CHECK(lit != 0, "screen still black after the status arrived"); }
 
     /* Leak check: walk every tab and sub-page a few times, come back to Status. */
     cJSON_ReplaceItemInObject(fake_config, "admin_auth", cJSON_CreateFalse());

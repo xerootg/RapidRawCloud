@@ -36,6 +36,7 @@
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_check.h"
+#include "esp_attr.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -73,10 +74,9 @@ static const char *TAG = "display";
 
 static esp_lcd_panel_handle_t panel;
 static esp_lcd_touch_handle_t touch;
-#if CONFIG_RRC_DISPLAY_ST7701
-static SemaphoreHandle_t vsync_sem;
-#endif
+static SemaphoreHandle_t vsync_sem;   /* given at each frame boundary; both panels swap buffers on it */
 static lv_display_t *disp;
+#define UI_TASK_PRIO 5   /* above the sync/upload tasks (4), below the USB host tasks (6, 7); see display_start */
 static SemaphoreHandle_t touch_mtx;   /* the touch handle is replaced while the DSI link is re-timed */
 
 #if CONFIG_RRC_DISPLAY_ST7701
@@ -262,7 +262,47 @@ static esp_err_t touch_init(void)
 static esp_lcd_rpi_dsi_handle_t rpi;
 static i2c_master_bus_handle_t rpi_i2c;
 static esp_lcd_rpi_dsi_config_t rpi_cfg;
-static uint8_t *rpi_fb;   /* the DPI framebuffer, 800x480, native orientation */
+/* Two DPI framebuffers, 800x480, native orientation. The driver scans one out while
+ * everything here draws into the other (rpi_fb); rpi_present() swaps them at a frame
+ * boundary. Drawing into the buffer being scanned tore the picture on every redraw. */
+static uint8_t *rpi_fbs[2];
+static uint8_t *rpi_fb;       /* the back buffer: the one to draw into */
+static int rpi_dirty_y1 = INT32_MAX, rpi_dirty_y2 = -1;   /* native rows drawn since the last swap */
+static int64_t rpi_vsync_wait_us;   /* time rpi_present() spent blocked, for display_ui_load() */
+
+static bool IRAM_ATTR rpi_on_refresh_done(esp_lcd_panel_handle_t p, esp_lcd_dpi_panel_event_data_t *ed, void *ctx)
+{
+    (void)p; (void)ed; (void)ctx;
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(vsync_sem, &woken);
+    return woken == pdTRUE;
+}
+
+/* Show the back buffer, of which native rows y1..y2 changed, and make the buffer that
+ * was showing the new back buffer with the same rows brought up to date. Called under
+ * the LVGL lock. The driver switches buffers when the frame it is sending ends, so the
+ * wait is one frame, two when the request lands on a boundary; the timeout only matters
+ * if the stream has stopped. */
+static void rpi_present(int y1, int y2)
+{
+    if (!panel || !rpi_fb || y2 < y1) return;
+    const size_t row = BOARD_LCD_H_RES * RPI_BPP;
+    uint8_t *shown = rpi_fb, *next = rpi_fb == rpi_fbs[0] ? rpi_fbs[1] : rpi_fbs[0];
+    esp_lcd_panel_draw_bitmap(panel, 0, y1, BOARD_LCD_H_RES, y2 + 1, shown + (size_t)y1 * row);   /* writes the rows back from the cache and switches */
+    int64_t t0 = esp_timer_get_time();
+    xSemaphoreTake(vsync_sem, 0);   /* a boundary before the switch was requested does not count */
+    xSemaphoreTake(vsync_sem, pdMS_TO_TICKS(50));
+    /* The driver's interrupt reads which buffer to send next before it reports the
+     * boundary, and runs on the other core: a boundary reported right after the request
+     * may have restarted on the old buffer. Wait for the next one then. */
+    if (esp_timer_get_time() - t0 < 1000) xSemaphoreTake(vsync_sem, pdMS_TO_TICKS(50));
+    rpi_vsync_wait_us += esp_timer_get_time() - t0;
+    memcpy(next + (size_t)y1 * row, shown + (size_t)y1 * row, (size_t)(y2 - y1 + 1) * row);
+    /* now, because a later swap only writes back the rows drawn for it */
+    esp_cache_msync(next + (size_t)y1 * row, (size_t)(y2 - y1 + 1) * row, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    rpi_fb = next;
+    rpi_dirty_y1 = INT32_MAX; rpi_dirty_y2 = -1;
+}
 
 static void backlight_set(int pct)
 {
@@ -274,9 +314,14 @@ static void backlight_set(int pct)
 /* Bring the driver up on the bus with rpi_cfg and take the framebuffer. */
 static esp_err_t rpi_panel_up(void)
 {
+    if (!vsync_sem) vsync_sem = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(vsync_sem, ESP_ERR_NO_MEM, TAG, "vsync semaphore");
+    rpi_cfg.num_fbs = 2;
     ESP_RETURN_ON_ERROR(esp_lcd_rpi_dsi_start(&rpi_cfg, &rpi), TAG, "rpi_dsi");
-    void *fb = NULL;
-    esp_err_t e = esp_lcd_dpi_panel_get_frame_buffer(esp_lcd_rpi_dsi_get_panel(rpi), 1, &fb);
+    void *fb = NULL, *fb1 = NULL;
+    esp_lcd_dpi_panel_event_callbacks_t cbs = {.on_refresh_done = rpi_on_refresh_done};
+    esp_err_t e = esp_lcd_dpi_panel_get_frame_buffer(esp_lcd_rpi_dsi_get_panel(rpi), 2, &fb, &fb1);
+    if (e == ESP_OK) e = esp_lcd_dpi_panel_register_event_callbacks(esp_lcd_rpi_dsi_get_panel(rpi), &cbs, NULL);
     if (e != ESP_OK) {   /* a driver left running would keep the I2C bus and the DSI host */
         ESP_LOGE(TAG, "framebuffer: %s", esp_err_to_name(e));
         esp_lcd_rpi_dsi_stop(rpi);
@@ -285,9 +330,13 @@ static esp_err_t rpi_panel_up(void)
     }
     panel = esp_lcd_rpi_dsi_get_panel(rpi);
     touch = esp_lcd_rpi_dsi_get_touch(rpi);
-    rpi_fb = fb;
-    memset(rpi_fb, 0, BOARD_LCD_H_RES * BOARD_LCD_V_RES * RPI_BPP);
-    esp_cache_msync(rpi_fb, BOARD_LCD_H_RES * BOARD_LCD_V_RES * RPI_BPP, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    rpi_fbs[0] = fb; rpi_fbs[1] = fb1;
+    for (int i = 0; i < 2; i++) {
+        memset(rpi_fbs[i], 0, BOARD_LCD_H_RES * BOARD_LCD_V_RES * RPI_BPP);
+        esp_cache_msync(rpi_fbs[i], BOARD_LCD_H_RES * BOARD_LCD_V_RES * RPI_BPP, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    }
+    rpi_fb = rpi_fbs[1];   /* the driver starts on the first */
+    rpi_dirty_y1 = INT32_MAX; rpi_dirty_y2 = -1;
     return ESP_OK;
 }
 
@@ -311,31 +360,22 @@ static esp_err_t rpi_panel_init(void)
     rpi_cfg.ldo_voltage_mv = BOARD_DSI_PHY_LDO_MV;
     rpi_cfg.brightness = 255;
     rpi_cfg.touch_scl_speed_hz = 400000;
-    /* Link timing, measured on the Hosyond 5-inch panel with the console's
-     * `dsi-timing` (every setting below was A/B'd by eye on the panel):
-     *   - the lane rate is exactly 24x the pixel clock. The bridge derives its DPI
-     *     pixel clock from the DSI clock lane (lane / 24 for RGB888 on one lane); any
-     *     other ratio has it clocking pixels out at a different rate than they
-     *     arrive, and the driver's defaults (700 Mbit/s for 26 MHz) dropped every
-     *     other pixel;
-     *   - the P4 makes the pixel clock from PLL_F240M with an integer divider and the
-     *     D-PHY PLL from 20 MHz in even multiples, so the exact-24x pairs are
-     *     26.67/640, 30/720 and 40/960. Faint column banding on this glass got weaker
-     *     with every step up; 40 MHz is where it was no longer visible;
-     *   - the porches are then stretched to hold the glass at 60 Hz (1056 x 631; the
-     *     2026 kernel fix for the genuine panel's timing uses the same 20/26/210 line).
-     *     They also matter for the host: it programs its line in lane byte clocks,
-     *     and the legacy hfp of 1 pixel (3 bytes) cannot hold a blanking packet;
-     *   - burst mode. Non-burst with sync pulses worked just as well and LP
-     *     excursions in blanking made no difference either way. */
+    /* Link timing for the Hosyond 5-inch panel: 600 Mbit/s, 26 MHz, non-burst with sync
+     * pulses, about 47 Hz. These are the values other ESP32-P4 projects run this panel
+     * family on, and the picture was checked by eye on the panel with them, steady under
+     * sync load. An earlier version ran 960 Mbit/s / 40 MHz in burst mode with the lane at
+     * exactly 24x the pixel clock, the one combination that held a picture while the
+     * driver left the bridge's own timing registers unset; the driver writes them now
+     * (components/esp_lcd_rpi_dsi), and that combination no longer gives a picture. Try
+     * others live with the console's `dsi-timing`. */
     rpi_cfg.timing = (esp_lcd_video_timing_t){
         .h_size = ESP_LCD_RPI_DSI_H_RES, .v_size = ESP_LCD_RPI_DSI_V_RES,
-        .hsync_pulse_width = 20, .hsync_back_porch = 26, .hsync_front_porch = 210,
-        .vsync_pulse_width = 2, .vsync_back_porch = 21, .vsync_front_porch = 128,
+        .hsync_pulse_width = 2, .hsync_back_porch = 46, .hsync_front_porch = 210,
+        .vsync_pulse_width = 20, .vsync_back_porch = 4, .vsync_front_porch = 22,
     };
-    rpi_cfg.dpi_clock_freq_mhz = 40.0f;
-    rpi_cfg.lane_bit_rate_mbps = 24.0f * rpi_cfg.dpi_clock_freq_mhz;
-    rpi_cfg.flags.non_burst_video = 0;
+    rpi_cfg.dpi_clock_freq_mhz = 26.0f;
+    rpi_cfg.lane_bit_rate_mbps = 600.0f;
+    rpi_cfg.flags.non_burst_video = 1;
     rpi_cfg.flags.disable_lp = 0;
     esp_err_t e = rpi_panel_up();
     if (e != ESP_OK) { i2c_del_master_bus(rpi_i2c); rpi_i2c = NULL; }
@@ -375,7 +415,7 @@ void display_dsi_test_pattern(bool on)
             row[x * 3] = b; row[x * 3 + 1] = g; row[x * 3 + 2] = r;
         }
     }
-    esp_cache_msync(rpi_fb, BOARD_LCD_H_RES * BOARD_LCD_V_RES * RPI_BPP, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    rpi_present(0, BOARD_LCD_V_RES - 1);
     lv_unlock();
 }
 
@@ -420,6 +460,16 @@ esp_err_t display_dsi_bridge_write(uint16_t reg, uint32_t val)
     return e;
 }
 
+esp_err_t display_dsi_attiny_reg(uint8_t reg, const uint8_t *write, uint8_t *read)
+{
+    lv_lock();   /* as above; the touch task shares the bus, and the I2C driver serializes transfers */
+    esp_err_t e = !panel ? ESP_ERR_INVALID_STATE
+                : write ? esp_lcd_panel_rpi_dsi_attiny_write(panel, reg, *write)
+                : esp_lcd_panel_rpi_dsi_attiny_read(panel, reg, read);
+    lv_unlock();
+    return e;
+}
+
 esp_err_t display_dsi_retime(const display_dsi_timing_t *t)
 {
     if (!rpi || !disp || !touch_mtx) return ESP_ERR_INVALID_STATE;
@@ -453,8 +503,7 @@ esp_err_t display_dsi_retime(const display_dsi_timing_t *t)
 
 /* Partial mode: `area` is in the UI's (rotated) coordinates and `px` holds it row
  * by row. Copy it, turned as the display rotation says, straight into its place in
- * the native-orientation framebuffer, then write the touched rows back from the
- * cache (the DPI DMA reads PSRAM). */
+ * the native-orientation back buffer; the last area of a redraw swaps the buffers. */
 static void flush_rotated_cb(lv_display_t *d, const lv_area_t *area, uint8_t *px)
 {
     if (pattern_hold || !rpi_fb) { lv_display_flush_ready(d); return; }   /* held pattern, or a re-time that failed */
@@ -491,8 +540,9 @@ static void flush_rotated_cb(lv_display_t *d, const lv_area_t *area, uint8_t *px
     } else {
         lv_draw_sw_rotate(px, dst, w, h, src_stride, row, rot, cf);
     }
-    esp_cache_msync(rpi_fb + a.y1 * row, (size_t)(a.y2 - a.y1 + 1) * row,
-                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    if (a.y1 < rpi_dirty_y1) rpi_dirty_y1 = a.y1;
+    if (a.y2 > rpi_dirty_y2) rpi_dirty_y2 = a.y2;
+    if (lv_display_flush_is_last(d)) rpi_present(rpi_dirty_y1, rpi_dirty_y2);
     lv_display_flush_ready(d);
 }
 
@@ -635,11 +685,40 @@ static void worker_task(void *arg)
     }
 }
 
+/* What the UI costs the tasks below it: the time the LVGL task spends in its passes (it
+ * outranks the sync tasks, so that time is taken from them on its core), and the
+ * longest single pass. Time blocked waiting for a frame boundary is left out; time
+ * waiting for the LVGL lock is not, so the figure is an upper bound. Console `ui-load`
+ * reads and restarts the count. */
+static struct { volatile int64_t since_us, busy_us, max_us; volatile uint32_t calls; } ui_load;
+
+void display_ui_load(int64_t *window_us, int64_t *busy_us, int64_t *max_us, uint32_t *calls)
+{
+    int64_t now = esp_timer_get_time();
+    lv_lock();   /* the LVGL task updates the counters with this lock held */
+    *window_us = now - ui_load.since_us; *busy_us = ui_load.busy_us; *max_us = ui_load.max_us; *calls = ui_load.calls;
+    ui_load.since_us = now; ui_load.busy_us = 0; ui_load.max_us = 0; ui_load.calls = 0;
+    lv_unlock();
+}
+
 static void lvgl_task(void *arg)
 {
     (void)arg;
+    ui_load.since_us = esp_timer_get_time();
     for (;;) {
+        int64_t t0 = esp_timer_get_time();
+#if CONFIG_RRC_DISPLAY_RPI_DSI
+        int64_t blocked0 = rpi_vsync_wait_us;
+#endif
         uint32_t wait = lv_timer_handler();
+        int64_t dt = esp_timer_get_time() - t0;
+#if CONFIG_RRC_DISPLAY_RPI_DSI
+        dt -= rpi_vsync_wait_us - blocked0;
+#endif
+        lv_lock();
+        ui_load.busy_us += dt; ui_load.calls++;
+        if (dt > ui_load.max_us) ui_load.max_us = dt;
+        lv_unlock();
         if (wait < 5) wait = 5;
         if (wait > 50) wait = 50;
         vTaskDelay(pdMS_TO_TICKS(wait));
@@ -690,11 +769,16 @@ esp_err_t display_start(void)
     touch_mtx = xSemaphoreCreateMutex();
     job_q = xQueueCreate(16, sizeof(ui_job_t));
     api_ready = xSemaphoreCreateBinary();
-    /* Below the sync/upload tasks; the worker's stack is internal RAM because
+    /* The UI's three tasks (this worker, touch, LVGL) run at UI_TASK_PRIO, one above
+     * the sync/upload tasks: those are CPU-bound for a whole run (hashing on both
+     * cores), and below them the screen got the processor only when they blocked, so
+     * a tap took seconds to show during a sync. The UI's own work is short bursts
+     * (a status poll a second, redraws of what changed), so it costs a run little.
+     * The worker's stack is internal RAM because
      * api_dispatch can write NVS (flash operations need an internal stack). Sized
      * like the web server's handler task: a config save (NVS write, then the sync
      * engine and Wi-Fi re-reading the config) overran 6 KB. */
-    if (!touch_mtx || !job_q || !api_ready || xTaskCreatePinnedToCore(worker_task, "ui_api", 8192, NULL, 3, NULL, 1) != pdPASS) {
+    if (!touch_mtx || !job_q || !api_ready || xTaskCreatePinnedToCore(worker_task, "ui_api", 8192, NULL, UI_TASK_PRIO, NULL, 1) != pdPASS) {
         log_ring_printf("display: could not start the UI's API worker");
         return ESP_ERR_NO_MEM;
     }
@@ -717,15 +801,14 @@ esp_err_t display_start(void)
     lv_display_set_buffers(disp, fb0, fb1, BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(disp, flush_cb);
 #elif CONFIG_RRC_DISPLAY_RPI_DSI
-    /* LVGL draws the framebuffer's own format (RPI_FMT), so the copy into it converts
-     * nothing. The saved orientation is applied before the UI is built, so the first
+    /* LVGL draws RGB565 and the flush expands it into the RGB888 framebuffer (RPI_BPP). The saved orientation is applied before the UI is built, so the first
      * frame is already the right way up; LVGL swaps the resolutions and rotates touch. */
     lv_display_set_color_format(disp, RPI_LV_CF);
     display_set_rotation(app_config_get()->display_rotation);
     lv_display_set_buffers(disp, b0, NULL, buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(disp, flush_rotated_cb);
 #endif
-    if (touch && xTaskCreatePinnedToCore(touch_task, "touch", 3072, NULL, 2, NULL, 1) != pdPASS) {
+    if (touch && xTaskCreatePinnedToCore(touch_task, "touch", 3072, NULL, UI_TASK_PRIO, NULL, 1) != pdPASS) {
         log_ring_printf("display: could not start the touch task; the screen is view-only");
         touch = NULL;
     }
@@ -740,7 +823,7 @@ esp_err_t display_start(void)
 #endif
 
     rrc_ui_start(&host, disp);
-    if (xTaskCreatePinnedToCoreWithCaps(lvgl_task, "lvgl", 16384, NULL, 2, NULL, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(lvgl_task, "lvgl", 16384, NULL, UI_TASK_PRIO, NULL, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
         log_ring_printf("display: could not start the LVGL task");
         return ESP_ERR_NO_MEM;
     }
