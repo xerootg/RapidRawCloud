@@ -198,6 +198,40 @@ pub struct SyncConfig {
     pub state_dir: PathBuf,
 }
 
+/// Synchronized lifecycle state for the active [`imp::Configured`] engine.
+/// Keeping the handle, in-flight weak ref, background-parked flag, epoch,
+/// foreground cancellation flag, and cached config under one mutex eliminates
+/// TOCTOU races between [`SyncManager::release_for_background`],
+/// [`SyncManager::reacquire_after_foreground`], [`SyncManager::configured`],
+/// and [`SyncManager::spawn_foreground_cycle`].
+#[cfg(feature = "sync")]
+struct EngineSlot {
+    inner: Option<Arc<imp::Configured>>,
+    /// Weak reference to the handle dropped by [`SyncManager::release_for_background`].
+    /// If an in-flight foreground cycle was still holding an `Arc<Configured>`
+    /// clone when the app backgrounded and the user returns before it finishes,
+    /// reacquire upgrades this weak handle atomically instead of calling
+    /// `SyncDb::open` against our own open redb lock.
+    released_in_flight: Weak<imp::Configured>,
+    /// `true` between [`SyncManager::release_for_background`] and
+    /// [`SyncManager::reacquire_after_foreground`] / [`SyncManager::configure`].
+    /// While `true`, foreground commands stay parked rather than stealing
+    /// `state.redb` back from WorkManager (§5.1).
+    parked: bool,
+    /// Monotonic generation bumped on every [`SyncManager::release_for_background`]
+    /// and [`SyncManager::configure`]. Checked after an unlocked `SyncDb::open`
+    /// so a racing background transition or reconfigure never has its decision
+    /// overwritten by an in-flight reopen.
+    epoch: u64,
+    /// Cancellation flag for the currently running foreground cycle, tripped
+    /// by [`SyncManager::release_for_background`] so a backgrounded app stops
+    /// holding `state.redb` promptly instead of starving WorkManager.
+    fg_cancel: rrcloud_core::transfer::CancelFlag,
+    /// The parameters of the last successful [`SyncManager::configure`] call
+    /// (P5 review round-1 major: the §5.1 foreground/background handoff).
+    last_config: Option<(SyncSettings, Credentials, PathBuf, PathBuf)>,
+}
+
 /// The sync lifecycle object (§3.3).
 pub struct SyncManager {
     configured: AtomicBool,
@@ -222,36 +256,14 @@ pub struct SyncManager {
     /// cycle at a time.
     fg_cycle_running: AtomicBool,
     #[cfg(feature = "sync")]
-    inner: std::sync::Mutex<Option<Arc<imp::Configured>>>,
-    /// Weak reference to the handle dropped by [`Self::release_for_background`].
-    /// If an in-flight foreground cycle was still holding an `Arc<Configured>`
-    /// clone when the app backgrounded and the user returns before it finishes,
-    /// [`Self::reacquire_after_foreground`] upgrades this weak handle instead
-    /// of calling `SyncDb::open` against our own open redb lock (which would
-    /// fail with `AlreadyLocked` and strand the app in `NotConfigured`).
+    engine: std::sync::Mutex<EngineSlot>,
+    /// Serializes `SyncDb::open` across concurrent foreground reacquire /
+    /// configure attempts so two foreground calls after a contended `onResume`
+    /// never race each other into a self-inflicted `AlreadyLocked`. Never
+    /// acquired by [`Self::release_for_background`], so `onStop` never blocks
+    /// behind an in-flight open. Lock order: `reopen_lock` -> `engine`.
     #[cfg(feature = "sync")]
-    released_in_flight: std::sync::Mutex<Weak<imp::Configured>>,
-    /// `true` between [`Self::release_for_background`] and
-    /// [`Self::reacquire_after_foreground`] / [`Self::configure`]. While
-    /// `true`, foreground commands must stay parked rather than stealing
-    /// `state.redb` back from WorkManager (§5.1). Once `false` (app is in the
-    /// foreground), [`Self::configured`] self-heals on demand if `onResume`'s
-    /// initial reacquire lost the redb lock race to a finishing worker cycle.
-    #[cfg(feature = "sync")]
-    parked_for_background: AtomicBool,
-    /// Cancellation flag for the currently running foreground cycle, tripped
-    /// by [`Self::release_for_background`] so a backgrounded app stops holding
-    /// `state.redb` promptly instead of starving WorkManager.
-    #[cfg(feature = "sync")]
-    fg_cancel: std::sync::Mutex<rrcloud_core::transfer::CancelFlag>,
-    /// The parameters of the last successful [`Self::configure`] call
-    /// (P5 review round-1 major: the §5.1 foreground/background handoff).
-    /// [`Self::release_for_background`] drops `inner` without forgetting
-    /// these, so [`Self::reacquire_after_foreground`] can reopen the exact
-    /// same engine without the Kotlin side having to resupply settings or
-    /// credentials.
-    #[cfg(feature = "sync")]
-    last_config: std::sync::Mutex<Option<(SyncSettings, Credentials, PathBuf, PathBuf)>>,
+    reopen_lock: std::sync::Mutex<()>,
 }
 
 /// A regular file of length zero: the on-disk shape of a cloud placeholder.
@@ -272,15 +284,16 @@ impl SyncManager {
             last_item_states: std::sync::Mutex::new(std::collections::HashMap::new()),
             fg_cycle_running: AtomicBool::new(false),
             #[cfg(feature = "sync")]
-            inner: std::sync::Mutex::new(None),
+            engine: std::sync::Mutex::new(EngineSlot {
+                inner: None,
+                released_in_flight: Weak::new(),
+                parked: false,
+                epoch: 0,
+                fg_cancel: rrcloud_core::transfer::CancelFlag::new(),
+                last_config: None,
+            }),
             #[cfg(feature = "sync")]
-            released_in_flight: std::sync::Mutex::new(Weak::new()),
-            #[cfg(feature = "sync")]
-            parked_for_background: AtomicBool::new(false),
-            #[cfg(feature = "sync")]
-            fg_cancel: std::sync::Mutex::new(rrcloud_core::transfer::CancelFlag::new()),
-            #[cfg(feature = "sync")]
-            last_config: std::sync::Mutex::new(None),
+            reopen_lock: std::sync::Mutex::new(()),
         })
     }
 
@@ -297,7 +310,7 @@ impl SyncManager {
     pub fn has_configured_once(&self) -> bool {
         #[cfg(feature = "sync")]
         {
-            self.last_config.lock().is_ok_and(|c| c.is_some())
+            self.engine.lock().is_ok_and(|s| s.last_config.is_some())
         }
         #[cfg(not(feature = "sync"))]
         {
@@ -339,6 +352,10 @@ impl SyncManager {
     ) -> Result<(), SyncError> {
         #[cfg(feature = "sync")]
         {
+            let _reopen = self
+                .reopen_lock
+                .lock()
+                .map_err(|_| SyncError::msg("sync manager reopen lock poisoned"))?;
             // Stashed before `imp::Configured::open` consumes the owned
             // params, so a later `release_for_background` /
             // `reacquire_after_foreground` pair can reopen the identical
@@ -349,7 +366,7 @@ impl SyncManager {
                 sync_root.clone(),
                 state_dir.clone(),
             );
-            let configured = imp::Configured::open(settings, creds, sync_root, state_dir)?;
+            let configured = imp::Configured::open(settings, creds, sync_root, state_dir, true)?;
             // Rebuild the in-memory stub mirror from the durable redb records
             // this `Configured` just reopened (§3.5): the mirror is written
             // only in-process by create_stub/ensure_local/run_evictor, so
@@ -357,6 +374,18 @@ impl SyncManager {
             // would read as a non-stub after restart and every guard site
             // would touch the 0-byte placeholder as content.
             let stubs = configured.stub_paths()?;
+            {
+                let mut slot = self
+                    .engine
+                    .lock()
+                    .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                slot.inner = Some(Arc::new(configured));
+                slot.released_in_flight = Weak::new();
+                slot.parked = false;
+                slot.epoch = slot.epoch.wrapping_add(1);
+                slot.last_config = Some(cached);
+                self.configured.store(true, Ordering::SeqCst);
+            }
             {
                 let mut set = self
                     .stub_set
@@ -367,24 +396,6 @@ impl SyncManager {
                 set.clear();
                 set.extend(stubs);
             }
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
-            *guard = Some(Arc::new(configured));
-            self.configured.store(true, Ordering::SeqCst);
-            self.parked_for_background.store(false, Ordering::SeqCst);
-            drop(guard);
-            *self
-                .released_in_flight
-                .lock()
-                .map_err(|_| SyncError::msg("sync manager released_in_flight lock poisoned"))? =
-                Weak::new();
-            *self
-                .last_config
-                .lock()
-                .map_err(|_| SyncError::msg("sync manager last_config lock poisoned"))? =
-                Some(cached);
             Ok(())
         }
         #[cfg(not(feature = "sync"))]
@@ -400,35 +411,106 @@ impl SyncManager {
     /// Self-healing on foreground contention: if `onResume`'s
     /// [`Self::reacquire_after_foreground`] failed because a background
     /// WorkManager cycle still held `state.redb` at that instant, `inner`
-    /// stayed `None` while `parked_for_background` became `false`. Re-trying
-    /// reacquire here means the foreground app recovers automatically the
-    /// moment WorkManager releases the lock (without needing another
-    /// background/foreground transition) and surfaces the real lock-busy error
-    /// rather than a misleading `"sync manager is not configured"` while the
-    /// worker is still active. While `parked_for_background` is `true`, this
-    /// never steals the lock back (§5.1).
+    /// stayed `None` while `parked` became `false`. Re-trying reacquire via
+    /// [`Self::reacquire_if_foreground`] means the foreground app recovers
+    /// automatically the moment WorkManager releases the lock (without needing
+    /// another background/foreground transition) and surfaces the real
+    /// lock-busy error rather than a misleading `"sync manager is not
+    /// configured"` while the worker is still active. While `parked` is
+    /// `true`, this never clears `parked` or steals the lock back (§5.1).
     #[cfg(feature = "sync")]
     fn configured(&self) -> Result<Arc<imp::Configured>, SyncError> {
-        if let Some(cfg) = self
-            .inner
-            .lock()
-            .map_err(|_| SyncError::msg("sync manager lock poisoned"))?
-            .clone()
         {
-            return Ok(cfg);
-        }
-        if !self.parked_for_background.load(Ordering::SeqCst) && self.has_configured_once() {
-            self.reacquire_after_foreground()?;
-            if let Some(cfg) = self
-                .inner
+            let slot = self
+                .engine
                 .lock()
-                .map_err(|_| SyncError::msg("sync manager lock poisoned"))?
-                .clone()
-            {
-                return Ok(cfg);
+                .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+            if let Some(cfg) = slot.inner.as_ref() {
+                return Ok(Arc::clone(cfg));
+            }
+            if slot.parked || slot.last_config.is_none() {
+                return Err(SyncError::NotConfigured);
             }
         }
-        Err(SyncError::NotConfigured)
+        self.reacquire_if_foreground()
+    }
+
+    /// Serialized foreground reacquire helper shared by [`Self::configured`]
+    /// and [`Self::reacquire_after_foreground`]. Never clears `slot.parked`:
+    /// if the app is backgrounded (before or during `SyncDb::open`), this
+    /// drops any freshly-opened handle immediately and returns
+    /// [`SyncError::NotConfigured`].
+    #[cfg(feature = "sync")]
+    fn reacquire_if_foreground(&self) -> Result<Arc<imp::Configured>, SyncError> {
+        let _reopen = self
+            .reopen_lock
+            .lock()
+            .map_err(|_| SyncError::msg("sync manager reopen lock poisoned"))?;
+        loop {
+            let (cached, observed_epoch) = {
+                let mut slot = self
+                    .engine
+                    .lock()
+                    .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                if slot.parked {
+                    return Err(SyncError::NotConfigured);
+                }
+                if let Some(cfg) = slot.inner.as_ref() {
+                    return Ok(Arc::clone(cfg));
+                }
+                // If an in-flight foreground cycle from BEFORE
+                // `release_for_background` is still holding our previous
+                // `Arc<Configured>` clone (and thus the redb lock), re-attach
+                // that exact live handle atomically under the same lock
+                // instead of calling `SyncDb::open` against our own handle.
+                if let Some(live) = slot.released_in_flight.upgrade() {
+                    slot.released_in_flight = Weak::new();
+                    slot.inner = Some(Arc::clone(&live));
+                    drop(slot);
+                    self.reseed_stub_mirror(&live);
+                    return Ok(live);
+                }
+                let Some(cached) = slot.last_config.clone() else {
+                    return Err(SyncError::NotConfigured);
+                };
+                (cached, slot.epoch)
+            };
+
+            let (settings, creds, sync_root, state_dir) = cached;
+            let fresh = Arc::new(imp::Configured::open(
+                settings, creds, sync_root, state_dir, false,
+            )?);
+
+            {
+                let mut slot = self
+                    .engine
+                    .lock()
+                    .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                if slot.parked {
+                    drop(slot);
+                    drop(fresh);
+                    return Err(SyncError::NotConfigured);
+                }
+                if let Some(existing) = slot.inner.as_ref() {
+                    let existing = Arc::clone(existing);
+                    drop(slot);
+                    drop(fresh);
+                    return Ok(existing);
+                }
+                if slot.epoch != observed_epoch {
+                    // Lifecycle transitioned while `SyncDb::open` ran; drop
+                    // the stale handle before re-checking current state.
+                    drop(slot);
+                    drop(fresh);
+                    continue;
+                }
+                slot.inner = Some(Arc::clone(&fresh));
+                slot.released_in_flight = Weak::new();
+            }
+
+            self.reseed_stub_mirror(&fresh);
+            return Ok(fresh);
+        }
     }
 
     /// The §5.1 Android foreground→background handoff (P5 review round-1
@@ -469,27 +551,25 @@ impl SyncManager {
     pub fn release_for_background(&self) -> Result<(), SyncError> {
         #[cfg(feature = "sync")]
         {
-            self.parked_for_background.store(true, Ordering::SeqCst);
-            if let Ok(cancel) = self.fg_cancel.lock() {
-                cancel.cancel();
-            }
             let prev = {
-                let mut guard = self
-                    .inner
+                let mut slot = self
+                    .engine
                     .lock()
                     .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
-                guard.take()
+                slot.parked = true;
+                slot.epoch = slot.epoch.wrapping_add(1);
+                slot.fg_cancel.cancel();
+                let prev = slot.inner.take();
+                if let Some(ref cfg) = prev {
+                    slot.released_in_flight = Arc::downgrade(cfg);
+                }
+                prev
             };
-            if let Some(cfg) = prev {
-                *self.released_in_flight.lock().map_err(|_| {
-                    SyncError::msg("sync manager released_in_flight lock poisoned")
-                })? = Arc::downgrade(&cfg);
-                // Dropping `cfg` frees the redb lock immediately when no
-                // in-flight foreground cycle holds a clone; if one does, its
-                // `fg_cancel` flag was just tripped and `released_in_flight`
-                // lets a quick return to foreground re-attach it cleanly.
-                drop(cfg);
-            }
+            // Dropping `prev` outside the lock frees the redb lock immediately
+            // when no in-flight foreground cycle holds a clone; if one does,
+            // its `fg_cancel` flag was just tripped and `released_in_flight`
+            // lets a quick return to foreground re-attach it cleanly.
+            drop(prev);
             Ok(())
         }
         #[cfg(not(feature = "sync"))]
@@ -498,10 +578,11 @@ impl SyncManager {
         }
     }
 
-    /// The other half of [`Self::release_for_background`]: reopens the
-    /// engine from the parameters cached by the last successful
-    /// [`Self::configure`] call, so the app's own foreground sync resumes
-    /// once it is visible again.
+    /// The other half of [`Self::release_for_background`]: marks the manager
+    /// as foreground again and restores the engine from either an in-flight
+    /// foreground cycle's live `Arc<Configured>` (atomic re-attach, avoiding
+    /// self-lockout on our own redb handle) or the parameters cached by the
+    /// last successful [`Self::configure`] call.
     ///
     /// Idempotent in both directions it needs to be: `Ok(())` without
     /// reopening anything when `inner` is already `Some` (cold start calls
@@ -511,66 +592,30 @@ impl SyncManager {
     /// `None`) — there is nothing to reacquire yet, and that is not a
     /// failure.
     ///
-    /// Shares the same best-effort caveat [`Self::configure`]'s own doc
-    /// comment already states for the reconfigure-while-running case: if a
-    /// cycle is still in flight holding its own `Arc<Configured>` clone
-    /// when `release_for_background` ran, the underlying redb handle (and
-    /// its OS lock) is not actually released until that clone drops, so
-    /// this may reopen cleanly before the old handle is truly gone — redb's
-    /// own lock then fails this call with [`SyncError`], and the caller
-    /// (the Android lifecycle hook) just logs and lets the next
-    /// `onResume`/periodic retry pick it up.
+    /// If another opener (such as a WorkManager background cycle) still holds
+    /// `state.redb` at the instant `onResume` runs, this returns that lock
+    /// error while leaving the manager unparked so subsequent foreground calls
+    /// self-heal automatically via [`Self::configured`] as soon as the worker
+    /// releases the lock.
     pub fn reacquire_after_foreground(&self) -> Result<(), SyncError> {
         #[cfg(feature = "sync")]
         {
-            self.parked_for_background.store(false, Ordering::SeqCst);
-            let already_open = self
-                .inner
-                .lock()
-                .map_err(|_| SyncError::msg("sync manager lock poisoned"))?
-                .is_some();
-            if already_open {
-                return Ok(());
-            }
-            // If an in-flight foreground cycle from BEFORE
-            // `release_for_background` is still holding our previous
-            // `Arc<Configured>` clone (and thus the redb lock), re-attach that
-            // exact live handle instead of calling `SyncDb::open` against our
-            // own open handle.
-            let live = {
-                let mut weak = self
-                    .released_in_flight
+            {
+                let mut slot = self
+                    .engine
                     .lock()
-                    .map_err(|_| SyncError::msg("sync manager released_in_flight lock poisoned"))?;
-                let upgraded = weak.upgrade();
-                if upgraded.is_some() {
-                    *weak = Weak::new();
+                    .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                slot.parked = false;
+                if slot.inner.is_some() || slot.last_config.is_none() {
+                    return Ok(());
                 }
-                upgraded
-            };
-            if let Some(cfg) = live {
-                {
-                    let mut guard = self
-                        .inner
-                        .lock()
-                        .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
-                    if guard.is_none() {
-                        *guard = Some(Arc::clone(&cfg));
-                    }
-                }
-                self.reseed_stub_mirror(&cfg);
-                return Ok(());
             }
-            let cached = self
-                .last_config
-                .lock()
-                .map_err(|_| SyncError::msg("sync manager last_config lock poisoned"))?
-                .clone();
-            match cached {
-                Some((settings, creds, sync_root, state_dir)) => {
-                    self.configure(settings, creds, sync_root, state_dir)
-                }
-                None => Ok(()),
+            match self.reacquire_if_foreground() {
+                Ok(_) => Ok(()),
+                // If `release_for_background` raced in right after we cleared
+                // `parked`, staying parked without holding redb is correct.
+                Err(SyncError::NotConfigured) => Ok(()),
+                Err(e) => Err(e),
             }
         }
         #[cfg(not(feature = "sync"))]
@@ -601,6 +646,9 @@ impl SyncManager {
         &self,
         cancel: &rrcloud_core::transfer::CancelFlag,
     ) -> Result<SyncStatus, SyncError> {
+        if cancel.is_cancelled() {
+            return Ok(SyncStatus::default());
+        }
         let cfg = self.configured()?;
         // The mirror/event/thumb refresh below runs even when the cycle
         // reports a per-item failure: every lane still ran (see
@@ -682,16 +730,20 @@ impl SyncManager {
     pub fn spawn_foreground_cycle(self: &Arc<Self>) {
         #[cfg(feature = "sync")]
         {
-            if !self.is_configured() || self.parked_for_background.load(Ordering::SeqCst) {
-                return;
-            }
-            if self.fg_cycle_running.swap(true, Ordering::SeqCst) {
-                return; // a foreground cycle is already in flight
-            }
-            let cancel = rrcloud_core::transfer::CancelFlag::new();
-            if let Ok(mut slot) = self.fg_cancel.lock() {
-                *slot = cancel.clone();
-            }
+            let cancel = {
+                let Ok(mut slot) = self.engine.lock() else {
+                    return;
+                };
+                if !self.is_configured() || slot.parked {
+                    return;
+                }
+                if self.fg_cycle_running.swap(true, Ordering::SeqCst) {
+                    return; // a foreground cycle is already in flight
+                }
+                let cancel = rrcloud_core::transfer::CancelFlag::new();
+                slot.fg_cancel = cancel.clone();
+                cancel
+            };
             let me = Arc::clone(self);
             std::thread::spawn(move || {
                 // Process-wide single cycle (§5.1, `rrcloud_core::cycle`): on
@@ -1713,23 +1765,20 @@ mod imp {
     }
 
     impl Configured {
-        /// Opens the redb state store under `state_dir`, persists the
-        /// credentials to the file-backed store, and builds the S3 client.
+        /// Opens the redb state store under `state_dir`, optionally persists
+        /// the credentials to the file-backed store (`persist_creds = true` on
+        /// initial `configure`, `false` on foreground reacquire), and builds
+        /// the S3 client. Opens `state.redb` before touching `credentials.json`
+        /// so a lock-busy failure never rewrites credentials on disk.
         /// No network: a bad endpoint surfaces at the first `run_cycle`.
         pub fn open(
             settings: SyncSettings,
             creds: Credentials,
             sync_root: PathBuf,
             state_dir: PathBuf,
+            persist_creds: bool,
         ) -> Result<Self, SyncError> {
             std::fs::create_dir_all(&state_dir).map_err(se)?;
-
-            // Credentials live only in the file-backed store (§3.6), never
-            // in settings.json / the webview.
-            let store = crate::sync::credentials::FileCredentialStore::new(&state_dir);
-            if creds.is_complete() {
-                crate::sync::credentials::CredentialStore::store(&store, &creds).map_err(se)?;
-            }
 
             let redb_path = state_dir.join("state.redb");
             // Fresh databases need a device id minted; an existing one keeps
@@ -1742,6 +1791,15 @@ mod imp {
                 }
                 other => other.map_err(se)?,
             };
+
+            // Credentials live only in the file-backed store (§3.6), never
+            // in settings.json / the webview. Written only after `SyncDb::open`
+            // succeeds and skipped on foreground reacquire so contended retries
+            // never churn `credentials.json`.
+            if persist_creds && creds.is_complete() {
+                let store = crate::sync::credentials::FileCredentialStore::new(&state_dir);
+                crate::sync::credentials::CredentialStore::store(&store, &creds).map_err(se)?;
+            }
 
             // Timeouts are all `None` here (no reqwest network bound).
             // `exit_flush` time-boxes shutdown by wrapping `flush_uploads` in
@@ -3626,17 +3684,16 @@ mod imp {
         /// `rrcloud_core::transfer::stub_pending_originals`, shared with the
         /// Android bridge cycle so both clients stub identically; this is only
         /// the desktop call site.
-        pub fn stub_pending_originals(&self, cancel: &CancelFlag) {
+        pub fn stub_pending_originals(&self, cancel: &CancelFlag) -> Result<usize, SyncError> {
             // Delegates to the shared core policy so the desktop app cycle and
             // the Android `rrcloud_core::android` bridge cycle stub received
             // originals identically (single source of truth, §3.5).
-            if let Err(e) = rrcloud_core::transfer::stub_pending_originals_bounded(
+            rrcloud_core::transfer::stub_pending_originals_bounded(
                 &self.db,
                 &self.sync_root,
                 cancel,
-            ) {
-                log::warn!("stub_pending_originals: {e}");
-            }
+            )
+            .map_err(se)
         }
 
         /// Read-only query of an item's current state as a snake_case string
@@ -4067,6 +4124,9 @@ mod imp {
             cancel: &CancelFlag,
         ) -> Result<SyncStatus, SyncError> {
             let backend = self.ensure_backend().await?;
+            if cancel.is_cancelled() {
+                return Ok(self.status_snapshot(0, 0));
+            }
             let cfg = self.transfer_cfg(backend);
 
             // A per-item upload failure is held until the end of the cycle
@@ -4125,9 +4185,14 @@ mod imp {
             // learned about into browsable cloud stubs (0-byte placeholders that
             // hydrate on demand) instead of eagerly downloading them. Runs before
             // pump_downloads, which is then left only sidecars + pinned items.
-            // If cancelled mid-pass, exit BEFORE pump_downloads so remaining
-            // PendingDown originals are never eagerly downloaded in full.
-            self.stub_pending_originals(cancel);
+            // If the stub pass errors (real redb failure) or is cancelled
+            // mid-pass, exit BEFORE pump_downloads so remaining PendingDown
+            // originals are never eagerly downloaded in full.
+            if let Err(e) = self.stub_pending_originals(cancel) {
+                log::warn!("stub_pending_originals: {e}");
+                let err = first_error.unwrap_or_else(|| format!("stub pass failed: {e}"));
+                return Err(SyncError::msg(err));
+            }
             if cancel.is_cancelled() {
                 return match first_error {
                     Some(e) => Err(SyncError::msg(e)),
@@ -4151,12 +4216,24 @@ mod imp {
             // bucket's puts carry for the same bytes, and their stubs/files
             // are re-stamped so the library sorts by the real date.
             self.backfill_earliest_mtimes().await;
+            if cancel.is_cancelled() {
+                return match first_error {
+                    Some(e) => Err(SyncError::msg(e)),
+                    None => Ok(self.status_snapshot(uploaded, 0)),
+                };
+            }
 
             // §2.9 albums/presets meta lane: upload dirty meta documents and
             // apply any converged remote meta head. A no-op when no meta work
             // is pending, so cycles on devices that never touched
             // albums/presets are unaffected.
             self.sync_meta_documents(&cfg).await?;
+            if cancel.is_cancelled() {
+                return match first_error {
+                    Some(e) => Err(SyncError::msg(e)),
+                    None => Ok(self.status_snapshot(uploaded, 0)),
+                };
+            }
 
             let down = pump_downloads(
                 &self.db,

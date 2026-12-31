@@ -1889,40 +1889,6 @@ pub fn local_target_path(dest_root: &Path, relkey: &RelKey, kind: Kind) -> PathB
 /// image path awaiting the suffix.
 const SIDECAR_SUFFIX: &str = ".rrdata";
 
-/// The §3.5 client download POLICY: turn every unpinned `PendingDown`
-/// ORIGINAL the poll just learned about into a browsable 0-byte cloud STUB
-/// that hydrates on demand (`ensure_local` at the open/edit/export guard
-/// sites), instead of letting [`pump_downloads`] fetch its full bytes. This
-/// is the per-user "single shared library of all S3 images" model: a photo
-/// another device uploaded shows up as a placeholder, and its bytes land only
-/// when the user opens it.
-///
-/// Call this AFTER the inbound poll and BEFORE [`pump_downloads`] in a client
-/// cycle (the Android [`crate::android`] bridge cycle and the desktop
-/// `sync::manager` cycle both do). Headless roles that must hold full bytes
-/// (the preview worker) simply do not call it. Sidecars/xmp (small, §3.5
-/// "never stubbed") and *pinned* originals are left in the Down queue and
-/// fetched eagerly.
-///
-/// For each candidate it writes the 0-byte file (mtime replayed from the
-/// record so the thumbnail cache key is stable), then — inside one
-/// transaction that **re-reads the record and compare-and-swaps on
-/// `PendingDown`** ([`crate::state::StateTxn::replay_put_item_cas`]) — flips
-/// it to `Stub` and `queue_remove`s it from the Down queue so the pump skips
-/// it. The CAS matters because the candidate list is a snapshot: an
-/// `ensure_local` hydrate or a later poll may have moved the record on
-/// between the scan and the commit, and blindly re-putting the stale clone
-/// would resurrect the old state. A CAS loss removes the empty file again
-/// (if it is still empty) and counts as "not stubbed".
-///
-/// Per-item isolated + best-effort: a filesystem or commit failure on one
-/// item is logged (`log::warn!`) and the pass moves on; a path that already
-/// holds real bytes is never truncated. `cancel` is checked between items
-/// so a bounded cycle (the Android `CycleBudget`) can stop a long first pass
-/// cleanly; what is left stays `PendingDown` for the next cycle. Returns the
-/// number of items turned into stubs. `ensure_local`'s hydrate uses
-/// [`download_item`] directly (not this queue), so on-demand download is
-/// unaffected.
 /// Number of newly-created 0-byte placeholders committed per redb write
 /// transaction in [`stub_pending_originals_bounded`].
 ///
@@ -1936,10 +1902,12 @@ const STUB_COMMIT_BATCH: usize = 256;
 
 /// Commits a batch of newly-created 0-byte placeholders in one redb write
 /// transaction with per-item CAS checks, cleaning up any empty placeholder
-/// whose record moved on concurrently.
-fn flush_stub_batch(db: &SyncDb, batch: &mut Vec<(RelKey, PathBuf)>) -> usize {
+/// whose record moved on concurrently. Real state-store commit errors
+/// propagate to the caller so [`stub_pending_originals_bounded`] aborts
+/// before [`pump_downloads`] can eagerly fetch unstubbed originals.
+fn flush_stub_batch(db: &SyncDb, batch: &mut Vec<(RelKey, PathBuf)>) -> Result<usize, StateError> {
     if batch.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let committed = db.with_txn_err::<(usize, Vec<(RelKey, PathBuf)>), StateError>(|t| {
         let mut count = 0usize;
@@ -1954,7 +1922,11 @@ fn flush_stub_batch(db: &SyncDb, batch: &mut Vec<(RelKey, PathBuf)>) -> usize {
                 || current.pinned
                 || current.kind != Kind::Original
             {
-                lost.push((rk.clone(), path.clone()));
+                // If another path already made this record a live Stub, keep
+                // its 0-byte placeholder on disk instead of removing it.
+                if current.state != ItemState::Stub || current.deleted {
+                    lost.push((rk.clone(), path.clone()));
+                }
                 continue;
             }
             let mut stub_rec = current;
@@ -1982,15 +1954,50 @@ fn flush_stub_batch(db: &SyncDb, batch: &mut Vec<(RelKey, PathBuf)>) -> usize {
                 }
                 log::debug!("stub_pending_originals: {rk} changed state during the pass; skipped");
             }
-            count
+            Ok(count)
         }
         Err(e) => {
             log::warn!("stub_pending_originals: commit batch ({batch_len} items): {e}");
-            0
+            Err(e)
         }
     }
 }
 
+/// The §3.5 client download POLICY: turn every unpinned `PendingDown`
+/// ORIGINAL the poll just learned about into a browsable 0-byte cloud STUB
+/// that hydrates on demand (`ensure_local` at the open/edit/export guard
+/// sites), instead of letting [`pump_downloads`] fetch its full bytes. This
+/// is the per-user "single shared library of all S3 images" model: a photo
+/// another device uploaded shows up as a placeholder, and its bytes land only
+/// when the user opens it.
+///
+/// Call this AFTER the inbound poll and BEFORE [`pump_downloads`] in a client
+/// cycle (the Android [`crate::android`] bridge cycle and the desktop
+/// `sync::manager` cycle both do). Headless roles that must hold full bytes
+/// (the preview worker) simply do not call it. Sidecars/xmp (small, §3.5
+/// "never stubbed") and *pinned* originals are left in the Down queue and
+/// fetched eagerly.
+///
+/// For each candidate it writes the 0-byte file (mtime replayed from the
+/// record so the thumbnail cache key is stable), then — inside a batched
+/// transaction (`STUB_COMMIT_BATCH`) that **re-reads each record and
+/// compare-and-swaps on `PendingDown`**
+/// ([`crate::state::StateTxn::replay_put_item_cas`]) — flips it to `Stub` and
+/// `queue_remove`s it from the Down queue so the pump skips it. The CAS
+/// matters because the candidate list is a snapshot: an `ensure_local`
+/// hydrate or a later poll may have moved the record on between the scan and
+/// the commit, and blindly re-putting the stale clone would resurrect the old
+/// state. A CAS loss removes the empty file again (if it is still empty and
+/// the record is not already a live `Stub`) and counts as "not stubbed".
+///
+/// Per-item filesystem errors are isolated + best-effort (logged via
+/// `log::warn!` and skipped); a path that already holds real bytes is never
+/// truncated; real redb commit errors propagate so the caller skips
+/// [`pump_downloads`]. `cancel` is checked between items so a bounded cycle
+/// (the Android `CycleBudget`) can stop a long first pass cleanly; what is
+/// left stays `PendingDown` for the next cycle. Returns the number of items
+/// turned into stubs. `ensure_local`'s hydrate uses [`download_item`]
+/// directly (not this queue), so on-demand download is unaffected.
 pub fn stub_pending_originals_bounded(
     db: &SyncDb,
     dest_root: &Path,
@@ -2053,10 +2060,10 @@ pub fn stub_pending_originals_bounded(
 
         pending_batch.push((rk, path));
         if pending_batch.len() >= STUB_COMMIT_BATCH {
-            stubbed += flush_stub_batch(db, &mut pending_batch);
+            stubbed += flush_stub_batch(db, &mut pending_batch)?;
         }
     }
-    stubbed += flush_stub_batch(db, &mut pending_batch);
+    stubbed += flush_stub_batch(db, &mut pending_batch)?;
     Ok(stubbed)
 }
 
@@ -3268,4 +3275,138 @@ fn content_range_start(content_range: &str) -> Option<u64> {
         .next()?
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::{DeviceId, VersionVector};
+    use crate::state::ItemRecord;
+
+    fn sample_record(state: ItemState, deleted: bool, pinned: bool) -> ItemRecord {
+        ItemRecord {
+            kind: Kind::Original,
+            state,
+            size: 4096,
+            mtime_unix_ns: 1_700_000_000_000_000_000,
+            blake3: Some(Blake3Hex::from_bytes(b"remote-raw")),
+            sem_hash: None,
+            vv: VersionVector::new(),
+            content_id: None,
+            w: None,
+            h: None,
+            pinned,
+            last_access_unix: 0,
+            verified_remote: true,
+            attested: false,
+            base_unknown: false,
+            rating: None,
+            color_label: None,
+            device: None,
+            head_ts: None,
+            admitted_vv: None,
+            admitted_ts: None,
+            deleted,
+        }
+    }
+
+    #[test]
+    fn flush_stub_batch_cleans_up_lost_empty_placeholders_and_preserves_real_or_stub_files() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let db = SyncDb::open(
+            state_dir.path().join("state.redb"),
+            Some(DeviceId::new("00000000-0000-4000-8000-000000000001").unwrap()),
+        )
+        .unwrap();
+
+        let pending_rk = RelKey::new("2026/12/pending.NEF").unwrap();
+        let pinned_rk = RelKey::new("2026/12/pinned.NEF").unwrap();
+        let deleted_rk = RelKey::new("2026/12/deleted.NEF").unwrap();
+        let hydrated_rk = RelKey::new("2026/12/hydrated.NEF").unwrap();
+        let already_stub_rk = RelKey::new("2026/12/already_stub.NEF").unwrap();
+        let vanished_rk = RelKey::new("2026/12/vanished.NEF").unwrap();
+
+        db.insert_item(
+            &pending_rk,
+            &sample_record(ItemState::PendingDown, false, false),
+        )
+        .unwrap();
+        db.queue_push(Queue::Down, &pending_rk, 0).unwrap();
+        db.insert_item(
+            &pinned_rk,
+            &sample_record(ItemState::PendingDown, false, true),
+        )
+        .unwrap();
+        db.insert_item(
+            &deleted_rk,
+            &sample_record(ItemState::PendingDown, true, false),
+        )
+        .unwrap();
+        db.insert_item(
+            &hydrated_rk,
+            &sample_record(ItemState::Hydrated, false, false),
+        )
+        .unwrap();
+        db.insert_item(
+            &already_stub_rk,
+            &sample_record(ItemState::Stub, false, false),
+        )
+        .unwrap();
+
+        let p = |rk: &RelKey| local_target_path(root.path(), rk, Kind::Original);
+        std::fs::create_dir_all(p(&pending_rk).parent().unwrap()).unwrap();
+        std::fs::write(p(&pending_rk), b"").unwrap();
+        std::fs::write(p(&pinned_rk), b"").unwrap();
+        std::fs::write(p(&deleted_rk), b"").unwrap();
+        std::fs::write(p(&hydrated_rk), b"verified hydrated bytes").unwrap();
+        std::fs::write(p(&already_stub_rk), b"").unwrap();
+        std::fs::write(p(&vanished_rk), b"").unwrap();
+
+        let mut batch = vec![
+            (pending_rk.clone(), p(&pending_rk)),
+            (pinned_rk.clone(), p(&pinned_rk)),
+            (deleted_rk.clone(), p(&deleted_rk)),
+            (hydrated_rk.clone(), p(&hydrated_rk)),
+            (already_stub_rk.clone(), p(&already_stub_rk)),
+            (vanished_rk.clone(), p(&vanished_rk)),
+        ];
+
+        let committed = flush_stub_batch(&db, &mut batch).unwrap();
+        assert_eq!(committed, 1, "only pending_rk should commit to Stub");
+        assert!(batch.is_empty(), "batch must be cleared after flush");
+
+        assert_eq!(
+            db.get_item(&pending_rk).unwrap().unwrap().state,
+            ItemState::Stub
+        );
+        assert_eq!(db.queue_len(Queue::Down).unwrap(), 0);
+        assert!(p(&pending_rk).exists(), "committed stub file remains");
+
+        // Lost races with empty placeholders (pinned, deleted, missing record)
+        // must have their orphaned 0-byte placeholders removed.
+        assert!(
+            !p(&pinned_rk).exists(),
+            "pinned item's empty placeholder removed"
+        );
+        assert!(
+            !p(&deleted_rk).exists(),
+            "deleted item's empty placeholder removed"
+        );
+        assert!(
+            !p(&vanished_rk).exists(),
+            "vanished record's empty placeholder removed"
+        );
+
+        // Real bytes (hydrated) and live already-Stub placeholders must never
+        // be removed.
+        assert_eq!(
+            std::fs::read(p(&hydrated_rk)).unwrap(),
+            b"verified hydrated bytes"
+        );
+        assert!(
+            p(&already_stub_rk).exists(),
+            "live already-Stub placeholder preserved"
+        );
+    }
 }

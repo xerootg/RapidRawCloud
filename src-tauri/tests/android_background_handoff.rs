@@ -302,3 +302,155 @@ async fn reacquire_reattaches_live_in_flight_handle_without_self_lockout() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&state);
 }
+
+/// Concurrent foreground calls after a contended `onResume` must serialize
+/// behind the reopen lock so they never stampede `SyncDb::open` into a
+/// self-inflicted `AlreadyLocked` — and neither failed nor successful
+/// reacquire may rewrite `credentials.json`.
+#[test]
+fn concurrent_foreground_calls_serialize_reacquire_without_stampede() {
+    let root = tempfile::tempdir().expect("root").keep();
+    let state = tempfile::tempdir().expect("state").keep();
+
+    let mgr = SyncManager::new_inert();
+    mgr.configure(settings(), creds(), root.clone(), state.clone())
+        .expect("configure");
+
+    // Background -> worker takes lock -> backdate credentials.json -> onResume
+    // fails while busy -> worker exits.
+    mgr.release_for_background()
+        .expect("release_for_background");
+    let worker = SyncManager::new_inert();
+    worker
+        .configure(settings(), creds(), root.clone(), state.clone())
+        .expect("worker acquires lock");
+
+    let cred_path = state.join("credentials.json");
+    assert!(cred_path.exists(), "configure writes credentials.json");
+    let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&cred_path)
+        .expect("open credentials.json")
+        .set_modified(old_mtime)
+        .expect("backdate credentials.json");
+
+    mgr.reacquire_after_foreground()
+        .expect_err("reacquire fails while worker holds lock");
+    assert_eq!(
+        std::fs::metadata(&cred_path)
+            .expect("stat creds")
+            .modified()
+            .expect("mtime"),
+        old_mtime,
+        "failed reacquire must not rewrite credentials.json"
+    );
+    drop(worker);
+
+    // Release 8 foreground callers simultaneously; every single one must see a
+    // valid configured handle without racing `SyncDb::open`.
+    const THREADS: usize = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for i in 0..THREADS {
+        let mgr = std::sync::Arc::clone(&mgr);
+        let barrier = std::sync::Arc::clone(&barrier);
+        let path = root.join(format!("p_{i}.NEF"));
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            mgr.pin_paths(std::slice::from_ref(&path), true)
+                .expect("serialized foreground reacquire must succeed for every caller");
+            assert!(mgr.status().configured);
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    assert_eq!(
+        std::fs::metadata(&cred_path)
+            .expect("stat creds after reacquire")
+            .modified()
+            .expect("mtime"),
+        old_mtime,
+        "reacquire must not rewrite credentials.json"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// `release_for_background()` must cancel a cycle spawned via
+/// `spawn_foreground_cycle()`, keep the manager parked against stray
+/// foreground queries even while the in-flight handle is still alive (§5.1),
+/// and yield `state.redb` to WorkManager once the cancelled cycle unwinds.
+#[tokio::test]
+async fn release_for_background_cancels_spawned_foreground_cycle_and_stays_parked() {
+    let root = tempfile::tempdir().expect("root").keep();
+    let state = tempfile::tempdir().expect("state").keep();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let mut cfg = settings();
+    cfg.endpoint = format!("http://{addr}");
+
+    let mgr = SyncManager::new_inert();
+    mgr.configure(cfg, creds(), root.clone(), state.clone())
+        .expect("configure");
+
+    mgr.spawn_foreground_cycle();
+
+    // Wait for the spawned foreground cycle to hold `Arc<Configured>` and
+    // connect to our stub S3 endpoint.
+    let (conn, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+        .await
+        .expect("spawned foreground cycle should connect")
+        .expect("accept");
+
+    // Background the app while the cycle is in flight.
+    mgr.release_for_background()
+        .expect("release_for_background");
+
+    // §5.1 invariant: while parked, stray queries must NOT re-attach the
+    // still-live `released_in_flight` handle or clear `parked`.
+    assert!(
+        !mgr.status().configured,
+        "status() while parked must not re-attach released_in_flight"
+    );
+    assert!(
+        mgr.pin_paths(&[root.join("stray.NEF")], true).is_err(),
+        "foreground commands while parked must stay NotConfigured"
+    );
+
+    // Unblock the HTTP request so the cancelled cycle exits promptly and drops
+    // its `Arc<Configured>`, freeing `state.redb` for WorkManager.
+    drop(conn);
+    drop(listener);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let worker = loop {
+        let candidate = SyncManager::new_inert();
+        if candidate
+            .configure(settings(), creds(), root.clone(), state.clone())
+            .is_ok()
+        {
+            break candidate;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker should acquire state.redb promptly once the cancelled foreground cycle exits"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+
+    // Once the worker exits, `reacquire_after_foreground` resumes cleanly.
+    drop(worker);
+    mgr.reacquire_after_foreground()
+        .expect("reacquire_after_foreground after worker finishes");
+    assert!(mgr.status().configured);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state);
+}
