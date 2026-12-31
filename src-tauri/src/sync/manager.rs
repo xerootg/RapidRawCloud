@@ -13,6 +13,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(feature = "sync")]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -221,6 +223,27 @@ pub struct SyncManager {
     fg_cycle_running: AtomicBool,
     #[cfg(feature = "sync")]
     inner: std::sync::Mutex<Option<Arc<imp::Configured>>>,
+    /// Weak reference to the handle dropped by [`Self::release_for_background`].
+    /// If an in-flight foreground cycle was still holding an `Arc<Configured>`
+    /// clone when the app backgrounded and the user returns before it finishes,
+    /// [`Self::reacquire_after_foreground`] upgrades this weak handle instead
+    /// of calling `SyncDb::open` against our own open redb lock (which would
+    /// fail with `AlreadyLocked` and strand the app in `NotConfigured`).
+    #[cfg(feature = "sync")]
+    released_in_flight: std::sync::Mutex<Weak<imp::Configured>>,
+    /// `true` between [`Self::release_for_background`] and
+    /// [`Self::reacquire_after_foreground`] / [`Self::configure`]. While
+    /// `true`, foreground commands must stay parked rather than stealing
+    /// `state.redb` back from WorkManager (§5.1). Once `false` (app is in the
+    /// foreground), [`Self::configured`] self-heals on demand if `onResume`'s
+    /// initial reacquire lost the redb lock race to a finishing worker cycle.
+    #[cfg(feature = "sync")]
+    parked_for_background: AtomicBool,
+    /// Cancellation flag for the currently running foreground cycle, tripped
+    /// by [`Self::release_for_background`] so a backgrounded app stops holding
+    /// `state.redb` promptly instead of starving WorkManager.
+    #[cfg(feature = "sync")]
+    fg_cancel: std::sync::Mutex<rrcloud_core::transfer::CancelFlag>,
     /// The parameters of the last successful [`Self::configure`] call
     /// (P5 review round-1 major: the §5.1 foreground/background handoff).
     /// [`Self::release_for_background`] drops `inner` without forgetting
@@ -250,6 +273,12 @@ impl SyncManager {
             fg_cycle_running: AtomicBool::new(false),
             #[cfg(feature = "sync")]
             inner: std::sync::Mutex::new(None),
+            #[cfg(feature = "sync")]
+            released_in_flight: std::sync::Mutex::new(Weak::new()),
+            #[cfg(feature = "sync")]
+            parked_for_background: AtomicBool::new(false),
+            #[cfg(feature = "sync")]
+            fg_cancel: std::sync::Mutex::new(rrcloud_core::transfer::CancelFlag::new()),
             #[cfg(feature = "sync")]
             last_config: std::sync::Mutex::new(None),
         })
@@ -344,7 +373,13 @@ impl SyncManager {
                 .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
             *guard = Some(Arc::new(configured));
             self.configured.store(true, Ordering::SeqCst);
+            self.parked_for_background.store(false, Ordering::SeqCst);
             drop(guard);
+            *self
+                .released_in_flight
+                .lock()
+                .map_err(|_| SyncError::msg("sync manager released_in_flight lock poisoned"))? =
+                Weak::new();
             *self
                 .last_config
                 .lock()
@@ -361,13 +396,39 @@ impl SyncManager {
 
     /// The configured inner handle, cloned out so async work does not hold
     /// the lock across `.await`.
+    ///
+    /// Self-healing on foreground contention: if `onResume`'s
+    /// [`Self::reacquire_after_foreground`] failed because a background
+    /// WorkManager cycle still held `state.redb` at that instant, `inner`
+    /// stayed `None` while `parked_for_background` became `false`. Re-trying
+    /// reacquire here means the foreground app recovers automatically the
+    /// moment WorkManager releases the lock (without needing another
+    /// background/foreground transition) and surfaces the real lock-busy error
+    /// rather than a misleading `"sync manager is not configured"` while the
+    /// worker is still active. While `parked_for_background` is `true`, this
+    /// never steals the lock back (§5.1).
     #[cfg(feature = "sync")]
     fn configured(&self) -> Result<Arc<imp::Configured>, SyncError> {
-        self.inner
+        if let Some(cfg) = self
+            .inner
             .lock()
             .map_err(|_| SyncError::msg("sync manager lock poisoned"))?
             .clone()
-            .ok_or(SyncError::NotConfigured)
+        {
+            return Ok(cfg);
+        }
+        if !self.parked_for_background.load(Ordering::SeqCst) && self.has_configured_once() {
+            self.reacquire_after_foreground()?;
+            if let Some(cfg) = self
+                .inner
+                .lock()
+                .map_err(|_| SyncError::msg("sync manager lock poisoned"))?
+                .clone()
+            {
+                return Ok(cfg);
+            }
+        }
+        Err(SyncError::NotConfigured)
     }
 
     /// The §5.1 Android foreground→background handoff (P5 review round-1
@@ -408,11 +469,27 @@ impl SyncManager {
     pub fn release_for_background(&self) -> Result<(), SyncError> {
         #[cfg(feature = "sync")]
         {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
-            *guard = None;
+            self.parked_for_background.store(true, Ordering::SeqCst);
+            if let Ok(cancel) = self.fg_cancel.lock() {
+                cancel.cancel();
+            }
+            let prev = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                guard.take()
+            };
+            if let Some(cfg) = prev {
+                *self.released_in_flight.lock().map_err(|_| {
+                    SyncError::msg("sync manager released_in_flight lock poisoned")
+                })? = Arc::downgrade(&cfg);
+                // Dropping `cfg` frees the redb lock immediately when no
+                // in-flight foreground cycle holds a clone; if one does, its
+                // `fg_cancel` flag was just tripped and `released_in_flight`
+                // lets a quick return to foreground re-attach it cleanly.
+                drop(cfg);
+            }
             Ok(())
         }
         #[cfg(not(feature = "sync"))]
@@ -446,12 +523,42 @@ impl SyncManager {
     pub fn reacquire_after_foreground(&self) -> Result<(), SyncError> {
         #[cfg(feature = "sync")]
         {
+            self.parked_for_background.store(false, Ordering::SeqCst);
             let already_open = self
                 .inner
                 .lock()
                 .map_err(|_| SyncError::msg("sync manager lock poisoned"))?
                 .is_some();
             if already_open {
+                return Ok(());
+            }
+            // If an in-flight foreground cycle from BEFORE
+            // `release_for_background` is still holding our previous
+            // `Arc<Configured>` clone (and thus the redb lock), re-attach that
+            // exact live handle instead of calling `SyncDb::open` against our
+            // own open handle.
+            let live = {
+                let mut weak = self
+                    .released_in_flight
+                    .lock()
+                    .map_err(|_| SyncError::msg("sync manager released_in_flight lock poisoned"))?;
+                let upgraded = weak.upgrade();
+                if upgraded.is_some() {
+                    *weak = Weak::new();
+                }
+                upgraded
+            };
+            if let Some(cfg) = live {
+                {
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                    if guard.is_none() {
+                        *guard = Some(Arc::clone(&cfg));
+                    }
+                }
+                self.reseed_stub_mirror(&cfg);
                 return Ok(());
             }
             let cached = self
@@ -480,30 +587,39 @@ impl SyncManager {
     pub async fn run_once(&self) -> Result<SyncStatus, SyncError> {
         #[cfg(feature = "sync")]
         {
-            let cfg = self.configured()?;
-            // The mirror/event/thumb refresh below runs even when the cycle
-            // reports a per-item failure: every lane still ran (see
-            // `drain_uploads`), so stubs it created must read as stubs.
-            let status = cfg.run_cycle().await;
-            // §3.5: reseed the in-memory stub mirror from the durable records so
-            // the cloud stubs this cycle just materialized read as stubs (the
-            // guard sites hydrate them on open/edit; the grid shows placeholders).
-            // Authoritative: stub_paths is exactly the placeholder-state items
-            // (Stub, PendingDown, Downloading), so an item hydrated this cycle
-            // correctly drops out.
-            self.reseed_stub_mirror(&cfg);
-            // §3.8: push the post-cycle status + per-item deltas to the webview
-            // so the badge and grid icons settle without a poll.
-            self.publish_sync_events();
-            // §3.5: the stub thumbs this cycle fetched light up their grid
-            // tiles now, not on the next scroll.
-            self.surface_seeded_thumbs(&cfg);
-            status
+            self.run_once_with_cancel(&rrcloud_core::transfer::CancelFlag::new())
+                .await
         }
         #[cfg(not(feature = "sync"))]
         {
             Err(SyncError::FeatureDisabled)
         }
+    }
+
+    #[cfg(feature = "sync")]
+    async fn run_once_with_cancel(
+        &self,
+        cancel: &rrcloud_core::transfer::CancelFlag,
+    ) -> Result<SyncStatus, SyncError> {
+        let cfg = self.configured()?;
+        // The mirror/event/thumb refresh below runs even when the cycle
+        // reports a per-item failure: every lane still ran (see
+        // `drain_uploads`), so stubs it created must read as stubs.
+        let status = cfg.run_cycle_with_cancel(cancel).await;
+        // §3.5: reseed the in-memory stub mirror from the durable records so
+        // the cloud stubs this cycle just materialized read as stubs (the
+        // guard sites hydrate them on open/edit; the grid shows placeholders).
+        // Authoritative: stub_paths is exactly the placeholder-state items
+        // (Stub, PendingDown, Downloading), so an item hydrated this cycle
+        // correctly drops out.
+        self.reseed_stub_mirror(&cfg);
+        // §3.8: push the post-cycle status + per-item deltas to the webview
+        // so the badge and grid icons settle without a poll.
+        self.publish_sync_events();
+        // §3.5: the stub thumbs this cycle fetched light up their grid
+        // tiles now, not on the next scroll.
+        self.surface_seeded_thumbs(&cfg);
+        status
     }
 
     /// Rebuilds the in-memory stub mirror from the durable `Stub` records
@@ -566,11 +682,15 @@ impl SyncManager {
     pub fn spawn_foreground_cycle(self: &Arc<Self>) {
         #[cfg(feature = "sync")]
         {
-            if !self.is_configured() {
+            if !self.is_configured() || self.parked_for_background.load(Ordering::SeqCst) {
                 return;
             }
             if self.fg_cycle_running.swap(true, Ordering::SeqCst) {
                 return; // a foreground cycle is already in flight
+            }
+            let cancel = rrcloud_core::transfer::CancelFlag::new();
+            if let Ok(mut slot) = self.fg_cancel.lock() {
+                *slot = cancel.clone();
             }
             let me = Arc::clone(self);
             std::thread::spawn(move || {
@@ -593,7 +713,7 @@ impl SyncManager {
                     .enable_all()
                     .build()
                     .map_err(|e| SyncError::msg(format!("foreground cycle runtime: {e}")))
-                    .and_then(|rt| rt.block_on(me.run_once()).map(|_| ()));
+                    .and_then(|rt| rt.block_on(me.run_once_with_cancel(&cancel)).map(|_| ()));
                 if let Err(e) = outcome {
                     log::warn!("foreground sync cycle failed: {e}");
                 }
@@ -1309,7 +1429,7 @@ mod imp {
     };
     use rrcloud_core::journal::{JournalEntry, Kind, Op};
     use rrcloud_core::keys::{RelKey, ThumbSize, relkey};
-    use rrcloud_core::manifest::poll_and_catch_up;
+    use rrcloud_core::manifest::poll_and_catch_up_with_cancel;
     use rrcloud_core::meta::{self, MetaDecision, MetaHead};
     use rrcloud_core::publisher::{enqueue_entry, publish_pending};
     use rrcloud_core::s3::{PutObjectOptions, S3Client, S3Config};
@@ -3506,13 +3626,15 @@ mod imp {
         /// `rrcloud_core::transfer::stub_pending_originals`, shared with the
         /// Android bridge cycle so both clients stub identically; this is only
         /// the desktop call site.
-        pub fn stub_pending_originals(&self) {
+        pub fn stub_pending_originals(&self, cancel: &CancelFlag) {
             // Delegates to the shared core policy so the desktop app cycle and
             // the Android `rrcloud_core::android` bridge cycle stub received
             // originals identically (single source of truth, §3.5).
-            if let Err(e) =
-                rrcloud_core::transfer::stub_pending_originals(&self.db, &self.sync_root)
-            {
+            if let Err(e) = rrcloud_core::transfer::stub_pending_originals_bounded(
+                &self.db,
+                &self.sync_root,
+                cancel,
+            ) {
                 log::warn!("stub_pending_originals: {e}");
             }
         }
@@ -3908,17 +4030,17 @@ mod imp {
         async fn drain_uploads(
             &self,
             cfg: &TransferConfig,
+            cancel: &CancelFlag,
         ) -> Result<(usize, Option<String>), SyncError> {
             // P1 admission policy: quiesce every dirty item (§3.7 debounce
             // lives in the frontend flush hints, not modeled here yet).
             admit_pending(&self.db, |_, _| true).map_err(se)?;
-            let cancel = CancelFlag::new();
             let summary = pump_uploads(
                 &self.db,
                 self.s3.as_ref(),
                 cfg,
                 TRANSFER_CONCURRENCY,
-                &cancel,
+                cancel,
             )
             .await
             .map_err(se)?;
@@ -3936,21 +4058,38 @@ mod imp {
             Ok((summary.completed.len(), first_failure))
         }
 
-        /// One full sync cycle to quiescence (§3.3): upload lane, then poll
-        /// + apply the inbound journal, then pump the download queue.
-        pub async fn run_cycle(&self) -> Result<SyncStatus, SyncError> {
+        /// One full sync cycle to quiescence (§3.3): upload lane, inbound
+        /// journal poll and apply, then download queue. Checks `cancel`
+        /// between lanes/items so [`super::SyncManager::release_for_background`]
+        /// can yield `state.redb` promptly when the app moves to background.
+        pub async fn run_cycle_with_cancel(
+            &self,
+            cancel: &CancelFlag,
+        ) -> Result<SyncStatus, SyncError> {
             let backend = self.ensure_backend().await?;
             let cfg = self.transfer_cfg(backend);
 
             // A per-item upload failure is held until the end of the cycle
             // (see `drain_uploads`): every later lane still runs.
-            let (uploaded, mut first_error) = self.drain_uploads(&cfg).await?;
+            let (uploaded, mut first_error) = self.drain_uploads(&cfg, cancel).await?;
+            if cancel.is_cancelled() {
+                return match first_error {
+                    Some(e) => Err(SyncError::msg(e)),
+                    None => Ok(self.status_snapshot(uploaded, 0)),
+                };
+            }
 
             // §4.3 importing-client generation: once the upload lane has
             // drained (so the considered originals are fully backed up), build
             // smart previews for a bounded number of `Synced` originals that do
             // not have one yet. Best-effort: never fails the cycle.
             self.generate_pending_proxies(PROXY_BACKFILL_PER_CYCLE);
+            if cancel.is_cancelled() {
+                return match first_error {
+                    Some(e) => Err(SyncError::msg(e)),
+                    None => Ok(self.status_snapshot(uploaded, 0)),
+                };
+            }
 
             // Inbound journal + §2.3 manifest catch-up: poll through a fresh
             // EngineConsumer applying under the §2.6 unified rule, merging any
@@ -3962,26 +4101,50 @@ mod imp {
                 let mut consumer =
                     EngineConsumer::new(&self.db, self.sync_root.clone(), &mut events)
                         .map_err(se)?;
-                poll_and_catch_up(&self.db, self.s3.as_ref(), &self.bucket, &mut consumer)
-                    .await
-                    .map_err(se)?
+                poll_and_catch_up_with_cancel(
+                    &self.db,
+                    self.s3.as_ref(),
+                    &self.bucket,
+                    &mut consumer,
+                    cancel,
+                )
+                .await
+                .map_err(se)?
             };
             if let Some(err) = catch_up.log_outcomes() {
                 first_error.get_or_insert(err);
+            }
+            if cancel.is_cancelled() {
+                return match first_error {
+                    Some(e) => Err(SyncError::msg(e)),
+                    None => Ok(self.status_snapshot(uploaded, 0)),
+                };
             }
 
             // §3.5 download policy: turn the remote-only originals the poll just
             // learned about into browsable cloud stubs (0-byte placeholders that
             // hydrate on demand) instead of eagerly downloading them. Runs before
             // pump_downloads, which is then left only sidecars + pinned items.
-            // The outer run_once reseeds the in-memory stub mirror afterwards so
-            // `is_stub` / the guard-site hydration see them.
-            self.stub_pending_originals();
+            // If cancelled mid-pass, exit BEFORE pump_downloads so remaining
+            // PendingDown originals are never eagerly downloaded in full.
+            self.stub_pending_originals(cancel);
+            if cancel.is_cancelled() {
+                return match first_error {
+                    Some(e) => Err(SyncError::msg(e)),
+                    None => Ok(self.status_snapshot(uploaded, 0)),
+                };
+            }
 
             // Self-heal record/disk drift (a Stub record over the full
             // verified bytes, or a Hydrated record over an empty file) left by
             // cycles that overlapped before the shared cycle lock existed.
-            self.repair_stub_state_drift();
+            self.repair_stub_state_drift(cancel);
+            if cancel.is_cancelled() {
+                return match first_error {
+                    Some(e) => Err(SyncError::msg(e)),
+                    None => Ok(self.status_snapshot(uploaded, 0)),
+                };
+            }
 
             // One-time §2.2 earliest-mtime backfill: originals this device
             // converged before that rule existed take the earliest mtime the
@@ -3995,13 +4158,12 @@ mod imp {
             // albums/presets are unaffected.
             self.sync_meta_documents(&cfg).await?;
 
-            let cancel = CancelFlag::new();
             let down = pump_downloads(
                 &self.db,
                 self.s3.as_ref(),
                 &cfg,
                 TRANSFER_CONCURRENCY,
-                &cancel,
+                cancel,
             )
             .await
             .map_err(se)?;
@@ -4015,36 +4177,39 @@ mod imp {
             // cloud badge) without being opened. Best-effort: a failure here
             // never fails the cycle — the next one retries, and the thumbnail
             // generator fetches on demand for whatever is on screen.
-            match pump_stub_thumbs(
-                &self.db,
-                self.s3.as_ref(),
-                &self.bucket,
-                &self.thumb_store_dir(),
-                &cancel,
-                STUB_THUMBS_PER_CYCLE,
-            )
-            .await
-            {
-                Ok(summary) => {
-                    if !summary.fetched.is_empty() || summary.not_published > 0 {
-                        log::info!(
-                            "stub thumbs: fetched {} set(s), {} not published yet",
-                            summary.fetched.len(),
-                            summary.not_published
+            if !cancel.is_cancelled() {
+                match pump_stub_thumbs(
+                    &self.db,
+                    self.s3.as_ref(),
+                    &self.bucket,
+                    &self.thumb_store_dir(),
+                    cancel,
+                    STUB_THUMBS_PER_CYCLE,
+                )
+                .await
+                {
+                    Ok(summary) => {
+                        if !summary.fetched.is_empty() || summary.not_published > 0 {
+                            log::info!(
+                                "stub thumbs: fetched {} set(s), {} not published yet",
+                                summary.fetched.len(),
+                                summary.not_published
+                            );
+                        }
+                        for (relkey, err) in &summary.failed {
+                            log::warn!("stub thumbs: {relkey}: {err}");
+                        }
+                        let mut seeded =
+                            self.seeded_thumbs.lock().unwrap_or_else(|e| e.into_inner());
+                        seeded.extend(
+                            summary
+                                .fetched
+                                .iter()
+                                .map(|rk| local_target_path(&self.sync_root, rk, Kind::Original)),
                         );
                     }
-                    for (relkey, err) in &summary.failed {
-                        log::warn!("stub thumbs: {relkey}: {err}");
-                    }
-                    let mut seeded = self.seeded_thumbs.lock().unwrap_or_else(|e| e.into_inner());
-                    seeded.extend(
-                        summary
-                            .fetched
-                            .iter()
-                            .map(|rk| local_target_path(&self.sync_root, rk, Kind::Original)),
-                    );
+                    Err(e) => log::warn!("stub thumbs: {e}"),
                 }
-                Err(e) => log::warn!("stub thumbs: {e}"),
             }
 
             if let Some(e) = first_error {
@@ -4077,8 +4242,8 @@ mod imp {
         /// The §3.5 record/disk drift repair (see
         /// `rrcloud_core::transfer::repair_stub_state_drift`), run right after
         /// the stub pass. Best-effort: logged, never fails the cycle.
-        fn repair_stub_state_drift(&self) {
-            match repair_stub_state_drift(&self.db, &self.sync_root, &CancelFlag::new()) {
+        fn repair_stub_state_drift(&self, cancel: &CancelFlag) {
+            match repair_stub_state_drift(&self.db, &self.sync_root, cancel) {
                 Ok(s) if s.changed() => log::info!(
                     "stub repair: {} promoted to hydrated, {} demoted to stub",
                     s.promoted.len(),
@@ -4099,7 +4264,7 @@ mod imp {
         pub async fn flush_uploads(&self) -> Result<(), SyncError> {
             let backend = self.ensure_backend().await?;
             let cfg = self.transfer_cfg(backend);
-            match self.drain_uploads(&cfg).await? {
+            match self.drain_uploads(&cfg, &CancelFlag::new()).await? {
                 (_, Some(e)) => Err(SyncError::msg(e)),
                 (_, None) => Ok(()),
             }

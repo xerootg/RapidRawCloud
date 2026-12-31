@@ -1923,12 +1923,81 @@ const SIDECAR_SUFFIX: &str = ".rrdata";
 /// number of items turned into stubs. `ensure_local`'s hydrate uses
 /// [`download_item`] directly (not this queue), so on-demand download is
 /// unaffected.
+/// Number of newly-created 0-byte placeholders committed per redb write
+/// transaction in [`stub_pending_originals_bounded`].
+///
+/// Each redb write transaction `fsync`s (`Durability::Immediate`); committing
+/// one item per transaction turns a 40,000-photo first sync or manifest
+/// catch-up into 40,000 `fsync`s (~20 minutes on mobile flash), holding the
+/// single redb handle and starving foreground/background handoff. Batching
+/// preserves the exact per-item CAS semantics while cutting `fsync`s by ~256×
+/// and flushing immediately on cancellation.
+const STUB_COMMIT_BATCH: usize = 256;
+
+/// Commits a batch of newly-created 0-byte placeholders in one redb write
+/// transaction with per-item CAS checks, cleaning up any empty placeholder
+/// whose record moved on concurrently.
+fn flush_stub_batch(db: &SyncDb, batch: &mut Vec<(RelKey, PathBuf)>) -> usize {
+    if batch.is_empty() {
+        return 0;
+    }
+    let committed = db.with_txn_err::<(usize, Vec<(RelKey, PathBuf)>), StateError>(|t| {
+        let mut count = 0usize;
+        let mut lost = Vec::new();
+        for (rk, path) in batch.iter() {
+            let Some(current) = t.get_item(rk)? else {
+                lost.push((rk.clone(), path.clone()));
+                continue;
+            };
+            if current.state != ItemState::PendingDown
+                || current.deleted
+                || current.pinned
+                || current.kind != Kind::Original
+            {
+                lost.push((rk.clone(), path.clone()));
+                continue;
+            }
+            let mut stub_rec = current;
+            stub_rec.state = ItemState::Stub;
+            stub_rec.verified_remote = true;
+            t.replay_put_item_cas(rk, ItemState::PendingDown, &stub_rec)?;
+            t.queue_remove(Queue::Down, rk)?;
+            count += 1;
+        }
+        Ok((count, lost))
+    });
+    let batch_len = batch.len();
+    batch.clear();
+    match committed {
+        Ok((count, lost)) => {
+            for (rk, path) in lost {
+                // Lost the race: the record moved on since the scan. The
+                // placeholder we just wrote belongs to no state now — drop it
+                // unless something has already put real bytes there.
+                if std::fs::metadata(&path)
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+                log::debug!("stub_pending_originals: {rk} changed state during the pass; skipped");
+            }
+            count
+        }
+        Err(e) => {
+            log::warn!("stub_pending_originals: commit batch ({batch_len} items): {e}");
+            0
+        }
+    }
+}
+
 pub fn stub_pending_originals_bounded(
     db: &SyncDb,
     dest_root: &Path,
     cancel: &CancelFlag,
 ) -> Result<usize, StateError> {
     let mut stubbed = 0usize;
+    let mut pending_batch: Vec<(RelKey, PathBuf)> = Vec::with_capacity(STUB_COMMIT_BATCH);
     // `items_in_state` is the indexed scan: one pass over the items table,
     // but only PendingDown records come back (the review's full
     // `iter_items` scan materialized every record on every cycle).
@@ -1982,45 +2051,12 @@ pub fn stub_pending_originals_bounded(
         let mtime = record.mtime_unix_ns / 1_000_000_000;
         let _ = crate::mtime::set_mtime_unix(&path, mtime);
 
-        // Flip to Stub + drop from the Down queue, atomically, against the
-        // record AS IT IS NOW (not the scanned clone). The remote head is
-        // content-verified upstream (§2.4), so verified_remote holds;
-        // attested stays false until this device hydrates.
-        let committed = db.with_txn_err::<bool, StateError>(|t| {
-            let Some(current) = t.get_item(&rk)? else {
-                return Ok(false);
-            };
-            if current.state != ItemState::PendingDown
-                || current.deleted
-                || current.pinned
-                || current.kind != Kind::Original
-            {
-                return Ok(false);
-            }
-            let mut stub_rec = current;
-            stub_rec.state = ItemState::Stub;
-            stub_rec.verified_remote = true;
-            t.replay_put_item_cas(&rk, ItemState::PendingDown, &stub_rec)?;
-            t.queue_remove(Queue::Down, &rk)?;
-            Ok(true)
-        });
-        match committed {
-            Ok(true) => stubbed += 1,
-            Ok(false) => {
-                // Lost the race: the record moved on since the scan. The
-                // placeholder we just wrote belongs to no state now — drop it
-                // unless something has already put real bytes there.
-                if std::fs::metadata(&path)
-                    .map(|m| m.len() == 0)
-                    .unwrap_or(false)
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
-                log::debug!("stub_pending_originals: {rk} changed state during the pass; skipped");
-            }
-            Err(e) => log::warn!("stub_pending_originals: commit {}: {e}", path.display()),
+        pending_batch.push((rk, path));
+        if pending_batch.len() >= STUB_COMMIT_BATCH {
+            stubbed += flush_stub_batch(db, &mut pending_batch);
         }
     }
+    stubbed += flush_stub_batch(db, &mut pending_batch);
     Ok(stubbed)
 }
 
