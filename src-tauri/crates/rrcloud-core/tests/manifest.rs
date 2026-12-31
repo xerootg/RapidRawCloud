@@ -19,13 +19,15 @@ use rrcloud_core::journal::{Kind, Op};
 use rrcloud_core::keys::{journal_segment_key, library_key, manifest_key, sidecar_key};
 use rrcloud_core::manifest::{
     build_manifest, decode_manifest, encode_manifest, get_manifest, head_manifest_etag, merge,
-    put_manifest, DeletedRow, Manifest, ManifestError, ManifestHeader, ManifestRow,
-    MANIFEST_MAX_DECODED_BYTES, MANIFEST_MAX_FETCH_BYTES, MANIFEST_PROTO,
+    poll_and_catch_up, poll_and_catch_up_with_cancel, put_manifest, DeletedRow, Manifest,
+    ManifestError, ManifestHeader, ManifestRow, MANIFEST_MAX_DECODED_BYTES,
+    MANIFEST_MAX_FETCH_BYTES, MANIFEST_PROTO,
 };
 use rrcloud_core::publisher::{enqueue_entry, publish_pending};
 use rrcloud_core::reader::poll;
 use rrcloud_core::semhash::{Blake3Hex, ContentId, SemHash};
 use rrcloud_core::state::{DeletedRecord, ItemRecord, ItemState};
+use rrcloud_core::transfer::CancelFlag;
 
 const BLAKE3_HEX: &str = "4878ca0425c739fa427f7eda20fe845f6b2e46ba5fe2a14df5b1e32f50603215";
 const SEMHASH_HEX: &str = "af1349b9f5f9a1a6a0404dee36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
@@ -1406,4 +1408,267 @@ fn merge_converts_deleted_rows_per_item_with_the_classified_kind() {
         ],
         "one del per deleted item, aimed at its own key with its own kind"
     );
+}
+
+#[tokio::test]
+async fn poll_and_catch_up_resolves_bootstrap_and_mid_stream_gaps_via_manifest_then_repoll() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("man-catchup-gaps");
+    let client = g.client();
+    let a = dev(DEV_A);
+    let b = dev(DEV_B);
+    let c = dev(DEV_C);
+
+    // A publishes seqs 1..=2 in segment 1, writes its manifest covering 2,
+    // compacts (deletes) segment 1, then publishes seq 3 in segment 3.
+    let (_adir, _apath, db_a) = open_db(&a);
+    let first_batch = common::sync::sidecar_entries(&a, "compacted", 2);
+    apply_entries_locally(&db_a, &first_batch);
+    for e in &first_batch {
+        enqueue_entry(&db_a, e).expect("enqueue first");
+    }
+    publish_pending(&db_a, &client, &bucket)
+        .await
+        .expect("publish first");
+    let manifest_at_2 = build_manifest(&db_a, 1_769_950_000).expect("build manifest at 2");
+    put_manifest(&client, &bucket, &a, &manifest_at_2)
+        .await
+        .expect("put manifest at 2");
+    client
+        .delete_object(&bucket, &journal_segment_key(&a, 1))
+        .await
+        .expect("compact seq 1");
+
+    let second_batch = common::sync::sidecar_entries(&a, "live", 1);
+    apply_entries_locally(&db_a, &second_batch);
+    for e in &second_batch {
+        enqueue_entry(&db_a, e).expect("enqueue live");
+    }
+    publish_pending(&db_a, &client, &bucket)
+        .await
+        .expect("publish live");
+
+    // Bootstrap gap (GapDetected, cursor == 0): B catches up compacted items
+    // from A's manifest AND applies seq 3 in the follow-up poll.
+    let (_bdir, _bpath, db_b) = open_db(&b);
+    let mut consumer_b = ReplayConsumer;
+    let report_b = poll_and_catch_up(&db_b, &client, &bucket, &mut consumer_b)
+        .await
+        .expect("B catch-up");
+    assert_eq!(report_b.initial_poll.gaps.len(), 1);
+    assert!(report_b.manifest_failed.is_empty());
+    assert!(report_b.manifest_missing.is_empty());
+    assert!(report_b.manifest_stale.is_empty());
+    assert_eq!(
+        report_b.merge.as_ref().expect("merge ran").live_rows,
+        2,
+        "both compacted rows merged from manifest"
+    );
+    assert_eq!(
+        report_b
+            .followup_poll
+            .as_ref()
+            .expect("followup poll ran")
+            .entries_applied,
+        1,
+        "post-compaction segment applied on re-poll"
+    );
+    assert_eq!(db_b.cursor(&a).expect("B cursor"), 3);
+    assert_eq!(db_b.iter_items().expect("B items").len(), 3);
+
+    // Mid-stream gap (MidStreamGap, cursor > 0): C already applied up to 1,
+    // then A compacts seq 3 as well after publishing a manifest at 3 and adds
+    // seq 4. C catches up 2..=3 via manifest and 4 via follow-up poll.
+    let (_cdir, _cpath, db_c) = open_db(&c);
+    db_c.set_cursor(&a, 1).expect("seed C cursor at 1");
+    let manifest_at_3 = build_manifest(&db_a, 1_769_950_100).expect("build manifest at 3");
+    put_manifest(&client, &bucket, &a, &manifest_at_3)
+        .await
+        .expect("put manifest at 3");
+    client
+        .delete_object(&bucket, &journal_segment_key(&a, 3))
+        .await
+        .expect("compact seq 3");
+    let third_batch = common::sync::sidecar_entries(&a, "after-mid", 1);
+    apply_entries_locally(&db_a, &third_batch);
+    for e in &third_batch {
+        enqueue_entry(&db_a, e).expect("enqueue after-mid");
+    }
+    publish_pending(&db_a, &client, &bucket)
+        .await
+        .expect("publish after-mid");
+
+    let mut consumer_c = ReplayConsumer;
+    let report_c = poll_and_catch_up(&db_c, &client, &bucket, &mut consumer_c)
+        .await
+        .expect("C mid-stream catch-up");
+    assert_eq!(report_c.initial_poll.mid_stream_gaps.len(), 1);
+    assert!(report_c.manifest_failed.is_empty());
+    assert_eq!(db_c.cursor(&a).expect("C cursor"), 4);
+    assert_eq!(db_c.iter_items().expect("C items").len(), 4);
+}
+
+#[tokio::test]
+async fn poll_and_catch_up_isolates_missing_stale_and_corrupt_peer_manifests() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("man-catchup-isolate");
+    let client = g.client();
+    let healthy = dev(DEV_A);
+    let corrupt = dev(DEV_B);
+    let missing = dev(DEV_C);
+    let stale = dev("44444444-4444-4444-8444-444444444444");
+    let reader = dev(DEV_Y);
+
+    // Helper: publish seq 1, delete seq 1, publish seq 2 so a fresh reader sees
+    // GapDetected { lowest_seq: 2 }.
+    let make_gapped_peer = |peer: &DeviceId, tag: &str| {
+        let client = client.clone();
+        let bucket = bucket.clone();
+        let peer = peer.clone();
+        let tag = tag.to_string();
+        async move {
+            let (_dir, _path, db) = open_db(&peer);
+            let e1 = common::sync::sidecar_entries(&peer, &format!("{tag}-1"), 1);
+            apply_entries_locally(&db, &e1);
+            enqueue_entry(&db, &e1[0]).expect("enqueue 1");
+            publish_pending(&db, &client, &bucket)
+                .await
+                .expect("publish 1");
+            let manifest_at_1 = build_manifest(&db, 1_769_950_000).expect("build manifest");
+            client
+                .delete_object(&bucket, &journal_segment_key(&peer, 1))
+                .await
+                .expect("compact 1");
+            let e2 = common::sync::sidecar_entries(&peer, &format!("{tag}-2"), 1);
+            apply_entries_locally(&db, &e2);
+            enqueue_entry(&db, &e2[0]).expect("enqueue 2");
+            publish_pending(&db, &client, &bucket)
+                .await
+                .expect("publish 2");
+            manifest_at_1
+        }
+    };
+
+    // Healthy peer publishes a valid manifest at cursor 1.
+    let healthy_manifest = make_gapped_peer(&healthy, "healthy").await;
+    put_manifest(&client, &bucket, &healthy, &healthy_manifest)
+        .await
+        .expect("put healthy manifest");
+
+    // Corrupt peer has non-gzip garbage at its manifest key.
+    let _ = make_gapped_peer(&corrupt, "corrupt").await;
+    client
+        .put_object(
+            &bucket,
+            &manifest_key(&corrupt),
+            bytes::Bytes::from_static(b"not-valid-gzip"),
+            &rrcloud_core::s3::PutObjectOptions::default(),
+        )
+        .await
+        .expect("put corrupt manifest");
+
+    // Missing peer has no manifest object at all (NoSuchKey).
+    let _ = make_gapped_peer(&missing, "missing").await;
+
+    // Stale peer has a mid-stream gap (reader at cursor 1, segment starts at 3)
+    // but its manifest still only attests cursor 1 (not past local cursor).
+    let (_sdir, _spath, db_stale) = open_db(&stale);
+    for i in 1..=3 {
+        let e = common::sync::sidecar_entries(&stale, &format!("stale-{i}"), 1);
+        apply_entries_locally(&db_stale, &e);
+        enqueue_entry(&db_stale, &e[0]).expect("enqueue stale");
+        publish_pending(&db_stale, &client, &bucket)
+            .await
+            .expect("publish stale");
+        if i == 1 {
+            let m = build_manifest(&db_stale, 1_769_950_000).expect("build stale manifest");
+            put_manifest(&client, &bucket, &stale, &m)
+                .await
+                .expect("put stale manifest");
+        }
+    }
+    client
+        .delete_object(&bucket, &journal_segment_key(&stale, 2))
+        .await
+        .expect("drop stale seg 2 to create mid-stream gap");
+
+    let (_rdir, _rpath, db_reader) = open_db(&reader);
+    db_reader
+        .set_cursor(&stale, 1)
+        .expect("seed reader cursor for stale peer");
+    let mut consumer = ReplayConsumer;
+    let report = poll_and_catch_up(&db_reader, &client, &bucket, &mut consumer)
+        .await
+        .expect("isolated catch-up");
+
+    // Healthy peer was NOT starved by corrupt/missing/stale peers.
+    assert_eq!(db_reader.cursor(&healthy).expect("healthy cursor"), 2);
+    assert_eq!(db_reader.iter_items().expect("reader items").len(), 2);
+    assert_eq!(report.manifest_missing, vec![missing]);
+    assert_eq!(report.manifest_stale, vec![stale.clone()]);
+    assert_eq!(report.manifest_failed.len(), 1);
+    assert_eq!(report.manifest_failed[0].device, corrupt);
+    assert_eq!(
+        report.log_outcomes(),
+        None,
+        "corrupt gzip is a permanent per-peer failure, not a transient retry trigger"
+    );
+    assert_eq!(db_reader.cursor(&stale).expect("stale cursor unchanged"), 1);
+}
+
+#[tokio::test]
+async fn poll_and_catch_up_with_cancel_stops_cleanly_when_cancelled_and_resumes_next_pass() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("man-catchup-cancel");
+    let client = g.client();
+    let a = dev(DEV_A);
+    let b = dev(DEV_B);
+
+    // Compact A's seq 1 behind a manifest and publish seq 2.
+    let (_adir, _apath, db_a) = open_db(&a);
+    let e1 = common::sync::sidecar_entries(&a, "cancel-1", 1);
+    apply_entries_locally(&db_a, &e1);
+    enqueue_entry(&db_a, &e1[0]).expect("enqueue 1");
+    publish_pending(&db_a, &client, &bucket)
+        .await
+        .expect("publish 1");
+    let m = build_manifest(&db_a, 1_769_950_000).expect("build manifest");
+    put_manifest(&client, &bucket, &a, &m)
+        .await
+        .expect("put manifest");
+    client
+        .delete_object(&bucket, &journal_segment_key(&a, 1))
+        .await
+        .expect("compact 1");
+    let e2 = common::sync::sidecar_entries(&a, "cancel-2", 1);
+    apply_entries_locally(&db_a, &e2);
+    enqueue_entry(&db_a, &e2[0]).expect("enqueue 2");
+    publish_pending(&db_a, &client, &bucket)
+        .await
+        .expect("publish 2");
+
+    // Pre-cancelled pass fetches/merges nothing and leaves cursor at 0.
+    let (_bdir, _bpath, db_b) = open_db(&b);
+    let cancel = CancelFlag::new();
+    cancel.cancel();
+    let mut consumer = ReplayConsumer;
+    let cancelled = poll_and_catch_up_with_cancel(&db_b, &client, &bucket, &mut consumer, &cancel)
+        .await
+        .expect("cancelled pass");
+    assert!(cancelled.merge.is_none());
+    assert!(cancelled.followup_poll.is_none());
+    assert_eq!(db_b.cursor(&a).expect("cursor still 0"), 0);
+
+    // Uncancelled next pass catches up completely.
+    let fresh = CancelFlag::new();
+    let resumed = poll_and_catch_up_with_cancel(&db_b, &client, &bucket, &mut consumer, &fresh)
+        .await
+        .expect("resumed pass");
+    assert!(resumed.merge.is_some());
+    assert_eq!(
+        resumed.followup_poll.expect("followup ran").entries_applied,
+        1
+    );
+    assert_eq!(db_b.cursor(&a).expect("caught up cursor"), 2);
+    assert_eq!(db_b.iter_items().expect("all items").len(), 2);
 }

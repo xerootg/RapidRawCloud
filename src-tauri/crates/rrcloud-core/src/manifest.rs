@@ -30,7 +30,7 @@
 //! merge then poll" and a subsequent poll skips exactly the segments
 //! whose effects the merged rows are guaranteed to fold.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 
 use crate::clock::DeviceId;
@@ -39,9 +39,10 @@ use crate::keys::{
     library_key, manifest_key, preview_key, sidecar_key, thumbpack_key, RelKey, ALBUMS_META_KEY,
     PRESETS_META_KEY,
 };
-use crate::reader::{ConsumerError, JournalConsumer};
+use crate::reader::{poll_with_cancel, ConsumerError, JournalConsumer, PollReport, ReaderError};
 use crate::s3::{PutObjectOptions, S3Api, S3Error};
 use crate::state::{ItemRecord, ItemState, StateError, SyncDb};
+use crate::transfer::CancelFlag;
 
 /// The manifest format version this build reads and writes (the header's
 /// `proto` field).
@@ -637,6 +638,232 @@ pub fn merge(
         }
         Ok(())
     })?;
+    Ok(report)
+}
+
+/// A per-peer manifest fetch or decode failure encountered during
+/// [`poll_and_catch_up_with_cancel`].
+///
+/// Per-device isolation (§2.2/§2.3): one gapped peer whose manifest is
+/// unreadable (unsupported future `proto`, corrupt gzip, transient S3 error)
+/// must not starve every other healthy peer's catch-up. Callers with strict
+/// completeness requirements (the worker's foreign-adoption guard) inspect
+/// [`CatchUpReport::manifest_failed`] and refuse to adopt; app clients log
+/// and keep going so healthy peers still catch up.
+#[derive(Debug)]
+pub struct ManifestCatchUpFailed {
+    /// The gapped peer whose manifest could not be fetched or decoded.
+    pub device: DeviceId,
+    /// Why the manifest fetch/decode failed.
+    pub error: ManifestError,
+}
+
+/// What one [`poll_and_catch_up`] / [`poll_and_catch_up_with_cancel`] pass
+/// did.
+#[derive(Debug, Default)]
+pub struct CatchUpReport {
+    /// The initial inbound journal poll report.
+    pub initial_poll: PollReport,
+    /// The manifest merge report, when at least one gapped peer's manifest
+    /// advanced past the local cursor and was merged.
+    pub merge: Option<MergeReport>,
+    /// The follow-up journal poll after merging manifests (applies segments
+    /// past the newly seeded cursors), when a merge ran and `cancel` had not
+    /// tripped beforehand.
+    pub followup_poll: Option<PollReport>,
+    /// Gapped peers whose manifest object did not exist (`NoSuchKey`): not an
+    /// error — the peer has not written a manifest yet, and the gap re-reports
+    /// next cycle until it does.
+    pub manifest_missing: Vec<DeviceId>,
+    /// Gapped peers whose manifest attested a cursor not past this device's
+    /// local cursor (stale manifest or a genuine lost segment): skipped so the
+    /// pass neither re-applies stale rows every cycle nor loops.
+    pub manifest_stale: Vec<DeviceId>,
+    /// Gapped peers whose manifest GET/decode failed for a reason other than
+    /// `NoSuchKey` (corrupt gzip, unsupported proto, transport error).
+    pub manifest_failed: Vec<ManifestCatchUpFailed>,
+}
+
+impl CatchUpReport {
+    /// Logs the catch-up summary and any per-peer anomalies, and returns the
+    /// first **transient** (`S3`) manifest failure message (if any) so client
+    /// cycles can schedule a retry without turning permanent per-peer manifest
+    /// errors (e.g. `UnsupportedProto` or corrupt gzip) into endless retries.
+    pub fn log_outcomes(&self) -> Option<String> {
+        if let Some(m) = &self.merge {
+            log::info!(
+                "manifest catch-up: merged {} live, {} deleted row(s) across {} peer(s)",
+                m.live_rows,
+                m.deleted_rows,
+                m.cursors.len()
+            );
+            if !m.unconvertible.is_empty() {
+                log::warn!(
+                    "manifest catch-up: skipped {} unconvertible row(s)",
+                    m.unconvertible.len()
+                );
+            }
+        }
+        for device in &self.manifest_missing {
+            log::warn!("manifest catch-up: gapped peer {device} has no manifest yet");
+        }
+        for device in &self.manifest_stale {
+            log::warn!(
+                "manifest catch-up: manifest for gapped peer {device} does not advance past local cursor"
+            );
+        }
+        let mut first_transient: Option<String> = None;
+        for fail in &self.manifest_failed {
+            log::warn!(
+                "manifest catch-up: failed to load manifest for {}: {}",
+                fail.device,
+                fail.error
+            );
+            if matches!(fail.error, ManifestError::S3(_)) && first_transient.is_none() {
+                first_transient = Some(format!(
+                    "manifest catch-up failed for {}: {}",
+                    fail.device, fail.error
+                ));
+            }
+        }
+        if let Some(followup) = &self.followup_poll {
+            for gap in &followup.gaps {
+                log::warn!("manifest catch-up: bootstrap gap persisted: {gap}");
+            }
+            for gap in &followup.mid_stream_gaps {
+                log::warn!("manifest catch-up: mid-stream gap persisted: {gap}");
+            }
+        }
+        first_transient
+    }
+}
+
+/// Pass-wide error from [`poll_and_catch_up`] /
+/// [`poll_and_catch_up_with_cancel`]. Per-device journal outcomes stay in
+/// [`CatchUpReport::initial_poll`] / [`CatchUpReport::followup_poll`], and
+/// per-device manifest fetch/decode failures stay in
+/// [`CatchUpReport::manifest_failed`].
+#[derive(Debug, thiserror::Error)]
+pub enum CatchUpError {
+    /// Inbound journal poll failed (LIST error, state error, or consumer
+    /// refusal).
+    #[error(transparent)]
+    Reader(#[from] ReaderError),
+    /// State-store error (reading local cursors) or manifest merge failure
+    /// (state error or consumer refusal).
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+}
+
+/// §2.2 steady-state poll + §2.3 gap-routed manifest catch-up (unbounded).
+///
+/// Equivalent to [`poll_and_catch_up_with_cancel`] with a [`CancelFlag`] that
+/// never fires, for callers that poll to quiescence (desktop `SyncManager`,
+/// headless worker).
+pub async fn poll_and_catch_up<C: JournalConsumer>(
+    db: &SyncDb,
+    s3: &impl S3Api,
+    bucket: &str,
+    consumer: &mut C,
+) -> Result<CatchUpReport, CatchUpError> {
+    poll_and_catch_up_with_cancel(db, s3, bucket, consumer, &CancelFlag::new()).await
+}
+
+/// §2.2 steady-state poll + §2.3 gap-routed manifest catch-up, bounded by
+/// `cancel`.
+///
+/// 1. Polls every foreign journal prefix via [`poll_with_cancel`].
+/// 2. Collects every peer whose poll reported a [`crate::reader::GapDetected`]
+///    (bootstrap against a §2.10-compacted journal) or
+///    [`crate::reader::MidStreamGap`] (laggard catch-up past compacted
+///    segments).
+/// 3. For each gapped peer (checking `cancel` between peers), GETs its
+///    manifest (`manifests/<device>.json.gz`). Missing manifests (`NoSuchKey`)
+///    and per-peer fetch/decode errors are isolated in [`CatchUpReport`] so
+///    one unreadable peer never starves healthy peers; a manifest whose
+///    self-attested cursor (`cursors[device]`) does not advance past our local
+///    cursor is skipped as stale rather than re-merged every cycle.
+/// 4. Merges the fetched manifests atomically through [`merge`] (seeding each
+///    peer's cursor from its own self-attestation), then runs **one** follow-up
+///    [`poll_with_cancel`] pass to apply segments past the newly seeded
+///    cursors. Bounded to one merge + one re-poll so a genuinely lost segment
+///    can never loop.
+pub async fn poll_and_catch_up_with_cancel<C: JournalConsumer>(
+    db: &SyncDb,
+    s3: &impl S3Api,
+    bucket: &str,
+    consumer: &mut C,
+    cancel: &CancelFlag,
+) -> Result<CatchUpReport, CatchUpError> {
+    let initial_poll = poll_with_cancel(db, s3, bucket, consumer, cancel).await?;
+
+    let mut gapped: BTreeSet<DeviceId> = BTreeSet::new();
+    for gap in &initial_poll.gaps {
+        gapped.insert(gap.device.clone());
+    }
+    for gap in &initial_poll.mid_stream_gaps {
+        gapped.insert(gap.device.clone());
+    }
+
+    let mut report = CatchUpReport {
+        initial_poll,
+        ..CatchUpReport::default()
+    };
+
+    if gapped.is_empty() || cancel.is_cancelled() {
+        return Ok(report);
+    }
+
+    let mut manifests: Vec<(DeviceId, Manifest)> = Vec::new();
+    for device in gapped {
+        if cancel.is_cancelled() {
+            break;
+        }
+        match get_manifest(s3, bucket, &device).await {
+            Ok(manifest) => {
+                let local_cursor = db.cursor(&device).map_err(ManifestError::from)?;
+                let attested = manifest.header.cursors.get(&device).copied().unwrap_or(0);
+                // Merge when the manifest's self-attestation advances our
+                // cursor past the gap, OR when bootstrapping (cursor == 0)
+                // against a legacy/cursorless manifest that still carries rows
+                // or tombstones (preserves prior worker safety before
+                // foreign adoption). Otherwise (local_cursor > 0 and attested
+                // <= local_cursor, or an empty unattested manifest), skip as
+                // stale rather than re-merging every cycle.
+                let has_rows = !manifest.rows.is_empty() || !manifest.deleted.is_empty();
+                if attested > local_cursor || (local_cursor == 0 && has_rows) {
+                    manifests.push((device, manifest));
+                } else {
+                    report.manifest_stale.push(device);
+                }
+            }
+            Err(ManifestError::S3(e)) if e.is_no_such_key() => {
+                report.manifest_missing.push(device);
+            }
+            Err(error) => {
+                report
+                    .manifest_failed
+                    .push(ManifestCatchUpFailed { device, error });
+            }
+        }
+    }
+
+    if manifests.is_empty() {
+        return Ok(report);
+    }
+
+    // Merge through the same consumer as journal replay (§2.3). Even if
+    // `cancel` tripped during the final GET, merging what we already paid to
+    // download commits its progress for the next cycle.
+    let merge_report = merge(&manifests, db, consumer)?;
+    report.merge = Some(merge_report);
+
+    if cancel.is_cancelled() {
+        return Ok(report);
+    }
+
+    let followup = poll_with_cancel(db, s3, bucket, consumer, cancel).await?;
+    report.followup_poll = Some(followup);
     Ok(report)
 }
 

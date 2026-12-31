@@ -1309,9 +1309,9 @@ mod imp {
     };
     use rrcloud_core::journal::{JournalEntry, Kind, Op};
     use rrcloud_core::keys::{RelKey, ThumbSize, relkey};
+    use rrcloud_core::manifest::poll_and_catch_up;
     use rrcloud_core::meta::{self, MetaDecision, MetaHead};
     use rrcloud_core::publisher::{enqueue_entry, publish_pending};
-    use rrcloud_core::reader::poll;
     use rrcloud_core::s3::{PutObjectOptions, S3Client, S3Config};
     use rrcloud_core::semhash::{Blake3Hex, ContentId};
     use rrcloud_core::state::{ItemRecord, ItemState, StateError, SyncDb};
@@ -3952,17 +3952,22 @@ mod imp {
             // not have one yet. Best-effort: never fails the cycle.
             self.generate_pending_proxies(PROXY_BACKFILL_PER_CYCLE);
 
-            // Inbound journal: poll through a fresh EngineConsumer applying
-            // under the §2.6 unified rule (no byte transfers — the pump
+            // Inbound journal + §2.3 manifest catch-up: poll through a fresh
+            // EngineConsumer applying under the §2.6 unified rule, merging any
+            // gapped peer's manifest and re-polling once so compacted peer
+            // journals never strand a client (no byte transfers — the pump
             // below moves bytes).
-            let mut events = ();
-            {
+            let catch_up = {
+                let mut events = ();
                 let mut consumer =
                     EngineConsumer::new(&self.db, self.sync_root.clone(), &mut events)
                         .map_err(se)?;
-                poll(&self.db, self.s3.as_ref(), &self.bucket, &mut consumer)
+                poll_and_catch_up(&self.db, self.s3.as_ref(), &self.bucket, &mut consumer)
                     .await
-                    .map_err(se)?;
+                    .map_err(se)?
+            };
+            if let Some(err) = catch_up.log_outcomes() {
+                first_error.get_or_insert(err);
             }
 
             // §3.5 download policy: turn the remote-only originals the poll just

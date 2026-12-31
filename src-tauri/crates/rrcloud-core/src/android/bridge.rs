@@ -42,9 +42,9 @@ mod imp {
     use crate::engine::{admit_pending, notify_local_change, EngineConsumer, LocalScan};
     use crate::journal::Kind;
     use crate::keys::relkey;
+    use crate::manifest::poll_and_catch_up_with_cancel;
     use crate::mtime::backfill_earliest_mtimes;
     use crate::publisher::publish_pending;
-    use crate::reader::poll_with_cancel;
     use crate::s3::{S3Client, S3Config};
     use crate::semhash::ContentId;
     use crate::state::{StateError, SyncDb};
@@ -453,19 +453,22 @@ mod imp {
             return first_error.map_or(Ok(()), Err);
         }
 
-        // Inbound journal: one poll pass, checked against the same
-        // budget-bound cancel flag the transfer pumps use so a large
-        // foreign backlog cannot alone run this lane past the caller's
-        // execution window (regression, P5 review round 0 — see
-        // `reader::poll_with_cancel`'s doc for the between-device/
-        // between-segment checkpoint granularity).
+        // Inbound journal + §2.3 manifest catch-up: one poll pass, merging any
+        // gapped peer's manifest and re-polling once, checked against the same
+        // budget-bound cancel flag the transfer pumps use so a large foreign
+        // backlog cannot alone run this lane past the caller's execution window
+        // (regression, P5 review round 0 — see `reader::poll_with_cancel` and
+        // `manifest::poll_and_catch_up_with_cancel`).
         let mut events = ();
         let mut consumer =
             EngineConsumer::new(db, root.clone(), &mut events).map_err(|e| e.to_string())?;
         let poll_cancel = budget_cancel_flag(budget);
-        poll_with_cancel(db, s3, bucket, &mut consumer, &poll_cancel)
+        let catch_up = poll_and_catch_up_with_cancel(db, s3, bucket, &mut consumer, &poll_cancel)
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(err) = catch_up.log_outcomes() {
+            first_error.get_or_insert(err);
+        }
 
         if budget.is_expired(now_ms()) {
             return first_error.map_or(Ok(()), Err);
