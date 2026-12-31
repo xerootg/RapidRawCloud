@@ -466,32 +466,8 @@ mod imp {
         let catch_up = poll_and_catch_up_with_cancel(db, s3, bucket, &mut consumer, &poll_cancel)
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(m) = &catch_up.merge {
-            log::info!(
-                "manifest catch-up: merged {} live, {} deleted row(s) across {} peer(s)",
-                m.live_rows,
-                m.deleted_rows,
-                m.cursors.len()
-            );
-        }
-        for device in &catch_up.manifest_missing {
-            log::warn!("manifest catch-up: gapped peer {device} has no manifest yet");
-        }
-        for device in &catch_up.manifest_stale {
-            log::warn!(
-                "manifest catch-up: manifest for gapped peer {device} does not advance past local cursor"
-            );
-        }
-        for fail in &catch_up.manifest_failed {
-            log::warn!(
-                "manifest catch-up: failed to load manifest for {}: {}",
-                fail.device,
-                fail.error
-            );
-            first_error.get_or_insert(format!(
-                "manifest catch-up failed for {}: {}",
-                fail.device, fail.error
-            ));
+        if let Some(err) = catch_up.log_outcomes() {
+            first_error.get_or_insert(err);
         }
 
         if budget.is_expired(now_ms()) {

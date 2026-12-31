@@ -163,7 +163,7 @@ async fn compacted_peer_journal_catches_up_from_manifest_and_hydrates_orphaned_s
     // Close A briefly to snapshot its manifest and simulate §2.10 compaction
     // deleting A's seq-1 segment (leaving seq 2 as the lowest segment).
     drop(mgr_a);
-    let device_a = {
+    {
         let db_a = SyncDb::open(state_a.path().join("state.redb"), None).expect("open A db");
         let dev_a = db_a.device_id().clone();
         let manifest = build_manifest(&db_a, 1_769_950_000).expect("build A manifest");
@@ -174,8 +174,7 @@ async fn compacted_peer_journal_catches_up_from_manifest_and_hydrates_orphaned_s
             .delete_object(&bucket, &journal_segment_key(&dev_a, 1))
             .await
             .expect("compact A seq 1");
-        dev_a
-    };
+    }
 
     // Reopen A and publish photo 3 (seq 3) after compaction.
     let mgr_a = SyncManager::new_inert();
@@ -191,7 +190,6 @@ async fn compacted_peer_journal_catches_up_from_manifest_and_hydrates_orphaned_s
     std::fs::write(&photo_3, &bytes_3).expect("write photo 3");
     mgr_a.note_new_original(&photo_3);
     mgr_a.run_once().await.expect("device A upload 3");
-    let _ = device_a;
 
     // Device B starts with an orphaned 0-byte stub on disk for photo 1 and no
     // record in its state DB — before sync, hydration fails with

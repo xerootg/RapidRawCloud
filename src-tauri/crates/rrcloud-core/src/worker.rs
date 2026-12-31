@@ -934,6 +934,8 @@ async fn catch_up(worker: &Worker) -> Result<(), WorkerError> {
             })?
     };
 
+    let _ = report.log_outcomes();
+
     // Fail closed before `adopt_foreign_originals` if any gapped peer's
     // manifest could not be fetched/decoded (non-404): adopting while a
     // peer's manifest is unreadable could mis-adopt its compacted originals.

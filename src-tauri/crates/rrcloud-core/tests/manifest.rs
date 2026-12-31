@@ -19,13 +19,15 @@ use rrcloud_core::journal::{Kind, Op};
 use rrcloud_core::keys::{journal_segment_key, library_key, manifest_key, sidecar_key};
 use rrcloud_core::manifest::{
     build_manifest, decode_manifest, encode_manifest, get_manifest, head_manifest_etag, merge,
-    poll_and_catch_up, put_manifest, DeletedRow, Manifest, ManifestError, ManifestHeader,
-    ManifestRow, MANIFEST_MAX_DECODED_BYTES, MANIFEST_MAX_FETCH_BYTES, MANIFEST_PROTO,
+    poll_and_catch_up, poll_and_catch_up_with_cancel, put_manifest, DeletedRow, Manifest,
+    ManifestError, ManifestHeader, ManifestRow, MANIFEST_MAX_DECODED_BYTES,
+    MANIFEST_MAX_FETCH_BYTES, MANIFEST_PROTO,
 };
 use rrcloud_core::publisher::{enqueue_entry, publish_pending};
 use rrcloud_core::reader::poll;
 use rrcloud_core::semhash::{Blake3Hex, ContentId, SemHash};
 use rrcloud_core::state::{DeletedRecord, ItemRecord, ItemState};
+use rrcloud_core::transfer::CancelFlag;
 
 const BLAKE3_HEX: &str = "4878ca0425c739fa427f7eda20fe845f6b2e46ba5fe2a14df5b1e32f50603215";
 const SEMHASH_HEX: &str = "af1349b9f5f9a1a6a0404dee36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
@@ -1606,5 +1608,67 @@ async fn poll_and_catch_up_isolates_missing_stale_and_corrupt_peer_manifests() {
     assert_eq!(report.manifest_stale, vec![stale.clone()]);
     assert_eq!(report.manifest_failed.len(), 1);
     assert_eq!(report.manifest_failed[0].device, corrupt);
+    assert_eq!(
+        report.log_outcomes(),
+        None,
+        "corrupt gzip is a permanent per-peer failure, not a transient retry trigger"
+    );
     assert_eq!(db_reader.cursor(&stale).expect("stale cursor unchanged"), 1);
+}
+
+#[tokio::test]
+async fn poll_and_catch_up_with_cancel_stops_cleanly_when_cancelled_and_resumes_next_pass() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("man-catchup-cancel");
+    let client = g.client();
+    let a = dev(DEV_A);
+    let b = dev(DEV_B);
+
+    // Compact A's seq 1 behind a manifest and publish seq 2.
+    let (_adir, _apath, db_a) = open_db(&a);
+    let e1 = common::sync::sidecar_entries(&a, "cancel-1", 1);
+    apply_entries_locally(&db_a, &e1);
+    enqueue_entry(&db_a, &e1[0]).expect("enqueue 1");
+    publish_pending(&db_a, &client, &bucket)
+        .await
+        .expect("publish 1");
+    let m = build_manifest(&db_a, 1_769_950_000).expect("build manifest");
+    put_manifest(&client, &bucket, &a, &m)
+        .await
+        .expect("put manifest");
+    client
+        .delete_object(&bucket, &journal_segment_key(&a, 1))
+        .await
+        .expect("compact 1");
+    let e2 = common::sync::sidecar_entries(&a, "cancel-2", 1);
+    apply_entries_locally(&db_a, &e2);
+    enqueue_entry(&db_a, &e2[0]).expect("enqueue 2");
+    publish_pending(&db_a, &client, &bucket)
+        .await
+        .expect("publish 2");
+
+    // Pre-cancelled pass fetches/merges nothing and leaves cursor at 0.
+    let (_bdir, _bpath, db_b) = open_db(&b);
+    let cancel = CancelFlag::new();
+    cancel.cancel();
+    let mut consumer = ReplayConsumer;
+    let cancelled = poll_and_catch_up_with_cancel(&db_b, &client, &bucket, &mut consumer, &cancel)
+        .await
+        .expect("cancelled pass");
+    assert!(cancelled.merge.is_none());
+    assert!(cancelled.followup_poll.is_none());
+    assert_eq!(db_b.cursor(&a).expect("cursor still 0"), 0);
+
+    // Uncancelled next pass catches up completely.
+    let fresh = CancelFlag::new();
+    let resumed = poll_and_catch_up_with_cancel(&db_b, &client, &bucket, &mut consumer, &fresh)
+        .await
+        .expect("resumed pass");
+    assert!(resumed.merge.is_some());
+    assert_eq!(
+        resumed.followup_poll.expect("followup ran").entries_applied,
+        1
+    );
+    assert_eq!(db_b.cursor(&a).expect("caught up cursor"), 2);
+    assert_eq!(db_b.iter_items().expect("all items").len(), 2);
 }

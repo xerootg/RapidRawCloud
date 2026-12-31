@@ -684,6 +684,60 @@ pub struct CatchUpReport {
     pub manifest_failed: Vec<ManifestCatchUpFailed>,
 }
 
+impl CatchUpReport {
+    /// Logs the catch-up summary and any per-peer anomalies, and returns the
+    /// first **transient** (`S3`) manifest failure message (if any) so client
+    /// cycles can schedule a retry without turning permanent per-peer manifest
+    /// errors (e.g. `UnsupportedProto` or corrupt gzip) into endless retries.
+    pub fn log_outcomes(&self) -> Option<String> {
+        if let Some(m) = &self.merge {
+            log::info!(
+                "manifest catch-up: merged {} live, {} deleted row(s) across {} peer(s)",
+                m.live_rows,
+                m.deleted_rows,
+                m.cursors.len()
+            );
+            if !m.unconvertible.is_empty() {
+                log::warn!(
+                    "manifest catch-up: skipped {} unconvertible row(s)",
+                    m.unconvertible.len()
+                );
+            }
+        }
+        for device in &self.manifest_missing {
+            log::warn!("manifest catch-up: gapped peer {device} has no manifest yet");
+        }
+        for device in &self.manifest_stale {
+            log::warn!(
+                "manifest catch-up: manifest for gapped peer {device} does not advance past local cursor"
+            );
+        }
+        let mut first_transient: Option<String> = None;
+        for fail in &self.manifest_failed {
+            log::warn!(
+                "manifest catch-up: failed to load manifest for {}: {}",
+                fail.device,
+                fail.error
+            );
+            if matches!(fail.error, ManifestError::S3(_)) && first_transient.is_none() {
+                first_transient = Some(format!(
+                    "manifest catch-up failed for {}: {}",
+                    fail.device, fail.error
+                ));
+            }
+        }
+        if let Some(followup) = &self.followup_poll {
+            for gap in &followup.gaps {
+                log::warn!("manifest catch-up: bootstrap gap persisted: {gap}");
+            }
+            for gap in &followup.mid_stream_gaps {
+                log::warn!("manifest catch-up: mid-stream gap persisted: {gap}");
+            }
+        }
+        first_transient
+    }
+}
+
 /// Pass-wide error from [`poll_and_catch_up`] /
 /// [`poll_and_catch_up_with_cancel`]. Per-device journal outcomes stay in
 /// [`CatchUpReport::initial_poll`] / [`CatchUpReport::followup_poll`], and
@@ -769,7 +823,15 @@ pub async fn poll_and_catch_up_with_cancel<C: JournalConsumer>(
             Ok(manifest) => {
                 let local_cursor = db.cursor(&device).map_err(ManifestError::from)?;
                 let attested = manifest.header.cursors.get(&device).copied().unwrap_or(0);
-                if attested > local_cursor {
+                // Merge when the manifest's self-attestation advances our
+                // cursor past the gap, OR when bootstrapping (cursor == 0)
+                // against a legacy/cursorless manifest that still carries rows
+                // or tombstones (preserves prior worker safety before
+                // foreign adoption). Otherwise (local_cursor > 0 and attested
+                // <= local_cursor, or an empty unattested manifest), skip as
+                // stale rather than re-merging every cycle.
+                let has_rows = !manifest.rows.is_empty() || !manifest.deleted.is_empty();
+                if attested > local_cursor || (local_cursor == 0 && has_rows) {
                     manifests.push((device, manifest));
                 } else {
                     report.manifest_stale.push(device);
