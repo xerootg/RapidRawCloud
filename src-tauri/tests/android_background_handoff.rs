@@ -21,6 +21,11 @@
 
 use rapidraw_lib::sync::{Credentials, SyncManager, SyncSettings};
 
+/// Serializes tests in this binary that acquire the process-global
+/// `rrcloud_core::cycle` lock (`spawn_foreground_cycle` / `begin_background_cycle`)
+/// so parallel `cargo test` execution cannot race across tests.
+static CYCLE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn settings() -> SyncSettings {
     SyncSettings {
         enabled: true,
@@ -386,6 +391,7 @@ fn concurrent_foreground_calls_serialize_reacquire_without_stampede() {
 /// and yield `state.redb` to WorkManager once the cancelled cycle unwinds.
 #[tokio::test]
 async fn release_for_background_cancels_spawned_foreground_cycle_and_stays_parked() {
+    let _cycle_test = CYCLE_TEST_LOCK.lock().await;
     let root = tempfile::tempdir().expect("root").keep();
     let state = tempfile::tempdir().expect("state").keep();
 
@@ -450,6 +456,185 @@ async fn release_for_background_cancels_spawned_foreground_cycle_and_stays_parke
     mgr.reacquire_after_foreground()
         .expect("reacquire_after_foreground after worker finishes");
     assert!(mgr.status().configured);
+
+    // Ensure the spawned foreground cycle thread has fully released CYCLE_LOCK
+    // before releasing `CYCLE_TEST_LOCK`.
+    let lock_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rrcloud_core::cycle::try_lock_cycle().is_none() {
+        assert!(
+            std::time::Instant::now() < lock_deadline,
+            "spawned foreground cycle should release CYCLE_LOCK promptly"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Regression (Pixel 10a, 2026-12-31): if WorkManager starts before the UI on
+/// cold launch and holds `state.redb` when `sync_ensure_configured` /
+/// `configure()` runs for the very first time, `configure()` returns
+/// `AlreadyLocked`. Previously `last_config` stayed `None` and `is_configured()`
+/// stayed `false`, so every image open reported `"sync manager is not
+/// configured"` even after WorkManager finished. With pending-config stashing,
+/// taps report lock-busy while the worker runs and self-heal automatically as
+/// soon as the worker releases `state.redb` (persisting credentials once).
+#[test]
+fn cold_start_configure_contended_by_worker_self_heals_without_not_configured() {
+    let root = tempfile::tempdir().expect("root").keep();
+    let state = tempfile::tempdir().expect("state").keep();
+
+    // Background worker opens `state.redb` first (before the foreground app).
+    let worker = SyncManager::new_inert();
+    worker
+        .configure(settings(), creds(), root.clone(), state.clone())
+        .expect("worker acquires lock first");
+
+    let stub = root.join("cold_start.NEF");
+    std::fs::write(&stub, b"").expect("write 0-byte placeholder");
+
+    // Foreground app's cold-start `configure()` loses the redb lock race.
+    let mgr = SyncManager::new_inert();
+    mgr.configure(settings(), creds(), root.clone(), state.clone())
+        .expect_err("cold-start configure sees worker's redb lock");
+    assert!(
+        mgr.is_configured(),
+        "deferred cold-start configure must mark manager configured so 0-byte placeholders are not decoded as raw"
+    );
+    assert!(mgr.has_configured_once());
+
+    // While the worker still holds `state.redb`, tapping a stub must surface
+    // lock contention, NOT `"sync manager is not configured"`.
+    let busy_err = mgr
+        .ensure_local(&stub, "cold-start-tap-while-worker-busy")
+        .expect_err("cannot hydrate while worker holds lock");
+    assert!(
+        !busy_err.to_string().contains("not configured"),
+        "cold-start lock contention must not misreport as unconfigured: {busy_err}"
+    );
+
+    // Worker finishes and drops `state.redb` — foreground self-heals on the
+    // very next call with no second `configure()` or `onResume`.
+    drop(worker);
+    assert!(
+        mgr.status().configured,
+        "status() must self-heal once the worker drops state.redb"
+    );
+    mgr.pin_paths(std::slice::from_ref(&stub), true)
+        .expect("foreground sync commands self-heal after cold-start contention");
+    assert!(
+        state.join("credentials.json").exists(),
+        "deferred cold-start credentials must persist on first successful open"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Regression (Pixel 10a, 2026-12-31): when an in-process WorkManager bridge
+/// cycle holds `state.redb` (registered via `rrcloud_core::cycle::
+/// begin_background_cycle`), foreground `configure()` must preempt that
+/// background cycle and acquire `state.redb` on the very first attempt once
+/// the worker drops its handle — instead of locking the user out for minutes.
+#[test]
+fn configure_preempts_in_process_background_cycle_and_succeeds_immediately() {
+    let _cycle_test = CYCLE_TEST_LOCK.blocking_lock();
+    let root = tempfile::tempdir().expect("root").keep();
+    let state = tempfile::tempdir().expect("state").keep();
+
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let ready_bg = std::sync::Arc::clone(&ready);
+    let state_bg = state.clone();
+
+    // Simulated in-process WorkManager thread holding `state.redb` until
+    // foreground preemption trips `cancel`, then dropping `db` before `bg_guard`.
+    let worker_thread = std::thread::spawn(move || {
+        let (bg_guard, cancel) = rrcloud_core::cycle::begin_background_cycle()
+            .expect("simulated WorkManager bridge acquires cycle lock");
+        let worker_db = rrcloud_core::state::SyncDb::open(
+            state_bg.join("state.redb"),
+            Some(
+                rrcloud_core::clock::DeviceId::new("00000000-0000-4000-8000-000000000099")
+                    .expect("device id"),
+            ),
+        )
+        .expect("simulated WorkManager bridge opens state.redb");
+        ready_bg.wait();
+        while !cancel.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(worker_db);
+        drop(bg_guard);
+    });
+
+    ready.wait();
+    let mgr = SyncManager::new_inert();
+    mgr.configure(settings(), creds(), root.clone(), state.clone())
+        .expect("configure must preempt in-process WorkManager and succeed on first try");
+    assert!(mgr.status().configured);
+
+    worker_thread.join().expect("worker thread join");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// Regression (Fairphone 6 Quick Cull, 2026-12-31): `stub_medium_thumb_bytes`
+/// returns the durable `_medium.jpg` directly for a stub that has one and
+/// `None` for a stub without one (e.g. a non-RAW JPEG stub), so Quick Cull
+/// displays stubs without waiting on the grid thumbnail queue and never stalls
+/// on `"loading…"` when no cloud preview exists.
+#[test]
+fn stub_medium_thumb_bytes_serves_present_thumb_and_returns_none_when_absent() {
+    let root = tempfile::tempdir().expect("root").keep();
+    let state = tempfile::tempdir().expect("state").keep();
+
+    let mgr = SyncManager::new_inert();
+    mgr.configure(settings(), creds(), root.clone(), state.clone())
+        .expect("configure");
+
+    let nef = root.join("_DSC1648.NEF");
+    let jpg = root.join("_DSC1648.JPG");
+    let nef_b3 = rrcloud_core::semhash::Blake3Hex::from_bytes(b"nef-bytes");
+    let jpg_b3 = rrcloud_core::semhash::Blake3Hex::from_bytes(b"jpg-bytes");
+    mgr.create_stub(&nef, nef_b3.as_str(), 4096, 1_700_000_000)
+        .expect("create nef stub");
+    mgr.create_stub(&jpg, jpg_b3.as_str(), 2048, 1_700_000_000)
+        .expect("create jpg stub");
+
+    // Seed durable `_medium.jpg` for the NEF stub, and a fresh `.nothumb`
+    // negative-cache marker for the JPG stub (simulating worker NotPublished).
+    let thumbs_dir = state.join("thumbs");
+    std::fs::create_dir_all(&thumbs_dir).expect("mkdir thumbs");
+    let nef_cid = rrcloud_core::semhash::ContentId::from_blake3(&nef_b3);
+    let jpg_cid = rrcloud_core::semhash::ContentId::from_blake3(&jpg_b3);
+    let expected_jpeg = b"\xff\xd8\xff\xe0stub-medium-jpeg";
+    std::fs::write(
+        rrcloud_core::transfer::stub_thumb_path(
+            &thumbs_dir,
+            &nef_cid,
+            rrcloud_core::keys::ThumbSize::Medium,
+        ),
+        expected_jpeg,
+    )
+    .expect("write durable medium thumb");
+    std::fs::write(
+        thumbs_dir.join(format!("{}.nothumb", jpg_cid.as_str())),
+        b"",
+    )
+    .expect("write nothumb marker");
+
+    assert_eq!(
+        mgr.stub_medium_thumb_bytes(&nef).as_deref(),
+        Some(expected_jpeg.as_slice()),
+        "stub with durable medium thumb must return its bytes directly"
+    );
+    assert_eq!(
+        mgr.stub_medium_thumb_bytes(&jpg),
+        None,
+        "stub with no published thumb must return None immediately"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&state);

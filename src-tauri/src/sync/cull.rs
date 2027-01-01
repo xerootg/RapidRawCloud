@@ -19,8 +19,9 @@
 //! [`preview_jpeg`] never downloads an original unless asked with
 //! [`PreviewLevel::Full`] — the frontend sends that only after an explicit
 //! "Load full" tap. [`PreviewLevel::Local`] uses only bytes already on the
-//! device: the original's embedded JPEG when the original is local, or the
-//! embedded preview of the locally cached §4.4 proxy DNG for a stub.
+//! device (the original's embedded JPEG when local, or the locally cached §4.4
+//! proxy DNG for a stub) and, when a cloud stub has no local proxy, fetches
+//! only the small bucket `_medium.jpg` thumbnail (~50 KB, never the original).
 //!
 //! **Untrusted input (rule 5).** Paths come from the webview. Every path is
 //! required to be absolute, free of `..`, an existing regular file with a
@@ -63,7 +64,8 @@ pub struct CullEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewLevel {
-    /// Only bytes already on this device. Never touches the network.
+    /// Local original/proxy preview, or a stub's small `_medium.jpg` cloud
+    /// thumbnail — never downloads a full original.
     Local,
     /// Hydrate a stub's original first (explicit user request only).
     Full,
@@ -210,17 +212,32 @@ pub fn preview_jpeg(virtual_path: &str, level: PreviewLevel) -> Result<Vec<u8>, 
     let (source, _) = validate_image_path(virtual_path)?;
     let source_str = source.to_string_lossy().to_string();
 
-    let local = if crate::sync::hooks::is_stub(&source) {
+    // Treat a 0-byte placeholder the same as a known stub even if the
+    // in-memory `stub_set` mirror has not reseeded yet: it has no local bytes
+    // to decode either way.
+    let is_empty_source = std::fs::metadata(&source).is_ok_and(|m| m.len() == 0);
+    let local = if crate::sync::hooks::is_stub(&source) || is_empty_source {
         match level {
             PreviewLevel::Local => {
-                let handle = crate::sync::hooks::proxy_handle(&source).ok_or("no-local-preview")?;
-                let bytes = read_bounded(&handle.dng_path)?;
-                let preview = crate::decode::image_loader::safe_embedded_preview_fallback(
-                    &bytes,
-                    &handle.dng_path.to_string_lossy(),
-                )
-                .ok_or("no-local-preview")?;
-                return encode_jpeg(preview);
+                if let Some(handle) = crate::sync::hooks::proxy_handle(&source) {
+                    let bytes = read_bounded(&handle.dng_path)?;
+                    if let Some(preview) =
+                        crate::decode::image_loader::safe_embedded_preview_fallback(
+                            &bytes,
+                            &handle.dng_path.to_string_lossy(),
+                        )
+                    {
+                        return encode_jpeg(preview);
+                    }
+                }
+                // Fall back directly to the bucket's `_medium.jpg` thumbnail
+                // (~50 KB, bypassing the grid's 500-item thumbnail queue) so
+                // Quick Cull displays stubs promptly and knows immediately when
+                // no cloud preview exists (e.g. a non-RAW JPEG stub).
+                if let Some(thumb) = crate::sync::hooks::stub_medium_thumb_bytes(&source) {
+                    return Ok(thumb);
+                }
+                return Err("no-local-preview".into());
             }
             PreviewLevel::Full => {
                 crate::sync::hooks::ensure_local(&source, "quick cull: load full")

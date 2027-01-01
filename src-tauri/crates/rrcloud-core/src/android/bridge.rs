@@ -38,7 +38,7 @@ mod imp {
     use jni::sys::{jint, jlong};
     use jni::JNIEnv;
 
-    use crate::cycle::try_lock_cycle;
+    use crate::cycle::begin_background_cycle;
     use crate::engine::{admit_pending, notify_local_change, EngineConsumer, LocalScan};
     use crate::journal::Kind;
     use crate::keys::relkey;
@@ -357,30 +357,26 @@ mod imp {
         Some((settings, creds))
     }
 
-    /// A [`CancelFlag`] that fires on its own once `budget`'s deadline
-    /// passes, via a background task sleeping for the remaining time. The
-    /// pumps below only ever observe it **between** items (never mid-item,
-    /// [`CancelFlag`]'s own contract) — this is the mechanism that turns
-    /// "budget expired" into "stop admitting new work units", per §5.1
-    /// point 3.
-    fn budget_cancel_flag(budget: CycleBudget) -> CancelFlag {
-        let cancel = CancelFlag::new();
+    /// Arms a background timer task on the cycle runtime that trips `cancel`
+    /// once `budget`'s deadline passes. Sharing one [`CancelFlag`] between the
+    /// budget timer and foreground preemption (`cycle::begin_background_cycle`)
+    /// lets every lane stop cleanly between items on EITHER signal.
+    fn arm_budget_cancel(budget: CycleBudget, cancel: CancelFlag) {
         let remaining = budget.remaining_ms(now_ms()).max(0) as u64;
-        let spawned = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(remaining)).await;
-            spawned.cancel();
+            cancel.cancel();
         });
-        cancel
     }
 
     /// One bounded sync cycle (ARCHITECTURE.md §5.1): upload lane, inbound
     /// journal apply, download lane — admitting/popping new work units
-    /// only while `budget` has time left, never abandoning an in-flight
-    /// item. Mirrors `sync::manager::Configured::run_cycle`'s shape
-    /// (desktop, unbounded-to-quiescence) over the same `rrcloud-core`
-    /// primitives, with a budget check between each lane and between each
-    /// pump's admitted items.
+    /// only while `budget` has time left and foreground has not preempted
+    /// `cancel`, never abandoning an in-flight item. Mirrors
+    /// `sync::manager::Configured::run_cycle`'s shape (desktop,
+    /// unbounded-to-quiescence) over the same `rrcloud-core` primitives, with
+    /// a budget/cancel check between each lane and between each pump's
+    /// admitted items.
     ///
     /// A per-item failure in the upload or download lane does NOT abort
     /// the cycle early: every lane still runs (budget permitting) —
@@ -406,7 +402,15 @@ mod imp {
         root: PathBuf,
         thumbs_dir: PathBuf,
         budget: CycleBudget,
+        cancel: CancelFlag,
     ) -> Result<(), String> {
+        arm_budget_cancel(budget, cancel.clone());
+        let stopped = || cancel.is_cancelled() || budget.is_expired(now_ms());
+
+        if stopped() {
+            return Ok(());
+        }
+
         let backend = match stored_backend_profile(db).map_err(|e| e.to_string())? {
             Some(b) => b,
             None => probe_backend(db, s3, bucket)
@@ -429,16 +433,15 @@ mod imp {
         // sync entirely under realistic flaky mobile connectivity.
         let mut first_error: Option<String> = None;
 
-        if budget.is_expired(now_ms()) {
+        if stopped() {
             return Ok(());
         }
 
         // Upload lane: admit every quiesced-dirty item (P1 admission
-        // policy, same as desktop), pump under a budget-bound cancel flag,
+        // policy, same as desktop), pump under the shared cancel flag,
         // publish whatever got staged either way (so a budget-interrupted
         // OR partially-failed pass still advertises what it did finish).
         admit_pending(db, |_, _| true).map_err(|e| e.to_string())?;
-        let cancel = budget_cancel_flag(budget);
         let up = pump_uploads(db, s3, &cfg, 2, &cancel)
             .await
             .map_err(|e| e.to_string())?;
@@ -449,28 +452,27 @@ mod imp {
             .await
             .map_err(|e| e.to_string())?;
 
-        if budget.is_expired(now_ms()) {
+        if stopped() {
             return first_error.map_or(Ok(()), Err);
         }
 
         // Inbound journal + §2.3 manifest catch-up: one poll pass, merging any
         // gapped peer's manifest and re-polling once, checked against the same
-        // budget-bound cancel flag the transfer pumps use so a large foreign
-        // backlog cannot alone run this lane past the caller's execution window
-        // (regression, P5 review round 0 — see `reader::poll_with_cancel` and
-        // `manifest::poll_and_catch_up_with_cancel`).
+        // cancel flag the transfer pumps use so a large foreign backlog cannot
+        // run past the execution window or hold `state.redb` against a resuming
+        // foreground app (regression, P5 review round 0 — see
+        // `reader::poll_with_cancel` and `manifest::poll_and_catch_up_with_cancel`).
         let mut events = ();
         let mut consumer =
             EngineConsumer::new(db, root.clone(), &mut events).map_err(|e| e.to_string())?;
-        let poll_cancel = budget_cancel_flag(budget);
-        let catch_up = poll_and_catch_up_with_cancel(db, s3, bucket, &mut consumer, &poll_cancel)
+        let catch_up = poll_and_catch_up_with_cancel(db, s3, bucket, &mut consumer, &cancel)
             .await
             .map_err(|e| e.to_string())?;
         if let Some(err) = catch_up.log_outcomes() {
             first_error.get_or_insert(err);
         }
 
-        if budget.is_expired(now_ms()) {
+        if stopped() {
             return first_error.map_or(Ok(()), Err);
         }
 
@@ -480,15 +482,14 @@ mod imp {
         // STUBs that hydrate on demand. This is what makes an Android device a
         // client of the one shared per-user library (it mirrors the desktop
         // `sync::manager` cycle) rather than a full mirror of every S3 object.
-        // The pass shares the cycle's cancel flag, so a budget expiry stops it
-        // between items. If it FAILS (a state-db error, not a per-item
-        // filesystem slip — those are logged inside and skipped) the pump
-        // must not run: with the stub pass gone, `pump_downloads` would
-        // eagerly fetch the full bytes of every received original, which is
-        // the exact opposite of the §3.5 client policy and could pull
-        // gigabytes onto the phone. The error is reported and the cycle ends
-        // here; the next cycle retries the pass.
-        let cancel = budget_cancel_flag(budget);
+        // The pass shares the cycle's cancel flag, so a budget expiry or
+        // foreground preemption stops it between items. If it FAILS (a
+        // state-db error, not a per-item filesystem slip — those are logged
+        // inside and skipped) the pump must not run: with the stub pass gone,
+        // `pump_downloads` would eagerly fetch the full bytes of every
+        // received original, which is the exact opposite of the §3.5 client
+        // policy and could pull gigabytes onto the phone. The error is
+        // reported and the cycle ends here; the next cycle retries the pass.
         match stub_pending_originals_bounded(db, &root, &cancel) {
             Ok(n) if n > 0 => log::info!("stubbed {n} received original(s)"),
             Ok(_) => {}
@@ -497,6 +498,10 @@ mod imp {
                 first_error.get_or_insert(format!("stub pass failed: {e}"));
                 return first_error.map_or(Ok(()), Err);
             }
+        }
+
+        if stopped() {
+            return first_error.map_or(Ok(()), Err);
         }
 
         // Self-heal record/disk drift left by cycles that overlapped before
@@ -513,7 +518,7 @@ mod imp {
             Err(e) => log::warn!("stub repair: {e}"),
         }
 
-        if budget.is_expired(now_ms()) {
+        if stopped() {
             return first_error.map_or(Ok(()), Err);
         }
 
@@ -529,6 +534,10 @@ mod imp {
             }
             Ok(_) => {}
             Err(e) => log::warn!("mtime backfill: {e}"),
+        }
+
+        if stopped() {
+            return first_error.map_or(Ok(()), Err);
         }
 
         // §3.5 stub thumbnails: fetch the worker-generated `_small`/`_medium`
@@ -556,7 +565,7 @@ mod imp {
             }
         }
 
-        if budget.is_expired(now_ms()) {
+        if stopped() {
             return first_error.map_or(Ok(()), Err);
         }
 
@@ -602,10 +611,10 @@ mod imp {
         // Single-instance safety, in-process half (§5.1): the process-wide
         // cycle lock is shared with the host app's foreground cycle (same
         // redb, same library root — see `crate::cycle`), so a same-process
-        // concurrent cycle of EITHER engine backs off immediately. The
-        // cross-process half (redb's own file lock) is checked when
-        // `open_state_db` runs, below.
-        let Some(_guard) = try_lock_cycle() else {
+        // concurrent cycle of EITHER engine backs off immediately. Registering
+        // as a background cycle also lets a resuming foreground app preempt us
+        // cleanly instead of being locked out of `state.redb` for minutes.
+        let Some((bg_guard, cancel)) = begin_background_cycle() else {
             return BridgeResult::RetryLockHeld.to_code();
         };
 
@@ -680,14 +689,28 @@ mod imp {
         // background cycle fetches is exactly what the grid links on its
         // next look.
         let thumbs_dir = state_dir.join("thumbs");
-        match runtime.block_on(run_bounded_cycle(
+        let outcome = runtime.block_on(run_bounded_cycle(
             &db,
             &s3,
             &settings.bucket,
             root,
             thumbs_dir,
             budget,
-        )) {
+            cancel,
+        ));
+        let preempted = bg_guard.was_preempted();
+        // Drop `db` BEFORE `bg_guard` so `state.redb`'s OS lock is already free
+        // when `bg_guard`'s Drop wakes any foreground thread waiting on us.
+        drop(db);
+        drop(bg_guard);
+        if preempted {
+            if let Err(e) = &outcome {
+                eprintln!("rrcloud bridge: cycle error before foreground yield: {e}");
+            }
+            log::info!("rrcloud bridge: yielded state.redb to foreground app");
+            return BridgeResult::RetryLockHeld.to_code();
+        }
+        match outcome {
             Ok(()) => BridgeResult::Success.to_code(),
             Err(e) => {
                 eprintln!("rrcloud bridge: cycle: {e}");

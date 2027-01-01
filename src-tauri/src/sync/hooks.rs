@@ -353,6 +353,24 @@ pub fn stub_thumbnails(
     }
 }
 
+/// The raw `_medium.jpg` thumbnail bytes for the cloud stub at `image_path`
+/// (§3.5), fetched on demand if not yet in the durable thumb store. Used by
+/// Quick Cull so inspecting a cloud stub never waits behind the grid's 500-item
+/// thumbnail queue and immediately distinguishes "no cloud preview published"
+/// from "still loading". Returns `None` when sync is off, the path is not a
+/// stub, or no cloud thumbnail has been published yet.
+pub fn stub_medium_thumb_bytes(image_path: &Path) -> Option<Vec<u8>> {
+    #[cfg(feature = "sync")]
+    {
+        imp::stub_medium_thumb_bytes(image_path)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = image_path;
+        None
+    }
+}
+
 /// Ensures the original at `path` is present locally, hydrating a stub if
 /// needed (§3.5). When sync is off this is an identity pass: the real file
 /// is always present upstream, so it returns `path` unchanged.
@@ -892,6 +910,10 @@ mod imp {
         // bucket's thumbs into the webview cache. No configured manager ⇒
         // `None`, so the generator's placeholder path is unchanged.
         global_manager().and_then(|mgr| mgr.stub_thumbnails(image_path, cache_thumbnails_dir))
+    }
+
+    pub fn stub_medium_thumb_bytes(image_path: &Path) -> Option<Vec<u8>> {
+        global_manager().and_then(|mgr| mgr.stub_medium_thumb_bytes(image_path))
     }
 
     pub fn ensure_local(path: &Path, reason: &str) -> std::io::Result<PathBuf> {
