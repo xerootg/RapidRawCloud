@@ -59,7 +59,7 @@ export default function QuickCullOverlay() {
   const image = useMemo(() => imageList.find((i) => i.path === currentPath), [imageList, currentPath]);
   const done = !comparing && index >= queue.length;
 
-  const { thumb, best, loading } = useBestSource(isOpen ? currentPath : null, requested);
+  const { thumb, best, loading, settled } = useBestSource(isOpen ? currentPath : null, requested);
   const src = best?.url ?? thumb;
   const fit = fitSize(natural, stage);
 
@@ -74,10 +74,12 @@ export default function QuickCullOverlay() {
   }, [isOpen]);
 
   // Request thumbnails + warm local previews for the next few images.
+  // `update_thumbnail_queue` pops from the back (LIFO), so push in reverse so
+  // the current photo is popped first and lookahead frames follow in order.
   useEffect(() => {
     if (!isOpen) return;
     const ahead = queue.slice(index, index + 5);
-    if (ahead.length) invoke(QuickCullInvokes.UpdateThumbnailQueue, { paths: ahead }).catch(() => {});
+    if (ahead.length) invoke(QuickCullInvokes.UpdateThumbnailQueue, { paths: [...ahead].reverse() }).catch(() => {});
     preloadLocal(queue.slice(index + 1, index + 3));
   }, [isOpen, queue, index]);
 
@@ -243,12 +245,15 @@ export default function QuickCullOverlay() {
   const progress = queue.length ? Math.min(index + 1, queue.length) : 0;
   const tint = Math.min(1, Math.abs(swipe.dx) / Math.max(1, stage.w * 0.35));
   const stub = isStub(image);
+  const fileName = currentPath ? (currentPath.split(/[\\/]/).pop() ?? currentPath) : '';
   const smallPreview = !!best && Math.max(best.w, best.h) < 3000 && !stub && image?.is_raw;
   const sourceLabel = best
     ? `${best.kind === 'thumbnail' ? 'thumbnail' : best.kind} · ${Math.max(best.w, best.h)}px`
     : thumb
       ? 'thumbnail · 1280px'
-      : 'loading…';
+      : settled
+        ? 'no preview'
+        : 'loading…';
 
   return (
     <div className="fixed inset-0 z-[100] bg-black text-white flex flex-col select-none" role="dialog" aria-modal>
@@ -267,7 +272,9 @@ export default function QuickCullOverlay() {
         </span>
         <span className="text-green-400 tabular-nums">✓ {kept}</span>
         <span className="text-amber-400 tabular-nums">▣ {archived}</span>
-        <span className="ml-auto text-white/50 text-xs truncate">{sourceLabel}</span>
+        <span className="ml-auto text-white/50 text-xs truncate">
+          {fileName ? `${fileName} · ${sourceLabel}` : sourceLabel}
+        </span>
         {!done && (
           <button
             className={`p-2 rounded-full hover:bg-white/10 ${currentPath && pinned.includes(currentPath) ? 'text-sky-400' : ''}`}
@@ -312,7 +319,7 @@ export default function QuickCullOverlay() {
               transition: swipe.animating ? 'transform 170ms ease-out' : 'none',
             }}
           >
-            {src && (
+            {src ? (
               <img
                 key={currentPath ?? ''}
                 src={src}
@@ -327,6 +334,29 @@ export default function QuickCullOverlay() {
                   imageRendering: view.s > 3 ? 'pixelated' : 'auto',
                 }}
               />
+            ) : (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+                {fileName && <p className="text-sm font-medium text-white/80 break-all">{fileName}</p>}
+                {settled && !loading ? (
+                  <>
+                    <p className="text-xs text-white/50">
+                      {stub ? 'No cloud preview published for this file yet' : 'No local preview available'}
+                    </p>
+                    {stub && (
+                      <button
+                        className="flex items-center gap-2 px-4 py-2 rounded-xl bg-sky-500/20 text-sky-300 text-sm"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={() => setRequested('full')}
+                      >
+                        <CloudDownload size={18} />
+                        Load full original
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-xs text-white/50">Loading preview…</p>
+                )}
+              </div>
             )}
             {swipe.dx !== 0 && (
               <div

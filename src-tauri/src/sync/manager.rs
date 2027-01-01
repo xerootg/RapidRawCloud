@@ -228,8 +228,15 @@ struct EngineSlot {
     /// holding `state.redb` promptly instead of starving WorkManager.
     fg_cancel: rrcloud_core::transfer::CancelFlag,
     /// The parameters of the last successful [`SyncManager::configure`] call
-    /// (P5 review round-1 major: the §5.1 foreground/background handoff).
+    /// (P5 review round-1 major: the §5.1 foreground/background handoff), or
+    /// the pending parameters from a cold-start / deferred configure that hit
+    /// `AlreadyLocked` while WorkManager held `state.redb`.
     last_config: Option<(SyncSettings, Credentials, PathBuf, PathBuf)>,
+    /// Whether `last_config`'s credentials have been persisted to the
+    /// file-backed store yet (`true` after `Configured::open(..., true)`
+    /// succeeds; `false` when a cold-start configure deferred on
+    /// `AlreadyLocked` so the first successful reacquire persists them once).
+    creds_persisted: bool,
 }
 
 /// The sync lifecycle object (§3.3).
@@ -291,6 +298,7 @@ impl SyncManager {
                 epoch: 0,
                 fg_cancel: rrcloud_core::transfer::CancelFlag::new(),
                 last_config: None,
+                creds_persisted: false,
             }),
             #[cfg(feature = "sync")]
             reopen_lock: std::sync::Mutex::new(()),
@@ -343,6 +351,49 @@ impl SyncManager {
     /// these sequentially with no supervisor, so it is not reachable yet; the
     /// P2 command layer must stop/await any running cycle (or tear down the
     /// prior `Configured`) before calling `configure` again.
+    /// Maximum time a foreground worker thread waits for a preempted
+    /// in-process WorkManager bridge cycle to drop `state.redb` before
+    /// returning `AlreadyLocked` to the caller.
+    #[cfg(feature = "sync")]
+    const BG_PREEMPT_WAIT: Duration = Duration::from_secs(3);
+
+    /// Opens [`imp::Configured`], and when `wait_for_preempt` is `true` and
+    /// `state.redb` is locked by an in-process background bridge cycle, signals
+    /// that cycle to yield and retries once as soon as it drops its lock.
+    /// Zero wait when no in-process background cycle is running.
+    #[cfg(feature = "sync")]
+    fn open_with_bg_preempt(
+        settings: SyncSettings,
+        creds: Credentials,
+        sync_root: PathBuf,
+        state_dir: PathBuf,
+        persist_creds: bool,
+        wait_for_preempt: bool,
+    ) -> Result<imp::Configured, imp::OpenError> {
+        match imp::Configured::open(
+            settings.clone(),
+            creds.clone(),
+            sync_root.clone(),
+            state_dir.clone(),
+            persist_creds,
+        ) {
+            Err(imp::OpenError::AlreadyLocked(err)) => {
+                let yielded = if wait_for_preempt {
+                    rrcloud_core::cycle::preempt_and_wait_background_cycle(Self::BG_PREEMPT_WAIT)
+                } else {
+                    rrcloud_core::cycle::preempt_background_cycle();
+                    false
+                };
+                if yielded {
+                    imp::Configured::open(settings, creds, sync_root, state_dir, persist_creds)
+                } else {
+                    Err(imp::OpenError::AlreadyLocked(err))
+                }
+            }
+            other => other,
+        }
+    }
+
     pub fn configure(
         &self,
         settings: SyncSettings,
@@ -358,7 +409,8 @@ impl SyncManager {
                 .map_err(|_| SyncError::msg("sync manager reopen lock poisoned"))?;
             // Stashed before `imp::Configured::open` consumes the owned
             // params, so a later `release_for_background` /
-            // `reacquire_after_foreground` pair can reopen the identical
+            // `reacquire_after_foreground` pair (or a self-healing foreground
+            // call after a cold-start `AlreadyLocked`) can reopen the identical
             // engine without needing them resupplied.
             let cached = (
                 settings.clone(),
@@ -366,7 +418,33 @@ impl SyncManager {
                 sync_root.clone(),
                 state_dir.clone(),
             );
-            let configured = imp::Configured::open(settings, creds, sync_root, state_dir, true)?;
+            let configured =
+                match Self::open_with_bg_preempt(settings, creds, sync_root, state_dir, true, true)
+                {
+                    Ok(c) => c,
+                    Err(imp::OpenError::AlreadyLocked(err)) => {
+                        // Cold-start / deferred configure contention (Pixel 10a,
+                        // 2026-12-31): if no engine is open yet, remember the
+                        // pending config so subsequent foreground operations
+                        // (`ensure_local`, `status`, `is_empty_placeholder`)
+                        // self-heal once the background opener drops `state.redb`
+                        // instead of stranding the app in `"sync manager is not
+                        // configured"`. Never overwrite an already-live engine.
+                        let mut slot = self
+                            .engine
+                            .lock()
+                            .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                        if slot.inner.is_none() {
+                            slot.last_config = Some(cached);
+                            slot.creds_persisted = false;
+                            slot.parked = false;
+                            slot.epoch = slot.epoch.wrapping_add(1);
+                            self.configured.store(true, Ordering::SeqCst);
+                        }
+                        return Err(err);
+                    }
+                    Err(imp::OpenError::Other(err)) => return Err(err),
+                };
             // Rebuild the in-memory stub mirror from the durable redb records
             // this `Configured` just reopened (§3.5): the mirror is written
             // only in-process by create_stub/ensure_local/run_evictor, so
@@ -384,6 +462,7 @@ impl SyncManager {
                 slot.parked = false;
                 slot.epoch = slot.epoch.wrapping_add(1);
                 slot.last_config = Some(cached);
+                slot.creds_persisted = true;
                 self.configured.store(true, Ordering::SeqCst);
             }
             {
@@ -409,15 +488,16 @@ impl SyncManager {
     /// the lock across `.await`.
     ///
     /// Self-healing on foreground contention: if `onResume`'s
-    /// [`Self::reacquire_after_foreground`] failed because a background
-    /// WorkManager cycle still held `state.redb` at that instant, `inner`
-    /// stayed `None` while `parked` became `false`. Re-trying reacquire via
-    /// [`Self::reacquire_if_foreground`] means the foreground app recovers
-    /// automatically the moment WorkManager releases the lock (without needing
-    /// another background/foreground transition) and surfaces the real
-    /// lock-busy error rather than a misleading `"sync manager is not
-    /// configured"` while the worker is still active. While `parked` is
-    /// `true`, this never clears `parked` or steals the lock back (§5.1).
+    /// [`Self::reacquire_after_foreground`] or a cold-start
+    /// [`Self::configure`] failed because a background WorkManager cycle still
+    /// held `state.redb` at that instant, `inner` stayed `None` while `parked`
+    /// is `false` and `last_config` is `Some`. Re-trying reacquire via
+    /// [`Self::reacquire_if_foreground`] means the foreground app preempts an
+    /// in-process worker and recovers automatically the moment `state.redb` is
+    /// free (without needing another background/foreground transition) and
+    /// surfaces the real lock-busy error rather than a misleading `"sync
+    /// manager is not configured"`. While `parked` is `true`, this never
+    /// clears `parked` or steals the lock back (§5.1).
     #[cfg(feature = "sync")]
     fn configured(&self) -> Result<Arc<imp::Configured>, SyncError> {
         {
@@ -432,7 +512,7 @@ impl SyncManager {
                 return Err(SyncError::NotConfigured);
             }
         }
-        self.reacquire_if_foreground()
+        self.reacquire_if_foreground(true)
     }
 
     /// Serialized foreground reacquire helper shared by [`Self::configured`]
@@ -441,13 +521,16 @@ impl SyncManager {
     /// drops any freshly-opened handle immediately and returns
     /// [`SyncError::NotConfigured`].
     #[cfg(feature = "sync")]
-    fn reacquire_if_foreground(&self) -> Result<Arc<imp::Configured>, SyncError> {
+    fn reacquire_if_foreground(
+        &self,
+        wait_for_preempt: bool,
+    ) -> Result<Arc<imp::Configured>, SyncError> {
         let _reopen = self
             .reopen_lock
             .lock()
             .map_err(|_| SyncError::msg("sync manager reopen lock poisoned"))?;
         loop {
-            let (cached, observed_epoch) = {
+            let (cached, observed_epoch, persist_creds) = {
                 let mut slot = self
                     .engine
                     .lock()
@@ -473,13 +556,21 @@ impl SyncManager {
                 let Some(cached) = slot.last_config.clone() else {
                     return Err(SyncError::NotConfigured);
                 };
-                (cached, slot.epoch)
+                (cached, slot.epoch, !slot.creds_persisted)
             };
 
             let (settings, creds, sync_root, state_dir) = cached;
-            let fresh = Arc::new(imp::Configured::open(
-                settings, creds, sync_root, state_dir, false,
-            )?);
+            let fresh = Arc::new(
+                Self::open_with_bg_preempt(
+                    settings,
+                    creds,
+                    sync_root,
+                    state_dir,
+                    persist_creds,
+                    wait_for_preempt,
+                )
+                .map_err(imp::OpenError::into_sync_error)?,
+            );
 
             {
                 let mut slot = self
@@ -506,6 +597,9 @@ impl SyncManager {
                 }
                 slot.inner = Some(Arc::clone(&fresh));
                 slot.released_in_flight = Weak::new();
+                if persist_creds {
+                    slot.creds_persisted = true;
+                }
             }
 
             self.reseed_stub_mirror(&fresh);
@@ -600,6 +694,12 @@ impl SyncManager {
     pub fn reacquire_after_foreground(&self) -> Result<(), SyncError> {
         #[cfg(feature = "sync")]
         {
+            // Signal any in-process WorkManager bridge cycle to yield
+            // `state.redb` right away (non-blocking — this runs on Android's
+            // `onResume` UI thread). Even on a cold start before `configure()`
+            // runs, preempting here lets the worker unwind before the webview
+            // even finishes booting.
+            rrcloud_core::cycle::preempt_background_cycle();
             {
                 let mut slot = self
                     .engine
@@ -610,7 +710,7 @@ impl SyncManager {
                     return Ok(());
                 }
             }
-            match self.reacquire_if_foreground() {
+            match self.reacquire_if_foreground(false) {
                 Ok(_) => Ok(()),
                 // If `release_for_background` raced in right after we cleared
                 // `parked`, staying parked without holding redb is correct.
@@ -1289,6 +1389,22 @@ impl SyncManager {
         }
     }
 
+    /// Raw `_medium.jpg` thumbnail bytes for the cloud stub at `image_path`
+    /// (§3.5), fetched on demand if not already in the durable thumb store.
+    /// Backs [`crate::sync::hooks::stub_medium_thumb_bytes`] for Quick Cull.
+    pub fn stub_medium_thumb_bytes(&self, image_path: &Path) -> Option<Vec<u8>> {
+        #[cfg(feature = "sync")]
+        {
+            let cfg = self.configured().ok()?;
+            cfg.stub_medium_thumb_bytes(image_path)
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            let _ = image_path;
+            None
+        }
+    }
+
     // ---- §3.8 control surface (U8 command layer) --------------------------
     //
     // These back the Tauri command handlers in `sync::commands`. They are
@@ -1764,6 +1880,28 @@ mod imp {
         seeded_thumbs: std::sync::Mutex<Vec<PathBuf>>,
     }
 
+    /// Typed outcome for [`Configured::open`] so [`super::SyncManager`] can
+    /// distinguish redb lock contention (`AlreadyLocked`) from other open
+    /// errors without matching error strings.
+    pub enum OpenError {
+        AlreadyLocked(SyncError),
+        Other(SyncError),
+    }
+
+    impl OpenError {
+        pub fn into_sync_error(self) -> SyncError {
+            match self {
+                Self::AlreadyLocked(e) | Self::Other(e) => e,
+            }
+        }
+    }
+
+    impl From<SyncError> for OpenError {
+        fn from(e: SyncError) -> Self {
+            Self::Other(e)
+        }
+    }
+
     impl Configured {
         /// Opens the redb state store under `state_dir`, optionally persists
         /// the credentials to the file-backed store (`persist_creds = true` on
@@ -1777,19 +1915,25 @@ mod imp {
             sync_root: PathBuf,
             state_dir: PathBuf,
             persist_creds: bool,
-        ) -> Result<Self, SyncError> {
+        ) -> Result<Self, OpenError> {
             std::fs::create_dir_all(&state_dir).map_err(se)?;
+
+            let map_state_err = |e: StateError| match e {
+                e @ StateError::AlreadyLocked { .. } => OpenError::AlreadyLocked(se(e)),
+                e => OpenError::Other(se(e)),
+            };
 
             let redb_path = state_dir.join("state.redb");
             // Fresh databases need a device id minted; an existing one keeps
             // its stored identity. Try without first, then mint on demand.
             let db = match SyncDb::open(&redb_path, None) {
+                Ok(db) => db,
                 Err(StateError::DeviceIdRequired) => {
                     let id = DeviceId::new(uuid::Uuid::new_v4().to_string())
                         .map_err(|e| SyncError::msg(format!("mint device id: {e}")))?;
-                    SyncDb::open(&redb_path, Some(id)).map_err(se)?
+                    SyncDb::open(&redb_path, Some(id)).map_err(map_state_err)?
                 }
-                other => other.map_err(se)?,
+                Err(e) => return Err(map_state_err(e)),
             };
 
             // Credentials live only in the file-backed store (§3.6), never
@@ -3557,9 +3701,19 @@ mod imp {
             let linked = cache_thumbnails_dir.join(format!("{hash}_{suffix}.jpg"));
             // Replace any stale link/file at the key first.
             let _ = std::fs::remove_file(&linked);
-            if std::fs::hard_link(durable, &linked).is_err() {
-                // Cross-filesystem (desktop) — copy fallback (§3.5).
+            #[cfg(target_os = "android")]
+            {
+                // Android SELinux denies `hard_link` on `app_data_file`
+                // (`avc: denied { link }`); copy directly to avoid kernel audit
+                // denials on every stub thumbnail.
                 std::fs::copy(durable, &linked).map_err(se)?;
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                if std::fs::hard_link(durable, &linked).is_err() {
+                    // Cross-filesystem (desktop) — copy fallback (§3.5).
+                    std::fs::copy(durable, &linked).map_err(se)?;
+                }
             }
             Ok(linked)
         }
@@ -3641,6 +3795,31 @@ mod imp {
                     .await
                     .map_err(se)
             })
+        }
+
+        /// Reads the durable `_medium.jpg` thumbnail for the stub at
+        /// `image_path` (fetching it on demand from S3 if absent). Returns
+        /// `None` when not a stub or when no bucket thumbnail is published.
+        pub fn stub_medium_thumb_bytes(&self, image_path: &Path) -> Option<Vec<u8>> {
+            let cid = self.stub_content_id_for(image_path)?;
+            let store = self.thumb_store_dir();
+            let medium = stub_thumb_path(&store, &cid, ThumbSize::Medium);
+            if let Ok(bytes) = std::fs::read(&medium)
+                && !bytes.is_empty()
+            {
+                return Some(bytes);
+            }
+            use rrcloud_core::transfer::ThumbFetch;
+            match self.fetch_stub_thumbs_blocking(image_path) {
+                Ok(ThumbFetch::Fetched | ThumbFetch::Present) => {
+                    std::fs::read(&medium).ok().filter(|b| !b.is_empty())
+                }
+                Ok(ThumbFetch::NotPublished | ThumbFetch::Throttled) => None,
+                Err(e) => {
+                    log::debug!("stub thumbs: {}: {e}", image_path.display());
+                    None
+                }
+            }
         }
 
         /// The absolute local paths of every durable `ItemState::Stub`

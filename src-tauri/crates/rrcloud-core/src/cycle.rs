@@ -22,9 +22,21 @@
 //! user-driven and already serialized per item by `download_item`'s
 //! transition CAS.
 
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
+
+use crate::transfer::CancelFlag;
 
 static CYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Active background bridge cycle cancellation state (paired with a condvar so
+/// a foreground thread that preempts an in-process WorkManager cycle wakes up
+/// the microsecond the background cycle drops `state.redb`).
+///
+/// Lock order: `CYCLE_LOCK` -> `BG_CYCLE_STATE.0`. Callers that only signal or
+/// observe background preemption (`preempt_*`, `is_background_cycle_running`)
+/// touch `BG_CYCLE_STATE` alone and never lock `CYCLE_LOCK`.
+static BG_CYCLE_STATE: (Mutex<Option<CancelFlag>>, Condvar) = (Mutex::new(None), Condvar::new());
 
 /// Held by the one running sync cycle in this process; dropping it releases
 /// the lock.
@@ -34,6 +46,33 @@ pub struct CycleGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
 impl std::fmt::Debug for CycleGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CycleGuard")
+    }
+}
+
+/// Held by an in-process background bridge cycle (`android::bridge::runSyncCycle`).
+/// Dropping it clears the active background cancel slot and wakes any foreground
+/// thread waiting in [`preempt_and_wait_background_cycle`], then releases the
+/// underlying [`CycleGuard`]. Callers MUST drop their `SyncDb` handle before
+/// dropping this guard so waiting foreground threads observe a free redb lock.
+#[must_use = "the background cycle guard is released as soon as it is dropped"]
+pub struct BackgroundCycleGuard {
+    _cycle: CycleGuard,
+}
+
+impl std::fmt::Debug for BackgroundCycleGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackgroundCycleGuard")
+    }
+}
+
+impl Drop for BackgroundCycleGuard {
+    fn drop(&mut self) {
+        let mut slot = BG_CYCLE_STATE
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = None;
+        BG_CYCLE_STATE.1.notify_all();
     }
 }
 
@@ -52,9 +91,89 @@ pub fn try_lock_cycle() -> Option<CycleGuard> {
     }
 }
 
+/// Acquires the process-wide cycle lock for an in-process background bridge
+/// cycle and registers a [`CancelFlag`] that [`preempt_background_cycle`] trips
+/// when the foreground app resumes or opens a photo.
+pub fn begin_background_cycle() -> Option<(BackgroundCycleGuard, CancelFlag)> {
+    let cycle = try_lock_cycle()?;
+    let cancel = CancelFlag::new();
+    let mut slot = BG_CYCLE_STATE
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(cancel.clone());
+    drop(slot);
+    Some((BackgroundCycleGuard { _cycle: cycle }, cancel))
+}
+
+/// Signals any currently-running in-process background bridge cycle to yield
+/// `state.redb` to the foreground app immediately. Non-blocking (safe to call
+/// from Android's `onResume` UI thread). Returns `true` if a background cycle
+/// was active when called.
+pub fn preempt_background_cycle() -> bool {
+    let slot = BG_CYCLE_STATE
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(flag) = slot.as_ref() {
+        flag.cancel();
+        true
+    } else {
+        false
+    }
+}
+
+/// Signals an active in-process background bridge cycle to yield and waits up
+/// to `timeout` for its [`BackgroundCycleGuard`] (and therefore its `SyncDb`)
+/// to drop. Returns `false` immediately with zero wait when no in-process
+/// background cycle is running; returns `true` when an active background cycle
+/// was preempted and exited within `timeout`.
+pub fn preempt_and_wait_background_cycle(timeout: Duration) -> bool {
+    let mut slot = BG_CYCLE_STATE
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(flag) = slot.as_ref() else {
+        return false;
+    };
+    flag.cancel();
+    let deadline = Instant::now() + timeout;
+    while slot.is_some() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (guard, wait_res) = BG_CYCLE_STATE
+            .1
+            .wait_timeout(slot, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot = guard;
+        if wait_res.timed_out() && slot.is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether an in-process background bridge cycle currently holds the cycle lock.
+pub fn is_background_cycle_running() -> bool {
+    BG_CYCLE_STATE
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::try_lock_cycle;
+    use std::time::Duration;
+
+    use super::{
+        begin_background_cycle, is_background_cycle_running, preempt_and_wait_background_cycle,
+        preempt_background_cycle, try_lock_cycle,
+    };
 
     // One test, run as sequential phases: the lock is process-global, so two
     // `#[test]`s touching it would race each other on the test harness's
@@ -65,6 +184,10 @@ mod tests {
         assert!(
             try_lock_cycle().is_none(),
             "a second cycle must not start while one is running"
+        );
+        assert!(
+            begin_background_cycle().is_none(),
+            "a background cycle must not start while a foreground cycle holds the lock"
         );
         drop(first);
         let again = try_lock_cycle().expect("released on drop");
@@ -79,5 +202,34 @@ mod tests {
             try_lock_cycle().is_some(),
             "poison is recovered: the next cycle can run"
         );
+
+        // Background preemption phase: no active background cycle -> false with zero wait.
+        assert!(!is_background_cycle_running());
+        assert!(!preempt_background_cycle());
+        assert!(!preempt_and_wait_background_cycle(Duration::from_secs(5)));
+
+        // Active background cycle -> preempt trips its cancel flag and wakes waiter on drop.
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_bg = std::sync::Arc::clone(&ready);
+        let bg_thread = std::thread::spawn(move || {
+            let (bg_guard, cancel) =
+                begin_background_cycle().expect("background cycle acquires lock");
+            assert!(is_background_cycle_running());
+            assert!(!cancel.is_cancelled());
+            assert!(try_lock_cycle().is_none());
+            ready_bg.wait();
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(bg_guard);
+        });
+        ready.wait();
+        assert!(
+            preempt_and_wait_background_cycle(Duration::from_secs(2)),
+            "foreground preemption must wake promptly once the background cycle yields"
+        );
+        bg_thread.join().expect("background thread join");
+        assert!(!is_background_cycle_running());
+        assert!(!preempt_background_cycle());
     }
 }

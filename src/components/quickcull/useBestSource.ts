@@ -95,6 +95,7 @@ export function useBestSource(path: string | null, requested: 'local' | 'full' |
   const thumb = useProcessStore((s) => (path ? s.mediumThumbnails?.[path] || s.thumbnails?.[path] : undefined));
   const [best, setBest] = useState<{ path: string; url: string; w: number; h: number; kind: SourceKind } | null>(null);
   const [loading, setLoading] = useState(false);
+  const [settledPath, setSettledPath] = useState<string | null>(null);
 
   useEffect(() => {
     if (!path) return;
@@ -109,7 +110,10 @@ export function useBestSource(path: string | null, requested: 'local' | 'full' |
         if (!alive) return;
         if (v) setBest((cur) => (cur?.path === path && cur.w >= v.w ? cur : { path, kind, ...v }));
       }
-      if (alive) setLoading(false);
+      if (alive) {
+        setSettledPath(path);
+        setLoading(false);
+      }
     })();
     return () => {
       alive = false;
@@ -117,5 +121,6 @@ export function useBestSource(path: string | null, requested: 'local' | 'full' |
   }, [path, requested]);
 
   const current = best && best.path === path ? best : null;
-  return { thumb, best: current, loading };
+  const settled = path !== null && settledPath === path;
+  return { thumb, best: current, loading, settled };
 }
