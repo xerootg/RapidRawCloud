@@ -251,7 +251,7 @@ export default function QuickCullOverlay() {
     ? `${best.kind === 'thumbnail' ? 'thumbnail' : best.kind} · ${Math.max(best.w, best.h)}px`
     : thumb
       ? 'thumbnail · 1280px'
-      : settled
+      : settled && !loading
         ? 'no preview'
         : 'loading…';
 
@@ -272,8 +272,10 @@ export default function QuickCullOverlay() {
         </span>
         <span className="text-green-400 tabular-nums">✓ {kept}</span>
         <span className="text-amber-400 tabular-nums">▣ {archived}</span>
-        <span className="ml-auto text-white/50 text-xs truncate">
-          {fileName ? `${fileName} · ${sourceLabel}` : sourceLabel}
+        <span className="ml-auto flex items-center gap-1.5 min-w-0 text-white/50 text-xs">
+          {fileName && <span className="truncate">{fileName}</span>}
+          {fileName && <span className="shrink-0">·</span>}
+          <span className="shrink-0">{sourceLabel}</span>
         </span>
         {!done && (
           <button

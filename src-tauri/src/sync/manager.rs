@@ -310,11 +310,11 @@ impl SyncManager {
         self.configured.load(Ordering::SeqCst)
     }
 
-    /// Whether a successful [`Self::configure`] is on record (so the engine
-    /// is either live or parked by [`Self::release_for_background`], and
-    /// `reacquire_after_foreground` owns bringing it back). `false` means no
-    /// configure has ever succeeded in this process — e.g. the first one at
-    /// launch lost the shared redb lock to a background cycle (§5.1).
+    /// Whether a [`Self::configure`] config is on record (either live, parked
+    /// by [`Self::release_for_background`], or stashed after a cold-start
+    /// `AlreadyLocked` contention so foreground calls self-heal once the
+    /// background cycle drops `state.redb`). `false` means no configure has
+    /// been attempted with usable settings yet in this process.
     pub fn has_configured_once(&self) -> bool {
         #[cfg(feature = "sync")]
         {
@@ -370,6 +370,7 @@ impl SyncManager {
         persist_creds: bool,
         wait_for_preempt: bool,
     ) -> Result<imp::Configured, imp::OpenError> {
+        let gen_before = rrcloud_core::cycle::background_completed_generation();
         match imp::Configured::open(
             settings.clone(),
             creds.clone(),
@@ -384,7 +385,9 @@ impl SyncManager {
                     rrcloud_core::cycle::preempt_background_cycle();
                     false
                 };
-                if yielded {
+                let bg_just_exited =
+                    rrcloud_core::cycle::background_completed_generation() != gen_before;
+                if yielded || bg_just_exited {
                     imp::Configured::open(settings, creds, sync_root, state_dir, persist_creds)
                 } else {
                     Err(imp::OpenError::AlreadyLocked(err))
@@ -407,6 +410,14 @@ impl SyncManager {
                 .reopen_lock
                 .lock()
                 .map_err(|_| SyncError::msg("sync manager reopen lock poisoned"))?;
+            // Capture the lifecycle epoch before releasing `engine` so a
+            // racing `release_for_background()` during `open_with_bg_preempt`
+            // (which may wait up to 3s for WorkManager) is never overwritten.
+            let observed_epoch = self
+                .engine
+                .lock()
+                .map_err(|_| SyncError::msg("sync manager lock poisoned"))?
+                .epoch;
             // Stashed before `imp::Configured::open` consumes the owned
             // params, so a later `release_for_background` /
             // `reacquire_after_foreground` pair (or a self-healing foreground
@@ -429,7 +440,9 @@ impl SyncManager {
                         // (`ensure_local`, `status`, `is_empty_placeholder`)
                         // self-heal once the background opener drops `state.redb`
                         // instead of stranding the app in `"sync manager is not
-                        // configured"`. Never overwrite an already-live engine.
+                        // configured"`. Never overwrite an already-live engine,
+                        // and never clear `parked` if `release_for_background`
+                        // raced in while we waited (§5.1).
                         let mut slot = self
                             .engine
                             .lock()
@@ -437,7 +450,9 @@ impl SyncManager {
                         if slot.inner.is_none() {
                             slot.last_config = Some(cached);
                             slot.creds_persisted = false;
-                            slot.parked = false;
+                            if slot.epoch == observed_epoch {
+                                slot.parked = false;
+                            }
                             slot.epoch = slot.epoch.wrapping_add(1);
                             self.configured.store(true, Ordering::SeqCst);
                         }
@@ -452,18 +467,29 @@ impl SyncManager {
             // would read as a non-stub after restart and every guard site
             // would touch the 0-byte placeholder as content.
             let stubs = configured.stub_paths()?;
-            {
+            let parked_mid_open = {
                 let mut slot = self
                     .engine
                     .lock()
                     .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
-                slot.inner = Some(Arc::new(configured));
-                slot.released_in_flight = Weak::new();
-                slot.parked = false;
-                slot.epoch = slot.epoch.wrapping_add(1);
                 slot.last_config = Some(cached);
                 slot.creds_persisted = true;
                 self.configured.store(true, Ordering::SeqCst);
+                if slot.parked && slot.epoch != observed_epoch {
+                    // `release_for_background` ran while we were opening: keep
+                    // the manager parked and drop the freshly-opened redb
+                    // handle immediately so WorkManager can use `state.redb`.
+                    true
+                } else {
+                    slot.inner = Some(Arc::new(configured));
+                    slot.released_in_flight = Weak::new();
+                    slot.parked = false;
+                    slot.epoch = slot.epoch.wrapping_add(1);
+                    false
+                }
+            };
+            if parked_mid_open {
+                return Ok(());
             }
             {
                 let mut set = self
@@ -482,6 +508,13 @@ impl SyncManager {
             let _ = (settings, creds, sync_root, state_dir);
             Err(SyncError::FeatureDisabled)
         }
+    }
+
+    /// Returns the currently-open engine handle without triggering a reopen or
+    /// preempting an in-process background cycle.
+    #[cfg(feature = "sync")]
+    fn live_configured(&self) -> Option<Arc<imp::Configured>> {
+        self.engine.lock().ok()?.inner.clone()
     }
 
     /// The configured inner handle, cloned out so async work does not hold
@@ -525,10 +558,23 @@ impl SyncManager {
         &self,
         wait_for_preempt: bool,
     ) -> Result<Arc<imp::Configured>, SyncError> {
-        let _reopen = self
-            .reopen_lock
-            .lock()
-            .map_err(|_| SyncError::msg("sync manager reopen lock poisoned"))?;
+        let _reopen = if wait_for_preempt {
+            self.reopen_lock
+                .lock()
+                .map_err(|_| SyncError::msg("sync manager reopen lock poisoned"))?
+        } else {
+            // Non-blocking path (`onResume` on Android's UI main thread): if a
+            // background worker thread already holds `reopen_lock` (e.g.
+            // waiting on `BG_PREEMPT_WAIT`), do not stall the UI thread — that
+            // thread is already reopening `state.redb`.
+            match self.reopen_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Err(SyncError::NotConfigured),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(SyncError::msg("sync manager reopen lock poisoned"));
+                }
+            }
+        };
         loop {
             let (cached, observed_epoch, persist_creds) = {
                 let mut slot = self
@@ -854,10 +900,13 @@ impl SyncManager {
                 // just refresh what the webview sees from the durable state
                 // and let the next tick run a full cycle.
                 let Some(_cycle) = rrcloud_core::cycle::try_lock_cycle() else {
-                    if let Ok(cfg) = me.configured() {
+                    // Another in-process cycle holds CYCLE_LOCK; refresh from
+                    // an already-open handle without triggering preemption or
+                    // reopening `state.redb` on this backoff path.
+                    if let Some(cfg) = me.live_configured() {
                         me.reseed_stub_mirror(&cfg);
+                        me.publish_sync_events();
                     }
-                    me.publish_sync_events();
                     me.fg_cycle_running.store(false, Ordering::SeqCst);
                     return;
                 };

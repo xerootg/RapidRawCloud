@@ -21,6 +21,11 @@
 
 use rapidraw_lib::sync::{Credentials, SyncManager, SyncSettings};
 
+/// Serializes tests in this binary that acquire the process-global
+/// `rrcloud_core::cycle` lock (`spawn_foreground_cycle` / `begin_background_cycle`)
+/// so parallel `cargo test` execution cannot race across tests.
+static CYCLE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn settings() -> SyncSettings {
     SyncSettings {
         enabled: true,
@@ -386,6 +391,7 @@ fn concurrent_foreground_calls_serialize_reacquire_without_stampede() {
 /// and yield `state.redb` to WorkManager once the cancelled cycle unwinds.
 #[tokio::test]
 async fn release_for_background_cancels_spawned_foreground_cycle_and_stays_parked() {
+    let _cycle_test = CYCLE_TEST_LOCK.lock().await;
     let root = tempfile::tempdir().expect("root").keep();
     let state = tempfile::tempdir().expect("state").keep();
 
@@ -522,6 +528,7 @@ fn cold_start_configure_contended_by_worker_self_heals_without_not_configured() 
 /// the worker drops its handle — instead of locking the user out for minutes.
 #[test]
 fn configure_preempts_in_process_background_cycle_and_succeeds_immediately() {
+    let _cycle_test = CYCLE_TEST_LOCK.blocking_lock();
     let root = tempfile::tempdir().expect("root").keep();
     let state = tempfile::tempdir().expect("state").keep();
 

@@ -103,6 +103,7 @@ export function useBestSource(path: string | null, requested: 'local' | 'full' |
     const levels: Array<[PreviewLevel | 'render', SourceKind]> = [['local', 'preview']];
     if (requested === 'full') levels.push(['full', 'full']);
     if (requested === 'render') levels.push(['render', 'render']);
+    setSettledPath(null);
     setLoading(requested !== 'local');
     (async () => {
       for (const [level, kind] of levels) {

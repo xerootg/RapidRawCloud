@@ -19,8 +19,9 @@
 //! [`preview_jpeg`] never downloads an original unless asked with
 //! [`PreviewLevel::Full`] — the frontend sends that only after an explicit
 //! "Load full" tap. [`PreviewLevel::Local`] uses only bytes already on the
-//! device: the original's embedded JPEG when the original is local, or the
-//! embedded preview of the locally cached §4.4 proxy DNG for a stub.
+//! device (the original's embedded JPEG when local, or the locally cached §4.4
+//! proxy DNG for a stub) and, when a cloud stub has no local proxy, fetches
+//! only the small bucket `_medium.jpg` thumbnail (~50 KB, never the original).
 //!
 //! **Untrusted input (rule 5).** Paths come from the webview. Every path is
 //! required to be absolute, free of `..`, an existing regular file with a
@@ -63,7 +64,8 @@ pub struct CullEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewLevel {
-    /// Only bytes already on this device. Never touches the network.
+    /// Local original/proxy preview, or a stub's small `_medium.jpg` cloud
+    /// thumbnail — never downloads a full original.
     Local,
     /// Hydrate a stub's original first (explicit user request only).
     Full,

@@ -696,14 +696,17 @@ mod imp {
             root,
             thumbs_dir,
             budget,
-            cancel.clone(),
+            cancel,
         ));
-        let preempted = cancel.is_cancelled() && !budget.is_expired(now_ms());
+        let preempted = bg_guard.was_preempted();
         // Drop `db` BEFORE `bg_guard` so `state.redb`'s OS lock is already free
         // when `bg_guard`'s Drop wakes any foreground thread waiting on us.
         drop(db);
         drop(bg_guard);
         if preempted {
+            if let Err(e) = &outcome {
+                eprintln!("rrcloud bridge: cycle error before foreground yield: {e}");
+            }
             log::info!("rrcloud bridge: yielded state.redb to foreground app");
             return BridgeResult::RetryLockHeld.to_code();
         }
