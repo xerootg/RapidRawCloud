@@ -499,6 +499,7 @@ fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
             PreviewTarget::Editor,
         )
     });
+    crate::sync::hooks::after_preview_job(&app_handle.state::<AppState>());
     match result {
         Ok(bytes) => {
             let _ = responder.send(bytes);
@@ -539,6 +540,7 @@ fn run_viewer_job(app_handle: &tauri::AppHandle) {
             PreviewTarget::Viewer,
         )
     });
+    crate::sync::hooks::after_preview_job(&app_handle.state::<AppState>());
     if let Err(e) = result {
         log::error!("Viewer preview error: {}", e);
     }

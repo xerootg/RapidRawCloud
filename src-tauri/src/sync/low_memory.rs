@@ -29,8 +29,12 @@
 
 #![cfg(feature = "sync")]
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use image::DynamicImage;
 
 use tauri::Manager;
 
@@ -39,6 +43,7 @@ use crate::adjustments::lut_processing::{
 };
 use crate::app::settings::AppSettings;
 use crate::app::state::{AppState, LoadedImage};
+use crate::render::cache_utils::{DecodeFingerprint, DecodedImageCache};
 
 /// Auto-enable Low-RAM mode on any system with `<= 6 GiB` total RAM (covers
 /// 2 GB / 4 GB machines and typical 8 GB ChromeOS Crostini guests whose VM gets
@@ -67,6 +72,35 @@ const STATE_ON: u8 = 2;
 
 static ACTIVE_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
 static APPLIED_LUT_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
+
+/// `load_image_generation` value left behind by the most recent Low-RAM editor
+/// teardown ([`clear_editor_buffers_locked`]), or `0` when none has run yet
+/// (the counter starts at `0` and every teardown bumps it first, so a real
+/// teardown generation is never `0`). While the live counter still equals this
+/// value no `load_image` has started since the teardown, which is what lets
+/// [`sweep_after_preview_job`] tell "the editor is torn down" apart from "a
+/// newer load is in progress". Written and compared under
+/// `EDITOR_SESSION_GATE`.
+static TEARDOWN_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+/// Address of the decoded frame the editor itself holds (`Arc::as_ptr` of
+/// `LoadedImage::image`), or `0` when there is none. It is what lets the
+/// strict `DecodedImageCache` trim ([`enforce_decoded_cache_limits`]) tell the
+/// one entry that costs no memory, because the editor shares its `Arc`, from
+/// every other entry. Lifecycle: cleared when a load is admitted
+/// ([`begin_editor_load`]; the previous image is dropped there), set to the
+/// frame an editor load is about to cache ([`insert_decoded_unless_cancelled`],
+/// before the insert so the trim inside it already sees it), set again to
+/// whatever is published ([`publish_loaded_image`]; a smart preview is not in
+/// the cache, so nothing matches), and cleared by the teardown. A stale value
+/// can only keep an entry upstream would have kept anyway.
+static OPEN_IMAGE_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// How often, and for how long at most, a teardown waits for renders that
+/// still hold the closed image before its final sweep (see
+/// [`sweep_when_stragglers_finish`]).
+const STRAGGLER_POLL: Duration = Duration::from_millis(50);
+const STRAGGLER_WAIT_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct EditorSessionGate {
@@ -251,6 +285,100 @@ pub fn thumbnail_source_cache_limits(defaults: (usize, usize)) -> (usize, usize)
     }
 }
 
+/// Drops the oldest entries of an oldest-first cache until it holds at most
+/// `max_entries` entries and at most `max_bytes` bytes in total. Unlike
+/// upstream's `DecodedImageCache::evict`, neither "newest" nor the `current`
+/// path is exempt: an entry that is over `max_bytes` by itself is dropped too.
+///
+/// The only entry kept regardless is the first one `shared` reports as held
+/// elsewhere (the frame the editor has open). Dropping it would free nothing,
+/// because the other holder keeps the buffer alive, and would make every
+/// later lookup of the open image decode a second full frame next to it. It
+/// counts against `max_entries` (so with the Low-RAM cap of one entry nothing
+/// else is cached beside it) but not against `max_bytes`, and ends up newest.
+fn trim_oldest_to_limits<T>(
+    items: &mut Vec<T>,
+    max_entries: usize,
+    max_bytes: usize,
+    byte_size: impl Fn(&T) -> usize,
+    shared: impl Fn(&T) -> bool,
+) {
+    let kept = items.iter().position(shared).map(|pos| items.remove(pos));
+    let max_entries = max_entries.saturating_sub(usize::from(kept.is_some()));
+    let excess = items.len().saturating_sub(max_entries);
+    items.drain(..excess);
+    let mut total: usize = items.iter().map(&byte_size).sum();
+    while total > max_bytes && !items.is_empty() {
+        total -= byte_size(&items.remove(0));
+    }
+    items.extend(kept);
+}
+
+/// Whether a cache entry's frame (`entry_ptr`, `0` for a compacted entry) is
+/// the one the editor holds (`open_ptr`, `0` for none).
+fn shares_open_image(open_ptr: usize, entry_ptr: usize) -> bool {
+    open_ptr != 0 && entry_ptr == open_ptr
+}
+
+/// Hard-enforces the Low-RAM `DecodedImageCache` limits (`1` entry,
+/// `192 MiB`) after upstream's own eviction pass. Upstream never evicts the
+/// newest entry nor the `current` (editor) path, which is right for a
+/// multi-gigabyte budget but lets one oversized decoded RAW (a 24 MP
+/// `Rgb32F` frame is ~290 MiB), or the protected current entry plus a newer
+/// one, stay resident past the cap. Under Low-RAM mode neither exemption
+/// holds. What is kept instead is decided by identity, not by path: the entry
+/// whose frame is the one the editor holds ([`OPEN_IMAGE_PTR`], compared with
+/// `image_ptr`, the entry's `Arc::as_ptr` or `0` for a compacted entry). That
+/// entry shares its `Arc` with `AppState::original_image`, so it is free to
+/// keep, and dropping it made the AI job's `decode_source` and every
+/// `get_or_decode_pristine` caller decode the open image a second time. A
+/// `current` entry the editor does not hold (a full decode cached while a
+/// smart preview is open, or one left by a load that never published) is
+/// trimmed like any other. Runs on every admission, on `promote` and on
+/// `set_capacity` (so also when [`apply_profile`] turns the mode on). No-op
+/// when Low-RAM mode is off.
+pub fn enforce_decoded_cache_limits<T>(
+    capacity: usize,
+    default_budget_bytes: usize,
+    items: &mut Vec<T>,
+    byte_size: impl Fn(&T) -> usize,
+    image_ptr: impl Fn(&T) -> usize,
+) {
+    if is_active() {
+        let open = OPEN_IMAGE_PTR.load(Ordering::SeqCst);
+        trim_oldest_to_limits(
+            items,
+            capacity.min(LOW_MEM_IMAGE_CACHE_CAPACITY),
+            default_budget_bytes.min(LOW_MEM_DECODED_CACHE_BUDGET_BYTES),
+            byte_size,
+            |entry| shares_open_image(open, image_ptr(entry)),
+        );
+    }
+}
+
+/// Brings an existing `thumbnail_source_cache` under `(max_entries,
+/// max_bytes)`: first drops every entry that is over `max_bytes` by itself
+/// (the insert path in `library/thumbnails.rs` would never have admitted it
+/// under these limits, and a cache hit never re-checks size, so it would
+/// otherwise be served indefinitely), then drops arbitrary entries until both
+/// the entry count and the byte total fit — the same rule the insert path
+/// applies.
+fn trim_thumbnail_sources<V>(
+    cache: &mut HashMap<String, V>,
+    max_entries: usize,
+    max_bytes: usize,
+    byte_size: impl Fn(&V) -> usize,
+) {
+    cache.retain(|_, entry| byte_size(entry) <= max_bytes);
+    let mut total: usize = cache.values().map(&byte_size).sum();
+    while cache.len() > max_entries || total > max_bytes {
+        let Some(key) = cache.keys().next().cloned() else {
+            break;
+        };
+        total -= cache.remove(&key).map_or(0, |entry| byte_size(&entry));
+    }
+}
+
 pub fn lut_cache_budgets(defaults: (usize, usize)) -> (usize, usize) {
     if is_active() {
         (
@@ -305,17 +433,14 @@ pub fn apply_profile(app: &tauri::AppHandle, settings: &AppSettings) {
         }
 
         if active {
-            let (max_entries, _) = thumbnail_source_cache_limits((usize::MAX, usize::MAX));
+            let (max_entries, max_bytes) = thumbnail_source_cache_limits((usize::MAX, usize::MAX));
             let mut thumb_cache = state
                 .thumbnail_source_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            while thumb_cache.len() > max_entries {
-                let Some(key) = thumb_cache.keys().next().cloned() else {
-                    break;
-                };
-                thumb_cache.remove(&key);
-            }
+            trim_thumbnail_sources(&mut thumb_cache, max_entries, max_bytes, |entry| {
+                entry.image.as_bytes().len()
+            });
         }
 
         // Wake parked thumbnail workers when Low-RAM mode is toggled off (or
@@ -360,6 +485,9 @@ pub fn begin_editor_load(state: &AppState, session_id: Option<u64>) -> Result<us
     if !gate.try_enter(session_id) {
         return Err("Load cancelled".to_string());
     }
+    // `load_image` drops the previous `original_image` right after this, so
+    // no cache entry is shared with the editor until this load caches one.
+    OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
     Ok(state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
@@ -387,6 +515,7 @@ pub fn publish_loaded_image(
         }
         return Err("Load cancelled".to_string());
     }
+    OPEN_IMAGE_PTR.store(Arc::as_ptr(&loaded.image) as usize, Ordering::SeqCst);
     *state
         .original_image
         .lock()
@@ -394,19 +523,114 @@ pub fn publish_loaded_image(
     Ok(())
 }
 
-fn clear_editor_buffers_locked(state: &AppState) {
+/// Whether the cancel token a decode was started with (the shared
+/// `load_image_generation` counter plus the generation the load was admitted
+/// at) has been invalidated by a newer load or a Low-RAM teardown.
+fn token_cancelled(cancel_token: &Option<(Arc<AtomicUsize>, usize)>) -> bool {
+    cancel_token
+        .as_ref()
+        .is_some_and(|(tracker, generation)| tracker.load(Ordering::SeqCst) != *generation)
+}
+
+/// Inserts a finished decode into `cache` unless `strict` (Low-RAM mode) is
+/// set and `cancel_token` was invalidated. The generation is read **while
+/// holding the cache lock**: [`clear_editor_buffers_locked`] bumps the
+/// generation before it takes this lock to clear the cache, so an insert that
+/// still saw the old generation is always followed by that clear, and an
+/// insert that lost the race sees the new generation and is skipped. A live
+/// editor load (`strict` with a token) also records its frame in
+/// [`OPEN_IMAGE_PTR`] first, so the strict trim inside `insert` keeps the
+/// entry the editor is about to publish even when it is over the byte cap.
+/// Returns whether the entry was inserted.
+fn insert_decoded_unless_cancelled(
+    cache: &Mutex<DecodedImageCache>,
+    strict: bool,
+    cancel_token: &Option<(Arc<AtomicUsize>, usize)>,
+    path: String,
+    fingerprint: DecodeFingerprint,
+    image: Arc<DynamicImage>,
+    exif: HashMap<String, String>,
+) -> bool {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if strict {
+        if token_cancelled(cancel_token) {
+            return false;
+        }
+        if cancel_token.is_some() {
+            OPEN_IMAGE_PTR.store(Arc::as_ptr(&image) as usize, Ordering::SeqCst);
+        }
+    }
+    cache.insert(path, fingerprint, image, exif);
+    true
+}
+
+/// Low-RAM replacement for upstream's `cache_pristine` at the end of
+/// `get_or_decode_pristine`. A decode that finishes on the blocking pool after
+/// [`release_editor_memory`] cleared `decoded_image_cache` (or after a newer
+/// load superseded it) must not put its buffer back: `load_image` sees the
+/// changed generation and returns before `publish_loaded_image`, so that
+/// function's cancellation cleanup never runs and the full decoded frame would
+/// stay resident in the Library. The decoded image is still returned to the
+/// caller, which drops it. With Low-RAM mode off the insert is unconditional,
+/// as upstream (a cancelled decode is still a useful cache entry there).
+pub fn cache_pristine(
+    state: &AppState,
+    path_str: String,
+    fingerprint: Option<DecodeFingerprint>,
+    image: DynamicImage,
+    exif: HashMap<String, String>,
+    cancel_token: &Option<(Arc<AtomicUsize>, usize)>,
+) -> (Arc<DynamicImage>, HashMap<String, String>) {
+    let image = Arc::new(image);
+    if let Some(fingerprint) = fingerprint {
+        insert_decoded_unless_cancelled(
+            &state.decoded_image_cache,
+            is_active(),
+            cancel_token,
+            path_str,
+            fingerprint,
+            Arc::clone(&image),
+            exif.clone(),
+        );
+    }
+    (image, exif)
+}
+
+/// Tears the editor down and returns a weak handle to the frame it held, so
+/// the caller can tell when the last render that captured it has finished
+/// ([`sweep_when_stragglers_finish`]).
+fn clear_editor_buffers_locked(state: &AppState) -> Option<Weak<DynamicImage>> {
     // Cancel any in-flight `load_image` / `load_image_from_proxy` so it cannot
-    // repopulate caches after teardown.
-    state.load_image_generation.fetch_add(1, Ordering::SeqCst);
-    *state
+    // repopulate caches after teardown, and remember the generation so a
+    // preview render that outlives the teardown can be swept afterwards.
+    let teardown_generation = state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    TEARDOWN_GENERATION.store(teardown_generation, Ordering::SeqCst);
+    OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
+    let closed = state
         .original_image
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .map(|loaded| Arc::downgrade(&loaded.image));
     state
         .decoded_image_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    state
+        .thumbnail_source_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    clear_render_buffers(state);
+    closed
+}
+
+/// Drops everything a preview render writes: the per-target `CachedPreview` /
+/// `GpuImageCache` slots, mask and stage caches, the compute processor, the
+/// patch cache, and the WgpuDisplay textures. Shared by the teardown and by
+/// [`sweep_after_preview_job`].
+fn clear_render_buffers(state: &AppState) {
     crate::render::cache_utils::clear_source_caches(state);
     *state
         .gpu_processor
@@ -414,11 +638,6 @@ fn clear_editor_buffers_locked(state: &AppState) {
         .unwrap_or_else(|e| e.into_inner()) = None;
     state
         .patch_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    state
-        .thumbnail_source_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
@@ -445,6 +664,120 @@ fn clear_editor_buffers_locked(state: &AppState) {
     }
 }
 
+/// Whether the editor is still in the torn-down state left by the most recent
+/// Low-RAM teardown: a teardown has run (`teardown_generation != 0`), no load
+/// has started since (`current_generation` unchanged), and nothing has been
+/// published into `original_image`.
+fn post_teardown_sweep_needed(
+    teardown_generation: usize,
+    current_generation: usize,
+    has_original: bool,
+) -> bool {
+    teardown_generation != 0 && teardown_generation == current_generation && !has_original
+}
+
+/// Runs on the preview worker thread after every editor / viewer preview job.
+/// `process_preview_job` clones `original_image`, releases its lock, and only
+/// later writes `cached_preview_for(target)`, the GPU image cache, the stage
+/// caches, the compute processor and the display frame — none of those writes
+/// re-checks the generation. A render that captured the image just before
+/// [`release_editor_memory`] therefore recreates those buffers after the
+/// teardown cleared them and leaves a stale preview resident in the Library.
+/// Sweeping here, once the job has returned, covers every one of those writes
+/// with a single upstream hook: if the editor is still torn down (see
+/// [`post_teardown_sweep_needed`]) the render buffers are cleared again. All
+/// preview jobs run on this one thread, and a job that starts after the
+/// teardown fails at "No original image loaded" before writing anything, so
+/// one sweep after the straggler is enough. Taken under `EDITOR_SESSION_GATE`
+/// so a `load_image` cannot be admitted between the check and the clear.
+/// No-op when Low-RAM mode is off.
+pub fn sweep_after_preview_job(state: &AppState) {
+    if !is_active() {
+        return;
+    }
+    let _gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let has_original = state
+        .original_image
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if post_teardown_sweep_needed(
+        TEARDOWN_GENERATION.load(Ordering::SeqCst),
+        state.load_image_generation.load(Ordering::SeqCst),
+        has_original,
+    ) {
+        clear_render_buffers(state);
+    }
+}
+
+/// Waits until nothing holds the image behind `closed` any more, polling every
+/// `poll` for at most `max_wait`. Returns `true` when the last holder let go
+/// and `false` on timeout.
+fn wait_for_stragglers(closed: &Weak<DynamicImage>, poll: Duration, max_wait: Duration) -> bool {
+    let deadline = Instant::now() + max_wait;
+    while closed.strong_count() > 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll);
+    }
+    true
+}
+
+/// Covers the renders [`sweep_after_preview_job`] cannot see. The preview
+/// worker is not the only code that clones `original_image`, releases the
+/// lock and writes render state later without re-checking the generation:
+/// `generate_uncropped_preview` fills `uncropped_source_cache` and, through
+/// `process_and_get_dynamic_image`, recreates `gpu_processor` and the Editor
+/// `gpu_image_cache` slot from a `spawn_blocking` task, and the fullscreen,
+/// mask, retouch and AI commands follow the same pattern. Hooking each of
+/// those upstream call sites does not scale, but all of them hold their
+/// `LoadedImage` clone (and so its `Arc`) until they return. The teardown has
+/// just dropped the other two owners (`original_image` and
+/// `decoded_image_cache`), so while the frame is still alive a straggler is
+/// still running, and once it is gone none can write again. This waits for
+/// that moment off the calling thread, then runs the same guarded sweep.
+///
+/// The wait is capped: a holder that keeps the frame for longer than
+/// [`STRAGGLER_WAIT_MAX`] gets one sweep at the cap. If a newer load has been
+/// admitted by then the sweep is a no-op (it must not clear that load's
+/// buffers); the straggler's writes are then either replaced by that load or
+/// cleared by the leave that closes it, which always tears down.
+fn sweep_when_stragglers_finish(app: &tauri::AppHandle, closed: Option<Weak<DynamicImage>>) {
+    let Some(closed) = closed.filter(|weak| weak.strong_count() > 0) else {
+        return;
+    };
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rrcloud-lowmem-sweep".into())
+        .spawn(move || {
+            wait_for_stragglers(&closed, STRAGGLER_POLL, STRAGGLER_WAIT_MAX);
+            if let Some(state) = app.try_state::<AppState>() {
+                sweep_after_preview_job(&state);
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("low-memory: could not start the post-teardown sweep: {e}");
+    }
+}
+
+/// Records a leave for `session_id` on `gate` and returns whether editor
+/// buffers must be torn down. With Low-RAM mode off (`active == false`) the
+/// leave is **not** recorded: normal-mode Back keeps the selected photo and
+/// its caches, and a same-photo reopen reuses the retained session without a
+/// new `load_image`, so closing that session here would make a still-pending
+/// load fail `can_publish` and leave the reopened editor blank. The gate is
+/// checked on the backend so this holds whatever the frontend sends.
+fn leave_requires_teardown(
+    gate: &mut EditorSessionGate,
+    active: bool,
+    session_id: Option<u64>,
+) -> bool {
+    active && gate.note_leave(session_id)
+}
+
 /// Drops resident editor CPU float images, GPU float textures, compute
 /// ping-pong processor buffers, stage caches, and WgpuDisplay texture views
 /// when returning from the Editor to the Library under Low-RAM mode, guarded by
@@ -453,15 +786,14 @@ pub fn release_editor_memory(app: &tauri::AppHandle, editor_session_id: Option<u
     let mut gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !gate.note_leave(editor_session_id) {
+    if !leave_requires_teardown(&mut gate, is_active(), editor_session_id) {
         return;
     }
-    if !is_active() {
-        return;
-    }
-    if let Some(state) = app.try_state::<AppState>() {
-        clear_editor_buffers_locked(&state);
-    }
+    let closed = app
+        .try_state::<AppState>()
+        .and_then(|state| clear_editor_buffers_locked(&state));
+    drop(gate);
+    sweep_when_stragglers_finish(app, closed);
 }
 
 #[cfg(test)]
@@ -568,5 +900,199 @@ mod tests {
         );
         assert!(gate.can_publish(Some(3)));
         assert!(!gate.can_publish(Some(2)));
+    }
+
+    #[test]
+    fn leave_is_not_recorded_when_low_ram_mode_is_off() {
+        let mut gate = EditorSessionGate::default();
+        assert!(gate.try_enter(Some(1)));
+
+        // Normal mode: Back must neither tear down nor close the session, so a
+        // pending load for the retained session can still publish and a
+        // same-session reload is admitted.
+        assert!(!leave_requires_teardown(&mut gate, false, Some(1)));
+        assert!(gate.can_publish(Some(1)));
+        assert!(gate.try_enter(Some(1)));
+
+        // Low-RAM mode: the same leave tears down and closes the session.
+        assert!(leave_requires_teardown(&mut gate, true, Some(1)));
+        assert!(!gate.can_publish(Some(1)));
+        assert!(!gate.try_enter(Some(1)));
+    }
+
+    #[test]
+    fn strict_trim_drops_oversized_newest_and_protected_extra_entries() {
+        let size = |e: &(&str, usize)| e.1;
+        let none = |_: &(&str, usize)| false;
+
+        // A single entry over the byte cap is dropped (upstream keeps it as
+        // "newest").
+        let mut items = vec![("big", 300)];
+        trim_oldest_to_limits(&mut items, 1, 192, size, none);
+        assert!(items.is_empty());
+
+        // Protected `current` (older) plus a newer entry: only the newest
+        // survives a one-entry cap.
+        let mut items = vec![("current", 50), ("newest", 60)];
+        trim_oldest_to_limits(&mut items, 1, 192, size, none);
+        assert_eq!(items, vec![("newest", 60)]);
+
+        // Within both limits nothing is touched.
+        let mut items = vec![("a", 50), ("b", 60)];
+        trim_oldest_to_limits(&mut items, 2, 192, size, none);
+        assert_eq!(items.len(), 2);
+
+        // Byte cap alone evicts oldest-first.
+        let mut items = vec![("a", 100), ("b", 100), ("c", 90)];
+        trim_oldest_to_limits(&mut items, 5, 192, size, none);
+        assert_eq!(items, vec![("b", 100), ("c", 90)]);
+    }
+
+    #[test]
+    fn strict_trim_keeps_only_the_frame_the_editor_shares() {
+        let size = |e: &(&str, usize)| e.1;
+        let open = |e: &(&str, usize)| e.0 == "open";
+
+        // The open image's entry stays even over the byte cap: the editor
+        // holds the same buffer, so dropping it frees nothing and forces a
+        // second full decode on the next lookup.
+        let mut items = vec![("open", 300)];
+        trim_oldest_to_limits(&mut items, 1, 192, size, open);
+        assert_eq!(items, vec![("open", 300)]);
+
+        // It uses up the one-entry cap, so nothing else is cached beside it,
+        // newer or older.
+        let mut items = vec![("old", 10), ("open", 300), ("newest", 60)];
+        trim_oldest_to_limits(&mut items, 1, 192, size, open);
+        assert_eq!(items, vec![("open", 300)]);
+
+        // Identity is the frame's address: an entry matches only the frame
+        // the editor holds, and a compacted entry (`0`) never matches an
+        // unset pointer.
+        assert!(shares_open_image(0x1000, 0x1000));
+        assert!(!shares_open_image(0x1000, 0x2000));
+        assert!(!shares_open_image(0, 0));
+    }
+
+    #[test]
+    fn straggler_wait_ends_when_the_last_holder_drops_the_closed_image() {
+        let poll = Duration::from_millis(5);
+
+        // A render still holding the closed frame: the wait ends when it
+        // returns, well before the cap.
+        let image = Arc::new(DynamicImage::new_rgb8(1, 1));
+        let closed = Arc::downgrade(&image);
+        let straggler = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(image);
+        });
+        assert!(wait_for_stragglers(&closed, poll, Duration::from_secs(10)));
+        assert_eq!(closed.strong_count(), 0);
+        straggler.join().unwrap();
+
+        // A holder that never lets go: the wait gives up at the cap.
+        let held = Arc::new(DynamicImage::new_rgb8(1, 1));
+        assert!(!wait_for_stragglers(
+            &Arc::downgrade(&held),
+            poll,
+            Duration::from_millis(30)
+        ));
+
+        // Nothing held: returns at once.
+        assert!(wait_for_stragglers(&Weak::new(), poll, Duration::ZERO));
+    }
+
+    #[test]
+    fn thumbnail_source_trim_drops_oversized_existing_entries() {
+        let size = |v: &usize| *v;
+
+        // The lone surviving entry is over the byte cap: it must go, not be
+        // served from cache forever.
+        let mut cache = HashMap::from([("big".to_string(), 64usize << 20)]);
+        trim_thumbnail_sources(&mut cache, 1, 32 << 20, size);
+        assert!(cache.is_empty());
+
+        // Oversized entries go first, so the small one is the one kept.
+        let mut cache = HashMap::from([
+            ("big".to_string(), 64usize << 20),
+            ("small".to_string(), 8usize << 20),
+        ]);
+        trim_thumbnail_sources(&mut cache, 1, 32 << 20, size);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("small"));
+
+        // Count and total-bytes limits both hold afterwards.
+        let mut cache = HashMap::from([
+            ("a".to_string(), 20usize << 20),
+            ("b".to_string(), 20usize << 20),
+            ("c".to_string(), 20usize << 20),
+        ]);
+        trim_thumbnail_sources(&mut cache, 3, 32 << 20, size);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn cancelled_decode_is_not_cached_in_low_ram_mode() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let fingerprint = DecodeFingerprint::for_file(&manifest, &AppSettings::default())
+            .expect("Cargo.toml metadata");
+        let image = || Arc::new(DynamicImage::new_rgb8(1, 1));
+        let generation = Arc::new(AtomicUsize::new(7));
+        let token = Some((Arc::clone(&generation), 7));
+        let cache = Mutex::new(DecodedImageCache::new(1));
+        let cached = |cache: &Mutex<DecodedImageCache>| {
+            cache.lock().unwrap().contains("photo.raw", &fingerprint)
+        };
+
+        // Live token: inserted.
+        assert!(insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &token,
+            "photo.raw".to_string(),
+            fingerprint.clone(),
+            image(),
+            HashMap::new(),
+        ));
+        assert!(cached(&cache));
+
+        // Teardown: generation bumped, cache cleared. A decode finishing now
+        // must not refill it.
+        generation.fetch_add(1, Ordering::SeqCst);
+        cache.lock().unwrap().clear();
+        assert!(!insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &token,
+            "photo.raw".to_string(),
+            fingerprint.clone(),
+            image(),
+            HashMap::new(),
+        ));
+        assert!(!cached(&cache));
+
+        // Normal mode keeps upstream's unconditional insert.
+        assert!(insert_decoded_unless_cancelled(
+            &cache,
+            false,
+            &token,
+            "photo.raw".to_string(),
+            fingerprint.clone(),
+            image(),
+            HashMap::new(),
+        ));
+        assert!(cached(&cache));
+    }
+
+    #[test]
+    fn post_teardown_sweep_only_while_editor_is_still_torn_down() {
+        // No teardown has ever run.
+        assert!(!post_teardown_sweep_needed(0, 0, false));
+        // Torn down, nothing loaded since: sweep the straggler's writes.
+        assert!(post_teardown_sweep_needed(5, 5, false));
+        // A newer load was admitted after the teardown: leave its caches alone.
+        assert!(!post_teardown_sweep_needed(5, 6, false));
+        // An image is published: the editor is live.
+        assert!(!post_teardown_sweep_needed(5, 5, true));
     }
 }

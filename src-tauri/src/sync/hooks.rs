@@ -392,6 +392,86 @@ pub fn decoded_cache_budget_bytes(default_bytes: usize) -> usize {
     }
 }
 
+/// Hard-enforces the Low-RAM `DecodedImageCache` entry and byte limits after
+/// upstream's `evict` pass, which never drops the newest or the `current`
+/// entry (see `low_memory::enforce_decoded_cache_limits`). The one entry kept
+/// regardless is the frame the editor itself holds, recognised by `image_ptr`
+/// (the entry's `Arc::as_ptr`, `0` when compacted). Generic over the
+/// entry type because upstream's `DecodedEntry` is private. No-op when
+/// Low-RAM mode or `sync` is off.
+pub fn enforce_decoded_cache_limits<T>(
+    capacity: usize,
+    default_budget_bytes: usize,
+    items: &mut Vec<T>,
+    byte_size: impl Fn(&T) -> usize,
+    image_ptr: impl Fn(&T) -> usize,
+) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::enforce_decoded_cache_limits(
+            capacity,
+            default_budget_bytes,
+            items,
+            byte_size,
+            image_ptr,
+        );
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (items, capacity, default_budget_bytes, byte_size, image_ptr);
+    }
+}
+
+/// Caches a finished pristine decode for `get_or_decode_pristine`. Under
+/// Low-RAM mode a decode whose `cancel_token` was invalidated (editor teardown
+/// or a newer load) is returned but **not** cached, checked under the cache
+/// lock (see `low_memory::cache_pristine`). Otherwise, and with `sync` off,
+/// this is upstream's `cache_pristine`.
+pub fn cache_pristine(
+    state: &crate::app::state::AppState,
+    path_str: String,
+    fingerprint: Option<crate::render::cache_utils::DecodeFingerprint>,
+    image: image::DynamicImage,
+    exif: std::collections::HashMap<String, String>,
+    cancel_token: &Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)>,
+) -> (
+    std::sync::Arc<image::DynamicImage>,
+    std::collections::HashMap<String, String>,
+) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::cache_pristine(
+            state,
+            path_str,
+            fingerprint,
+            image,
+            exif,
+            cancel_token,
+        )
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = cancel_token;
+        crate::decode::image_loader::cache_pristine(state, path_str, fingerprint, image, exif)
+    }
+}
+
+/// Called on the preview worker thread after each editor / viewer preview
+/// job: under Low-RAM mode, re-clears the render buffers a job that outlived
+/// the editor teardown wrote back (see
+/// `low_memory::sweep_after_preview_job`). No-op otherwise and when `sync` is
+/// off.
+pub fn after_preview_job(state: &crate::app::state::AppState) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::sweep_after_preview_job(state);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = state;
+    }
+}
+
 /// Effective editor preview target resolution (`configured` unchanged when
 /// Low-RAM mode or `sync` is off).
 pub fn effective_preview_resolution(configured: u32) -> u32 {

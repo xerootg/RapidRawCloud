@@ -655,7 +655,7 @@ impl Worker {
             match SyncDb::open(&db_path, None) {
                 Ok(db) => db,
                 Err(StateError::DeviceIdRequired) => {
-                    return Err(WorkerError::StateReset(state_dir.to_path_buf()))
+                    return Err(WorkerError::StateReset(state_dir.to_path_buf()));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1451,12 +1451,21 @@ async fn backfill_known_previews(
                 continue;
             }
 
+            // Every reconciliation item does network work — at least the
+            // GET + hash of the existing preview, and the original's fetch
+            // when its dimensions are unknown — so it is admitted against
+            // the cycle's derivation budget BEFORE either. A worker upgraded
+            // over a bucket full of dimension-less previews then reconciles
+            // them in budgeted cycles that publish as they go and still
+            // reach hygiene and GC, instead of downloading and hashing every
+            // existing preview in one unbounded cycle.
+            if !budget.admit(report) {
+                break;
+            }
+
             let (orig_w, orig_h) = match (record.w, record.h) {
                 (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
                 _ => {
-                    if !budget.admit(report) {
-                        break;
-                    }
                     let key = library_key(&relkey);
                     let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
                         Ok(b) => b,
@@ -1508,21 +1517,44 @@ async fn backfill_known_previews(
                 }
             };
 
+            // A failed read of the existing preview is a transient fault of
+            // this source's reconciliation: record it in the per-source
+            // backoff ledger like the original's fetch above. Without the
+            // row the next cycle would fetch (and, for a dimension-less
+            // record, measure) the same original again only to hit the same
+            // preview error.
+            //
+            // A preview that is GONE is not such a fault. It was listed in
+            // `have` and deleted before this read (GC, or another worker),
+            // so there is nothing left to reconcile: next cycle the content
+            // id is no longer in `have` and the item takes the normal
+            // derivation path, which consults this same per-source ledger. A
+            // backoff row written here would defer that regeneration for the
+            // whole window, so none is written.
             let pkey = preview_key(&content_id);
-            let existing_preview = match s3.get_object(bucket, &pkey, None).await {
-                Ok(out) => match out
+            let read_preview = match s3.get_object(bucket, &pkey, None).await {
+                Ok(out) => out
                     .body
                     .collect_capped(crate::transfer::MAX_STUB_PREVIEW_BYTES)
                     .await
-                {
-                    Ok(b) => b,
-                    Err(e) => {
-                        log::warn!("rrcloud-worker: read existing preview {pkey}: {e}");
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    log::warn!("rrcloud-worker: get existing preview {pkey}: {e}");
+                    .map_err(|e| format!("read existing preview failed: {e}")),
+                Err(e) if e.is_no_such_key() => {
+                    log::info!("rrcloud-worker: {pkey}: existing preview is gone; regenerating");
+                    continue;
+                }
+                Err(e) => Err(format!("get existing preview failed: {e}")),
+            };
+            let existing_preview = match read_preview {
+                Ok(b) => b,
+                Err(reason) => {
+                    log::warn!("rrcloud-worker: {pkey}: {reason}");
+                    let row = transient_outcome(
+                        fault.as_ref(),
+                        subject.clone(),
+                        reason,
+                        clock.now_server(),
+                    );
+                    db.put_derivation_outcome(&source_key, &row)?;
                     continue;
                 }
             };
@@ -1846,7 +1878,7 @@ async fn list_objects_bounded(
                 return Err(S3Error::InvalidResponse(format!(
                     "truncated ListObjectsV2 page without a NextContinuationToken under {prefix:?}"
                 ))
-                .into())
+                .into());
             }
         }
     }

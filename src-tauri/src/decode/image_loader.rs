@@ -1212,8 +1212,16 @@ pub fn get_or_decode_pristine(
             return Ok(hit);
         }
 
-        let (image, exif) = decode_pristine(source_path, &path_str, settings, cancel_token)?;
-        return Ok(cache_pristine(state, path_str, fingerprint, image, exif));
+        let (image, exif) =
+            decode_pristine(source_path, &path_str, settings, cancel_token.clone())?;
+        return Ok(crate::sync::hooks::cache_pristine(
+            state,
+            path_str,
+            fingerprint,
+            image,
+            exif,
+            &cancel_token,
+        ));
     }
 }
 

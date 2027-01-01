@@ -25,10 +25,10 @@ use rrcloud_core::s3::PutObjectOptions;
 use rrcloud_core::semhash::{Blake3Hex, ContentId};
 use rrcloud_core::state::ItemState;
 use rrcloud_core::transfer::{
-    evict_preview_store, fetch_stub_preview, fetch_stub_preview_with, pump_stub_previews,
-    pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, stub_preview_path,
-    stub_preview_present, stub_small_thumb_present, stub_thumb_path, CancelFlag, PreviewFetch,
-    TransferError,
+    admit_local_proxy, evict_preview_store, fetch_stub_preview, fetch_stub_preview_with,
+    preview_budget_remaining, pump_stub_previews, pump_stub_previews_budgeted,
+    pump_stub_thumbs_budgeted, stub_preview_path, stub_preview_present, stub_small_thumb_present,
+    stub_thumb_path, CancelFlag, LocalProxyAdmission, PreviewFetch, TransferError,
 };
 use rrcloud_core::worker::{self, CycleOptions, Worker, WorkerConfig};
 
@@ -877,4 +877,399 @@ async fn budgeted_pumps_prioritize_small_thumbs_and_avoid_unpinned_thrash_at_ful
     assert_eq!(ps.fetched, vec![rel("2026/pinned.NEF")]);
     assert!(stub_preview_present(previews.path(), &cid_pinned));
     assert!(!stub_preview_present(previews.path(), &cid_unpinned));
+}
+
+/// PR 68 review, finding 1. `content_id` and `blake3` are separate journal
+/// fields and content equality matches on `blake3`, so a content-equal
+/// replay can advertise ANOTHER original's `content_id`. Filling that id
+/// onto the record would make the editor open the other photo's smart
+/// preview. And the reverse gap: preview metadata that arrived first must
+/// still give a later original its `content_id` even when that original's
+/// put already carries both dimensions (§2.10 compaction and the §4.4
+/// editor key the preview by the explicit id).
+#[test]
+fn content_equal_replay_never_persists_a_conflicting_content_id_and_preview_first_fills_the_id() {
+    let root = tempfile::tempdir().expect("sync root");
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let dock = dev(DEV_B);
+    let mut vv = VersionVector::new();
+    vv.bump(&dock);
+    let mut sink = ();
+    let mut consumer = EngineConsumer::new(&db, root.path(), &mut sink).expect("consumer");
+    let mut apply = |entry: &JournalEntry| {
+        db.with_txn_err::<(), Box<dyn std::error::Error + Send + Sync>>(|txn| {
+            consumer.apply(txn, entry)
+        })
+        .expect("apply");
+    };
+
+    // 1. An original known by blake3 with BOTH dimensions but no content id.
+    let rk = rel("DCIM/100NZ7_2/_DSC0100.NEF");
+    let (b3, cid) = cid_of(b"the-real-bytes");
+    let (_, victim) = cid_of(b"another-photo-entirely");
+    let orig_put = JournalEntry {
+        v: JOURNAL_VERSION,
+        seq: 1,
+        ts: 1_750_000_000,
+        device: dock.clone(),
+        op: Op::Put,
+        kind: Kind::Original,
+        key: library_key(&rk),
+        vv: vv.clone(),
+        size: Some(48_000_000),
+        blake3: Some(b3.clone()),
+        sem_hash: None,
+        rating: None,
+        color_label: None,
+        content_id: None,
+        w: Some(8256),
+        h: Some(5504),
+        mtime: Some(1_750_000_000),
+        from_key: None,
+    };
+    apply(&orig_put);
+    assert_eq!(db.get_item(&rk).unwrap().unwrap().content_id, None);
+
+    // The equal-vv, same-blake3 replay advertising the victim's id.
+    let mut spoof = orig_put.clone();
+    spoof.seq = 0;
+    spoof.content_id = Some(victim.clone());
+    apply(&spoof);
+    let rec = db.get_item(&rk).unwrap().unwrap();
+    assert_ne!(
+        rec.content_id,
+        Some(victim.clone()),
+        "a content id that is not the matched blake3 must never be filled"
+    );
+    assert_eq!(rec.content_id, None);
+    assert_eq!((rec.w, rec.h), (Some(8256), Some(5504)));
+
+    // A consistent replay still fills the id.
+    let mut honest = orig_put.clone();
+    honest.seq = 0;
+    honest.content_id = Some(cid.clone());
+    apply(&honest);
+    assert_eq!(db.get_item(&rk).unwrap().unwrap().content_id, Some(cid));
+
+    // 2. Preview metadata first, then an original put that already carries
+    // both dimensions but no content id.
+    let rk2 = rel("DCIM/100NZ7_2/_DSC0101.NEF");
+    let (b3_2, cid_2) = cid_of(b"preview-arrives-first");
+    let mut preview_put = orig_put.clone();
+    preview_put.seq = 2;
+    preview_put.kind = Kind::Preview;
+    preview_put.key = preview_key(&cid_2);
+    preview_put.blake3 = Some(Blake3Hex::from_bytes(b"proxy-bytes"));
+    preview_put.content_id = Some(cid_2.clone());
+    preview_put.w = Some(6048);
+    preview_put.h = Some(4032);
+    preview_put.mtime = None;
+    apply(&preview_put);
+
+    let mut orig2 = orig_put.clone();
+    orig2.seq = 3;
+    orig2.key = library_key(&rk2);
+    orig2.blake3 = Some(b3_2);
+    orig2.w = Some(6048);
+    orig2.h = Some(4032);
+    apply(&orig2);
+    let rec2 = db.get_item(&rk2).unwrap().unwrap();
+    assert_eq!(
+        rec2.content_id,
+        Some(cid_2),
+        "both dimensions present must not skip the content-id lookup"
+    );
+    assert_eq!((rec2.w, rec2.h), (Some(6048), Some(4032)));
+}
+
+/// A tagged proxy DNG of a chosen pixel size (so tests get previews of
+/// clearly different byte lengths).
+fn proxy_bytes_with_dims(w: usize, h: usize) -> Vec<u8> {
+    synthetic_proxy_dng_with_dims(
+        w,
+        h,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.66,
+        },
+    )
+}
+
+/// PR 68 review, finding 4. A preview (or medium thumb) larger than the
+/// remaining budget must be refused on its declared size — not downloaded
+/// and discarded — must leave the headroom for smaller items in the same
+/// pass, and must be remembered so later passes do not spend their request
+/// slots on it again.
+#[tokio::test]
+async fn budgeted_pumps_skip_oversized_items_keep_headroom_and_remember_the_size() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("stub-budget-fit");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+    let now_unix = 1_800_000_000i64;
+
+    let small_proxy = valid_proxy_bytes();
+    let big_proxy = proxy_bytes_with_dims(1024, 768);
+    validate_proxy_dng(&big_proxy).expect("big proxy is a valid pxy1 DNG");
+    let small_len = small_proxy.len() as u64;
+    let big_len = big_proxy.len() as u64;
+    let medium_small = b"medium-jpeg".to_vec();
+    let medium_big = vec![7u8; 4096];
+    // Room for two small proxies and two small medium thumbs, never the big ones.
+    let budget = 2 * small_len + 2 * medium_small.len() as u64 + 16;
+    assert!(
+        big_len > budget,
+        "fixture: big proxy {big_len} must exceed {budget}"
+    );
+
+    // Newest first: big, then small-a, then small-b (added later).
+    let add_stub = |name: &'static str, age_secs: i64| {
+        let rk = rel(name);
+        let (b3, cid) = cid_of(name.as_bytes());
+        let mut rec = h::item_record(
+            Kind::Original,
+            ItemState::Stub,
+            10_000_000,
+            (now_unix - age_secs) * 1_000_000_000,
+            db.device_id(),
+        );
+        rec.blake3 = Some(b3);
+        rec.w = Some(6000);
+        rec.h = Some(4000);
+        assert!(db.insert_item(&rk, &rec).unwrap());
+        cid
+    };
+    let cid_big = add_stub("2026/big.NEF", 0);
+    let cid_a = add_stub("2026/small-a.NEF", 100);
+    for (cid, proxy, medium) in [
+        (&cid_big, &big_proxy, &medium_big),
+        (&cid_a, &small_proxy, &medium_small),
+    ] {
+        s3.put_object(
+            &bucket,
+            &preview_key(cid),
+            Bytes::from(proxy.clone()),
+            &opts,
+        )
+        .await
+        .unwrap();
+        s3.put_object(
+            &bucket,
+            &thumb_key(cid, ThumbSize::Small),
+            Bytes::from_static(b"small-jpeg"),
+            &opts,
+        )
+        .await
+        .unwrap();
+        s3.put_object(
+            &bucket,
+            &thumb_key(cid, ThumbSize::Medium),
+            Bytes::from(medium.clone()),
+            &opts,
+        )
+        .await
+        .unwrap();
+    }
+
+    // --- medium thumbs: budget below the big medium, above the small one.
+    let thumb_budget = medium_small.len() as u64 + 8;
+    let ts = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), thumb_budget)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ts.failed.is_empty(), "{:?}", ts.failed);
+    assert!(
+        !stub_thumb_path(thumbs.path(), &cid_big, ThumbSize::Medium).exists(),
+        "the medium thumb that does not fit is not installed"
+    );
+    assert!(
+        stub_thumb_path(thumbs.path(), &cid_a, ThumbSize::Medium).exists(),
+        "a rejected larger thumb must not zero the headroom for a smaller one"
+    );
+    let med_hint = thumbs.path().join(format!("{}.medsize", cid_big.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(&med_hint).unwrap(),
+        medium_big.len().to_string(),
+        "the rejected size is remembered"
+    );
+
+    // --- smart previews. Budget is measured over previews + medium thumbs;
+    // the small medium installed above is part of it.
+    let ps = pump_stub_previews_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), budget)),
+        12,
+        now_unix,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ps.failed.is_empty(), "{:?}", ps.failed);
+    assert_eq!(
+        ps.fetched,
+        vec![rel("2026/small-a.NEF")],
+        "the newer oversized preview is refused, the older one that fits is still fetched"
+    );
+    assert!(!stub_preview_present(previews.path(), &cid_big));
+    let pxy_hint = previews
+        .path()
+        .join(format!("{}.pxysize", cid_big.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(&pxy_hint).unwrap(),
+        big_len.to_string()
+    );
+
+    // Next cycle: ONE request slot, a new small stub older than the big one.
+    // The remembered size keeps the big preview from spending the slot.
+    let cid_b = add_stub("2026/small-b.NEF", 200);
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid_b),
+        Bytes::from(small_proxy.clone()),
+        &opts,
+    )
+    .await
+    .unwrap();
+    let ps = pump_stub_previews_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), budget)),
+        12,
+        now_unix,
+        &CancelFlag::new(),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ps.fetched,
+        vec![rel("2026/small-b.NEF")],
+        "a preview known not to fit must not use up the pass's request slot"
+    );
+
+    // Once there is room, the big preview is fetched and its record cleared.
+    let roomy = budget + big_len + medium_big.len() as u64;
+    let ps = pump_stub_previews_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), roomy)),
+        12,
+        now_unix,
+        &CancelFlag::new(),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ps.fetched, vec![rel("2026/big.NEF")]);
+    assert!(
+        !pxy_hint.exists(),
+        "installing the preview clears its size record"
+    );
+    let ts = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), roomy)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ts.failed.is_empty(), "{:?}", ts.failed);
+    assert!(stub_thumb_path(thumbs.path(), &cid_big, ThumbSize::Medium).exists());
+    assert!(!med_hint.exists());
+}
+
+/// PR 68 review, finding 14. Local smart-preview generation must be
+/// admitted against `preview_budget_gb` too, and must tell a proxy the
+/// budget evicted apart from an original that never had one — otherwise a
+/// zero or full budget develops the same RAWs every cycle only for the LRU
+/// pass to delete the result.
+#[test]
+fn local_proxy_admission_distinguishes_evicted_entries_from_first_proxies() {
+    let previews = tempfile::tempdir().expect("previews");
+    let thumbs = tempfile::tempdir().expect("thumbs");
+    let (_, cid) = cid_of(b"locally-imported");
+    let (_, cid_new) = cid_of(b"never-had-a-proxy");
+    let admit = |cid, pinned, remaining| {
+        admit_local_proxy(previews.path(), thumbs.path(), cid, pinned, remaining)
+    };
+
+    // First proxy: any headroom admits, none does not — and a pinned
+    // original is always admitted.
+    assert_eq!(admit(&cid, false, 0), LocalProxyAdmission::NoHeadroom);
+    assert_eq!(admit(&cid, false, 1), LocalProxyAdmission::Admit);
+    assert_eq!(admit(&cid, true, 0), LocalProxyAdmission::Admit);
+    assert!(admit(&cid, true, 0).admits());
+    assert!(!admit(&cid, false, 0).admits());
+
+    // The app's `store_proxy` layout: dng + medium + small in `previews`.
+    let dng = stub_preview_path(previews.path(), &cid);
+    let medium = stub_thumb_path(previews.path(), &cid, ThumbSize::Medium);
+    let small = stub_thumb_path(previews.path(), &cid, ThumbSize::Small);
+    std::fs::write(&dng, vec![1u8; 4000]).unwrap();
+    std::fs::write(&medium, vec![2u8; 1000]).unwrap();
+    std::fs::write(&small, vec![3u8; 100]).unwrap();
+    assert_eq!(admit(&cid, false, 0), LocalProxyAdmission::Present);
+    assert_eq!(
+        preview_budget_remaining(previews.path(), thumbs.path(), 6000),
+        1000,
+        "dng + medium count, the small grid thumb does not"
+    );
+    assert_eq!(
+        preview_budget_remaining(previews.path(), thumbs.path(), 10),
+        0
+    );
+
+    // A zero budget evicts it. From here on it is an EVICTED entry.
+    let reclaimed =
+        evict_preview_store(previews.path(), thumbs.path(), 0, &HashSet::new()).expect("evict");
+    assert_eq!(reclaimed, 5000);
+    assert!(!dng.exists() && !medium.exists() && small.exists());
+    assert_eq!(
+        admit(&cid, false, 0),
+        LocalProxyAdmission::EvictedOverBudget,
+        "zero budget: never redevelop what was just evicted"
+    );
+    assert_eq!(
+        admit(&cid, false, 4999),
+        LocalProxyAdmission::EvictedOverBudget,
+        "headroom smaller than the evicted dng + medium: still no"
+    );
+    assert_eq!(admit(&cid, false, 5000), LocalProxyAdmission::Admit);
+    assert_eq!(admit(&cid, true, 0), LocalProxyAdmission::Admit);
+    // ...while an original that never had a proxy needs only some headroom.
+    assert_eq!(admit(&cid_new, false, 4999), LocalProxyAdmission::Admit);
+    assert_eq!(admit(&cid_new, false, 0), LocalProxyAdmission::NoHeadroom);
+
+    // Regenerated (as `store_proxy` would): present again, and the size
+    // records never count against the budget.
+    std::fs::write(&dng, vec![1u8; 4000]).unwrap();
+    assert_eq!(admit(&cid, false, 0), LocalProxyAdmission::Present);
+    assert_eq!(
+        preview_budget_remaining(previews.path(), thumbs.path(), 4000),
+        0
+    );
 }

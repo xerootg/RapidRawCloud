@@ -1773,6 +1773,182 @@ async fn a_head_advertising_another_originals_content_id_is_not_derived_from() {
     );
 }
 
+/// Journals originals the way an importing client that measured them does:
+/// `content_id` + `w`/`h` on the put, bytes not needed by the test.
+async fn journal_measured_originals(client: &S3Client, bucket: &str, items: &[(&RelKey, &[u8])]) {
+    let p = dev(DEV_A);
+    let (_pdir, _ppath, p_db) = open_db(&p);
+    for (item, body) in items {
+        let mut record = peer_original_record(&p, body);
+        record.w = Some(6000);
+        record.h = Some(4000);
+        p_db.replay_put_item(item, &record).expect("phone record");
+        let mut orig_put = journal_entry(&p, Op::Put, Kind::Original, library_key(item));
+        orig_put.vv = vv(&[(&p, 1)]);
+        orig_put.content_id = Some(ContentId::from_bytes(body));
+        orig_put.blake3 = Some(Blake3Hex::from_bytes(body));
+        orig_put.size = Some(body.len() as u64);
+        orig_put.w = Some(6000);
+        orig_put.h = Some(4000);
+        enqueue_entry(&p_db, &orig_put).expect("enqueue orig");
+    }
+    publish_pending(&p_db, client, bucket)
+        .await
+        .expect("publish phone segment");
+}
+
+/// Upgrade reconciliation (an existing preview object with no
+/// dimension-bearing `Kind::Preview` entry) downloads and hashes the preview
+/// for every such original. That is network work even when the original's
+/// dimensions are already on its record, so it is admitted against the
+/// derivation budget: a large upgrade is worked through in budgeted cycles
+/// that publish as they go (PR 68 review, finding 5). Before the fix only
+/// the missing-dimensions branch checked the budget and one cycle
+/// reconciled everything.
+#[tokio::test]
+async fn preview_dimension_reconciliation_is_admitted_against_the_derivation_budget() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-budget-reconcile");
+    let client = g.client();
+    let items = [rel("2026/a.NEF"), rel("2026/b.NEF"), rel("2026/c.NEF")];
+    let bodies: Vec<Vec<u8>> = (0..items.len())
+        .map(|i| format!("original {i} whose dimensions the importer measured").into_bytes())
+        .collect();
+    let pairs: Vec<(&RelKey, &[u8])> = items
+        .iter()
+        .zip(&bodies)
+        .map(|(rk, b)| (rk, b.as_slice()))
+        .collect();
+    journal_measured_originals(&client, &bucket, &pairs).await;
+    // The previews an older worker build left behind.
+    for body in &bodies {
+        put_raw(
+            &client,
+            &bucket,
+            &preview_key(&ContentId::from_bytes(body)),
+            b"an existing preview object",
+        )
+        .await;
+    }
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+    let opts = CycleOptions {
+        derive_budget: Some(std::time::Duration::ZERO),
+        ..CycleOptions::default()
+    };
+    let reconciled = |w: &Worker| {
+        bodies
+            .iter()
+            .filter(|b| {
+                w.db()
+                    .get_preview_dims(&ContentId::from_bytes(b))
+                    .unwrap()
+                    .is_some()
+            })
+            .count()
+    };
+
+    for n in 1..=3 {
+        let report = worker::run_cycle(&worker, &opts).await.expect("cycle");
+        assert_eq!(
+            reconciled(&worker),
+            n,
+            "cycle {n} reconciles exactly one preview under a zero budget"
+        );
+        assert_eq!(report.backlog, n < 3, "cycle {n} backlog flag");
+        let published = eh::journal_entries_of(&client, &bucket, worker.device_id())
+            .await
+            .into_iter()
+            .filter(|e| e.op == Op::Put && e.kind == Kind::Preview)
+            .count();
+        assert_eq!(published, n, "cycle {n} published its reconciliation");
+    }
+    let idle = worker::run_cycle(&worker, &opts).await.expect("idle cycle");
+    assert!(!idle.backlog);
+    assert_eq!(idle.journal_entries_published, 0);
+}
+
+/// A failed read of the EXISTING preview during upgrade reconciliation is
+/// recorded in the per-source backoff ledger (PR 68 review, finding 6).
+/// Without the row, every cycle fetched and measured the same
+/// dimension-less original again before hitting the same preview error.
+#[tokio::test]
+async fn a_failed_existing_preview_read_backs_off_instead_of_refetching_the_original() {
+    let Some(g) = garage::shared() else { return };
+    let bucket = g.create_unique_bucket("wk-ledger-preview-read");
+    let client = g.client();
+    let item = rel("DCIM/100DOCK/DSC_0009.DNG");
+    // A decodable original with no dimensions on its journal entry.
+    let body = rrcloud_core::proxy::synthetic_proxy_dng_with_dims(
+        16,
+        12,
+        &rrcloud_core::as_shot::AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    journal_phone_original(&client, &bucket, &item, &body, true).await;
+    // An existing preview object the worker refuses to read: one byte over
+    // the bound on a preview body.
+    let oversized = vec![0u8; rrcloud_core::transfer::MAX_STUB_PREVIEW_BYTES + 1];
+    put_raw(
+        &client,
+        &bucket,
+        &preview_key(&ContentId::from_bytes(&body)),
+        &oversized,
+    )
+    .await;
+    drop(oversized);
+    let source = DerivationKey::Source(item.clone());
+
+    let state = tempfile::tempdir().expect("state dir");
+    let cfg = worker_cfg(g, &bucket, Some(state.path().to_path_buf()));
+    let worker = Worker::open(&cfg).expect("open worker");
+
+    worker::run_cycle(&worker, &pinned(NOW))
+        .await
+        .expect("cycle 1");
+    let row = worker
+        .db()
+        .get_derivation_outcome(&source)
+        .unwrap()
+        .expect("the preview read failure is recorded against the source");
+    assert_eq!(row.failure, DerivationFailure::Transient);
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.not_before, NOW + 3600, "first retry after one hour");
+    assert!(row.reason.contains("existing preview"), "{}", row.reason);
+
+    let inside = worker::run_cycle(&worker, &pinned(NOW + 600))
+        .await
+        .expect("cycle inside the window");
+    assert_eq!(
+        inside.previews_deferred, 1,
+        "deferred without fetching the original again"
+    );
+    assert_eq!(
+        worker
+            .db()
+            .get_derivation_outcome(&source)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1
+    );
+
+    worker::run_cycle(&worker, &pinned(NOW + 3600))
+        .await
+        .expect("cycle past the window");
+    let row = worker
+        .db()
+        .get_derivation_outcome(&source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.attempts, 2, "retried once the window passed");
+}
+
 /// The uploader-tag HEAD for young dock uploads is bounded by the derivation
 /// budget too: once the budget is spent, the cycle stops instead of probing
 /// every remaining object, and reports a backlog.

@@ -14,10 +14,16 @@ import { Invokes } from '../types/invokes';
 import { LibraryViewMode } from '../types/settings';
 import { AlbumItem, ImageFile } from '../types/library';
 import { INITIAL_ADJUSTMENTS } from '../utils/adjustments';
-import { getEditorSessionId, loadImage, nextEditorSessionId } from '../utils/backendPayload';
+import {
+  closeEditorSession,
+  leaveEditorSession,
+  livePreviewUrls,
+  loadImage,
+  openEditorSession,
+} from '../utils/backendPayload';
 import { adjustmentsFromMetadata } from '../utils/developDefaults';
 import { isSameValue } from '../utils/editHistory';
-import { globalImageCache } from '../utils/ImageLRUCache';
+import { globalImageCache, releasePreviewUrl } from '../utils/ImageLRUCache';
 import { decodeImage } from '../utils/decodeImage';
 import { debouncedSave, debouncedSetHistory } from './useEditorActions';
 import { notifyEmbeddedPreview } from './useImageLoader';
@@ -147,12 +153,18 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
   }, [goHome]);
 
   const backToLibrary = useCallback(() => {
+    // Captured before `enterLibrary()`: closing a video project clears these
+    // from editor state without revoking them.
+    const previewUrls = livePreviewUrls();
     const projectPath = enterLibrary();
     const { selectedImage, stashHistory } = useEditorStore.getState();
     const { setLibrary } = useLibraryStore.getState();
     const { setUI } = useUIStore.getState();
     const lastActivePath = projectPath ?? selectedImage?.path ?? null;
-    const leavingSessionId = getEditorSessionId();
+    // A selection still awaiting its cache lookup or thumbnail decode must not
+    // commit (and load editor buffers) after this leave.
+    imageSelectGeneration += 1;
+    const leavingSessionId = closeEditorSession();
     const lowMemLeave =
       useSyncStore.getState().status?.lowMemoryActive === true ||
       useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
@@ -172,6 +184,8 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
       cachedEditStateRef.current = null;
       selectedImagePathRef.current = null;
       stashHistory();
+      // After `globalImageCache.clear()`, so none of them is still protected.
+      previewUrls.forEach(releasePreviewUrl);
       useEditorStore.getState().setEditor({
         selectedImage: null,
         finalPreviewUrl: null,
@@ -195,10 +209,13 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
     // §3.7: hint the sync engine to admit the editor-held sidecar now; under
     // Low-RAM mode `leaveEditor` also drops resident CPU/GPU editor buffers,
-    // guarded by `editorSessionId` so a fast reopen is never cleared.
-    if (selectedImage?.path) {
+    // guarded by `editorSessionId` so a fast reopen is never cleared. Closing a
+    // video project has already cleared `selectedImage`, so fall back to the
+    // project path: its installed frames hold the same buffers.
+    const leavingPath = selectedImage?.path ?? projectPath;
+    if (leavingPath) {
       invoke(Invokes.SyncFlushPath, {
-        path: selectedImage.path,
+        path: leavingPath,
         leaveEditor: true,
         editorSessionId: leavingSessionId,
       }).catch(() => {});
@@ -239,8 +256,6 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
       if (selectedImage?.path === path) return;
 
-      const sessionId = nextEditorSessionId();
-
       debouncedSave.flush();
       // §3.7: flush hint for the image we are switching away from.
       if (selectedImage?.path) invoke(Invokes.SyncFlushPath, { path: selectedImage.path }).catch(() => {});
@@ -274,6 +289,10 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
       stashHistory();
       selectedImagePathRef.current = path;
+      // The session starts here, where the selection is committed: every
+      // `await` above can still abandon it, and a leave during one of them
+      // would otherwise close an ID this selection then loads with.
+      const sessionId = openEditorSession(path);
 
       setLibrary({
         multiSelectedPaths: selectionWith(path),
@@ -409,17 +428,28 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
       const { setLibrary, sortCriteria } = useLibraryStore.getState();
       const { setUI } = useUIStore.getState();
       const { setProcess } = useProcessStore.getState();
-      const { selectedImage, resetHistory, stashHistory, setEditor } = useEditorStore.getState();
+      const { resetHistory, stashHistory, setEditor } = useEditorStore.getState();
       const libraryViewMode = appSettings?.libraryViewMode;
 
       if (!skipHistory && path) {
         useLibraryStore.getState().pushNavHistory({ type: 'folder', path });
       }
 
+      // Captured before `enterLibrary()`: closing a video project clears these
+      // from editor state without revoking them.
+      const previewUrls = preserveEditor ? [] : livePreviewUrls();
       const projectPath = preserveEditor ? null : enterLibrary();
 
       if (!preserveEditor) {
+        // This folder switch ends in the Library. A photo selection still in
+        // its cache lookup or thumbnail decode must not commit after it (it
+        // would load editor buffers with no leave to follow), so it is
+        // dropped here, and so is one started while the await below is
+        // pending. A selection that commits during that await is the editor's
+        // occupant by the time the teardown below runs and is torn down there.
+        imageSelectGeneration += 1;
         await invoke('cancel_thumbnail_generation');
+        imageSelectGeneration += 1;
         clearThumbnailQueue();
         setLibrary({ isViewLoading: true, activeAlbumId: null, libraryScrollTop: 0 });
         setProcess({ thumbnails: {}, mediumThumbnails: {} });
@@ -469,8 +499,19 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
           ...(preserveEditor ? {} : { imageList: [], multiSelectedPaths: [], libraryActivePath: null }),
         });
 
-        if (!preserveEditor && !projectPath && selectedImage) {
-          const leavingSessionId = getEditorSessionId();
+        // The teardown always acts on whoever occupies the editor now, read
+        // after the await above, and closes that occupant's own session: the
+        // path and the token sent in the leave can then never belong to two
+        // different photos, and no occupant is left behind in the Library.
+        const selectedImage = preserveEditor ? null : useEditorStore.getState().selectedImage;
+
+        if (!preserveEditor && projectPath && !selectedImage) {
+          // Low-RAM mode: a closed video project leaves its frames resident.
+          leaveEditorSession(projectPath, previewUrls);
+        }
+
+        if (selectedImage) {
+          const leavingSessionId = closeEditorSession();
           debouncedSave.flush();
           // §3.7: flush hint before tearing down the editor for this image.
           const lowMemLeave =
@@ -489,6 +530,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
             }).catch(() => {});
           }
           stashHistory();
+          [...previewUrls, ...livePreviewUrls()].forEach(releasePreviewUrl);
           setEditor({
             selectedImage: null,
             finalPreviewUrl: null,
@@ -552,7 +594,9 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
       }
 
       if (!preserveEditor) {
-        enterLibrary();
+        // Not a bare `enterLibrary()`: an album opened over the editor must
+        // send the same leave as Back, or Low-RAM mode keeps its buffers.
+        backToLibrary();
         await invoke('cancel_thumbnail_generation');
         clearThumbnailQueue();
         setLibrary({ libraryScrollTop: 0 });
@@ -600,7 +644,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         }
       }
     },
-    [clearThumbnailQueue],
+    [clearThumbnailQueue, backToLibrary],
   );
 
   const revisit = useCallback(

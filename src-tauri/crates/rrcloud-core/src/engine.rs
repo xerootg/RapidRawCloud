@@ -1092,6 +1092,14 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
     /// Resolves `(content_id, w, h)` for a `Kind::Original` record, filling
     /// missing dimensions (and deriving missing `content_id` from `blake3`)
     /// when a matching `Kind::Preview` entry was already applied earlier.
+    ///
+    /// An explicit `content_id` that is not the `blake3` it travels with is
+    /// returned untouched and never looked up: the adopting callers
+    /// (`create_from_put`, `adopt_remote`, content adoption in `converge`)
+    /// record the put's identity verbatim, and the §6 worker refuses to
+    /// derive from such a head. Callers that only FILL facts on a record
+    /// they keep go through [`Self::resolve_content_equal_facts`], which
+    /// drops such an id before it gets here.
     fn resolve_original_preview_facts(
         txn: &StateTxn<'_>,
         kind: Kind,
@@ -1100,7 +1108,12 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
         mut w: Option<u32>,
         mut h: Option<u32>,
     ) -> Result<ResolvedPreviewFacts, EngineError> {
-        if kind != Kind::Original || (w.is_some() && h.is_some()) {
+        // Nothing to look up only when every fact is already known. A record
+        // that has both dimensions but no `content_id` (the preview metadata
+        // arrived first, then an original put carrying `w`/`h` but no id)
+        // still needs the lookup: §2.10 compaction and the §4.4 editor key
+        // the preview by the explicit id, not by `blake3`.
+        if kind != Kind::Original || (content_id.is_some() && w.is_some() && h.is_some()) {
             return Ok((content_id, w, h));
         }
         if let (Some(cid), Some(b3)) = (&content_id, blake3) {
@@ -1127,6 +1140,53 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
         Ok((content_id, w, h))
     }
 
+    /// The `(content_id, w, h)` a content-equal re-advertisement may FILL on
+    /// the committed `Kind::Original` record `local` (§2.2 fleet facts, §4.4
+    /// proxy identity). The record keeps its own bytes, so only facts that
+    /// describe those bytes are admitted:
+    ///
+    /// - An entry whose `blake3` differs from the record's describes other
+    ///   content (a dominated or concurrent put that merely converges the
+    ///   vv): nothing is filled from it.
+    /// - `content_id` and `blake3` are separate journal fields and content
+    ///   equality matches on `blake3` alone, so an entry can match by hash
+    ///   while advertising another original's `content_id`. Persisting that
+    ///   id would make the editor open the other photo's smart preview
+    ///   (`previews/<content_id>.pxy.dng`), so an entry id that is not the
+    ///   matched `blake3` is discarded and the id is derived from the hash
+    ///   instead (inside [`Self::resolve_original_preview_facts`], once the
+    ///   preview's dimensions are known).
+    ///
+    /// The record's own `content_id` always wins over the entry's.
+    fn resolve_content_equal_facts(
+        txn: &StateTxn<'_>,
+        entry: &JournalEntry,
+        local: &ItemRecord,
+    ) -> Result<ResolvedPreviewFacts, EngineError> {
+        if let (Some(theirs), Some(ours)) = (&entry.blake3, &local.blake3) {
+            if theirs != ours {
+                return Ok((local.content_id.clone(), local.w, local.h));
+            }
+        }
+        let blake3 = if local.blake3.is_some() {
+            &local.blake3
+        } else {
+            &entry.blake3
+        };
+        let entry_cid = entry
+            .content_id
+            .clone()
+            .filter(|cid| blake3.as_ref().is_none_or(|b3| cid.as_str() == b3.as_str()));
+        Self::resolve_original_preview_facts(
+            txn,
+            local.kind,
+            blake3,
+            local.content_id.clone().or(entry_cid),
+            local.w.or(entry.w.filter(|&w| w > 0)),
+            local.h.or(entry.h.filter(|&h| h > 0)),
+        )
+    }
+
     /// Fills missing `(w, h, content_id)` on a committed `Kind::Original`
     /// record from a content-equal, equal-vv re-advertisement (such as the
     /// §6 worker's manifest row for a dock/phone upload whose original `put`
@@ -1138,21 +1198,8 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
         item: &RelKey,
         local: &ItemRecord,
     ) -> Result<(), EngineError> {
-        let (resolved_cid, resolved_w, resolved_h) = Self::resolve_original_preview_facts(
-            txn,
-            local.kind,
-            if entry.blake3.is_some() {
-                &entry.blake3
-            } else {
-                &local.blake3
-            },
-            entry
-                .content_id
-                .clone()
-                .or_else(|| local.content_id.clone()),
-            entry.w.filter(|&w| w > 0).or(local.w),
-            entry.h.filter(|&h| h > 0).or(local.h),
-        )?;
+        let (resolved_cid, resolved_w, resolved_h) =
+            Self::resolve_content_equal_facts(txn, entry, local)?;
         let fill_w = local.w.is_none() && resolved_w.is_some();
         let fill_h = local.h.is_none() && resolved_h.is_some();
         let fill_cid = local.content_id.is_none() && resolved_cid.is_some();
@@ -1524,21 +1571,7 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
                 entry.h,
             )?
         } else if local.kind == Kind::Original && local.admitted_vv.is_none() {
-            Self::resolve_original_preview_facts(
-                txn,
-                local.kind,
-                if entry.blake3.is_some() {
-                    &entry.blake3
-                } else {
-                    &local.blake3
-                },
-                entry
-                    .content_id
-                    .clone()
-                    .or_else(|| local.content_id.clone()),
-                entry.w.filter(|&w| w > 0).or(local.w),
-                entry.h.filter(|&h| h > 0).or(local.h),
-            )?
+            Self::resolve_content_equal_facts(txn, entry, local)?
         } else {
             (None, None, None)
         };

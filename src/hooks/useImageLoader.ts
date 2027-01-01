@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
 import { adjustmentsFromMetadata, fetchImageDefaults } from '../utils/developDefaults';
-import { clearSessionCaches, loadImage } from '../utils/backendPayload';
+import { clearSessionCaches, editorSessionFor, loadImage } from '../utils/backendPayload';
 import { toast } from 'react-toastify';
 import { useEditorStore } from '../store/useEditorStore';
 import { useLibraryStore } from '../store/useLibraryStore';
@@ -72,7 +72,7 @@ export function useImageLoader(cachedEditStateRef: React.RefObject<any>) {
 
       const loadFullImageData = async () => {
         try {
-          const loadImageResult: any = await loadImage(selectedImage.path);
+          const loadImageResult: any = await loadImage(selectedImage.path, editorSessionFor(selectedImage.path));
           if (!isEffectActive) return;
 
           const { width, height } = loadImageResult;

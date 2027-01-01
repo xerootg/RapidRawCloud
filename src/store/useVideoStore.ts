@@ -25,7 +25,13 @@ import {
   VideoProject,
 } from '../types/video';
 import { Adjustments, INITIAL_ADJUSTMENTS } from '../utils/adjustments';
-import { forgetSentPatches, loadImage } from '../utils/backendPayload';
+import {
+  forgetSentPatches,
+  leaveEditorSession,
+  livePreviewUrls,
+  loadImage,
+  openEditorSession,
+} from '../utils/backendPayload';
 import { isSameValue } from '../utils/editHistory';
 import { animateLook, lookTimeOf, recordLookEdit } from '../utils/video/lookAnimation';
 import type { WhiteBalance } from '../utils/whiteBalance';
@@ -675,7 +681,7 @@ const installFrame = async (
     await installRender(sequenceProject(project, media.id), path, time, target);
   } else {
     const frame = info.isStill
-      ? await loadImage<InstalledFrame>(path)
+      ? await loadImage<InstalledFrame>(path, openEditorSession(path))
       : await invoke<InstalledFrame>(Invokes.VideoSeek, request);
     installed = { key, path, target, frame };
   }
@@ -1680,7 +1686,9 @@ export const exitProject = async () => {
   if (!(await confirmLeave())) return;
   const { session } = getVideo();
   if (session?.kind !== 'project') return;
+  const previewUrls = livePreviewUrls();
   closeVideoSession();
+  leaveEditorSession(session.path, previewUrls);
   useUIStore.getState().setUI({ activeView: 'library' });
   const { imageList, setLibrary } = useLibraryStore.getState();
   if (imageList.some((image) => image.path === session.path)) {

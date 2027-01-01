@@ -2288,6 +2288,53 @@ fn stub_thumb_missing_marker(thumbs_dir: &Path, content_id: &ContentId) -> PathB
     thumbs_dir.join(format!("{}.nothumb", content_id.as_str()))
 }
 
+/// The size hint for a `.pxy.dng` smart preview that is NOT resident in
+/// `previews_dir`: `<previews_dir>/<content_id>.pxysize`, holding the
+/// preview's byte length in decimal. Written when the §3.5 / §4.3
+/// `preview_budget_gb` policy keeps the preview out of the store — either
+/// [`evict_preview_store`] removed it, or a budgeted pump saw from the
+/// response's `Content-Length` that it does not fit the remaining headroom.
+///
+/// It is what lets later cycles decide WITHOUT a request (and without
+/// developing a RAW again, see [`admit_local_proxy`]) that this preview
+/// still does not fit, and it is what tells "this cache entry was evicted
+/// under the budget" apart from "this original never had a proxy". The hint
+/// is advisory and never expires: previews are content-addressed, so the
+/// size of one content's preview only moves when the generator changes, and
+/// a stale hint costs at most a deferred prefetch (an editor open always
+/// fetches through [`fetch_stub_preview`], which ignores hints). Installing
+/// the preview removes it.
+fn preview_size_hint_path(previews_dir: &Path, content_id: &ContentId) -> PathBuf {
+    previews_dir.join(format!("{}.pxysize", content_id.as_str()))
+}
+
+/// The `_medium.jpg` counterpart of [`preview_size_hint_path`]:
+/// `<thumbs_dir>/<content_id>.medsize`. Always kept in `thumbs_dir` (the
+/// directory [`pump_stub_thumbs_budgeted`] installs into), also for a medium
+/// thumb that was evicted out of `previews_dir`.
+fn medium_size_hint_path(thumbs_dir: &Path, content_id: &ContentId) -> PathBuf {
+    thumbs_dir.join(format!("{}.medsize", content_id.as_str()))
+}
+
+/// Reads a size hint; `None` when absent or not a decimal byte count (a
+/// damaged hint reads as "size unknown", which only costs one request).
+fn read_size_hint(hint: &Path) -> Option<u64> {
+    // A hint is a decimal `u64`: at most 20 digits. Anything longer is not
+    // one of ours, so do not read it into memory.
+    let meta = std::fs::metadata(hint).ok()?;
+    if !meta.is_file() || meta.len() > 32 {
+        return None;
+    }
+    std::fs::read_to_string(hint).ok()?.trim().parse().ok()
+}
+
+/// Best-effort write of a size hint (a lost hint only costs one request).
+fn write_size_hint(hint: &Path, len: u64) {
+    if let Err(e) = write_atomic(hint, len.to_string().as_bytes()) {
+        log::debug!("size hint {}: {e}", hint.display());
+    }
+}
+
 fn marker_is_fresh(marker: &Path, retry_after: std::time::Duration) -> bool {
     std::fs::metadata(marker)
         .and_then(|m| m.modified())
@@ -2393,18 +2440,36 @@ async fn fetch_stub_thumbs_selected(
         let key = thumb_key(content_id, size);
         match s3.get_object(bucket, &key, None).await {
             Ok(output) => {
+                // Budget admission happens on the declared size, BEFORE the
+                // body is read: a medium thumb that does not fit is never
+                // downloaded just to be discarded. The rejection leaves the
+                // remaining headroom untouched (a smaller thumb later in the
+                // pass may still fit) and records the size, so the pump skips
+                // this thumb without a request until there is room for it.
+                let budgeted = size == ThumbSize::Medium && medium_budget_remaining.is_some();
+                if budgeted {
+                    let declared = output.content_length;
+                    if medium_budget_remaining.is_some_and(|rem| declared > rem) {
+                        write_size_hint(&medium_size_hint_path(thumbs_dir, content_id), declared);
+                        continue;
+                    }
+                }
                 let bytes = output.body.collect_capped(MAX_STUB_THUMB_BYTES).await?;
-                if size == ThumbSize::Medium {
+                if budgeted {
                     if let Some(rem) = medium_budget_remaining.as_mut() {
+                        // The body is the authority on what lands on disk.
                         let len = bytes.len() as u64;
                         if len > *rem {
-                            *rem = 0;
+                            write_size_hint(&medium_size_hint_path(thumbs_dir, content_id), len);
                             continue;
                         }
                         *rem -= len;
                     }
                 }
                 write_atomic(&dest, &bytes)?;
+                if size == ThumbSize::Medium {
+                    let _ = std::fs::remove_file(medium_size_hint_path(thumbs_dir, content_id));
+                }
                 fetched_any = true;
             }
             Err(e) if e.is_no_such_key() => {
@@ -2528,7 +2593,10 @@ pub async fn pump_stub_thumbs(
 ///    thumbnails, ordered pinned-first then newest-first, admitting unpinned
 ///    `_medium.jpg` fetches only while `(previews_dir, budget_bytes)` has
 ///    headroom so eviction-trimmed medium thumbs are never re-downloaded in a
-///    loop.
+///    loop. Admission is by the response's declared size before the body is
+///    read; a thumb that does not fit leaves the headroom for smaller ones
+///    and is remembered (`<content_id>.medsize`), so it costs no request
+///    slot in later passes until it fits.
 pub async fn pump_stub_thumbs_budgeted(
     db: &SyncDb,
     s3: &impl S3Api,
@@ -2639,8 +2707,18 @@ pub async fn pump_stub_thumbs_budgeted(
         if fetches >= max_fetches {
             break;
         }
-        if !pinned && remaining_budget == Some(0) {
-            continue;
+        if !pinned {
+            if let Some(rem) = remaining_budget {
+                // No headroom at all, or a size remembered from an earlier
+                // rejection/eviction that still does not fit: skip without
+                // spending one of this pass's request slots.
+                if rem == 0
+                    || read_size_hint(&medium_size_hint_path(thumbs_dir, &cid))
+                        .is_some_and(|len| len > rem)
+                {
+                    continue;
+                }
+            }
         }
         fetches += 1;
         let res = if pinned {
@@ -2774,6 +2852,7 @@ pub async fn fetch_stub_preview_with(
             }
             write_atomic(&dest, &bytes)?;
             let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_file(preview_size_hint_path(previews_dir, content_id));
             Ok(PreviewFetch::Fetched)
         }
         Err(e) if e.is_no_such_key() => {
@@ -2833,7 +2912,11 @@ pub async fn pump_stub_previews(
 /// prefetch regardless of budget, while unpinned recency prefetches are only
 /// admitted while the resident preview+medium store has remaining budget
 /// headroom — preventing a full budget from downloading and immediately
-/// evicting unpinned proxies every cycle.
+/// evicting unpinned proxies every cycle. Admission is by the response's
+/// declared size before the body is read; a preview that does not fit
+/// leaves the headroom for smaller ones and is remembered
+/// (`<content_id>.pxysize`), so it costs no request slot in later passes
+/// until it fits.
 #[allow(clippy::too_many_arguments)]
 pub async fn pump_stub_previews_budgeted(
     db: &SyncDb,
@@ -2886,6 +2969,9 @@ pub async fn pump_stub_previews_budgeted(
         let Some(cid) = stub_content_id(&record) else {
             continue;
         };
+        if !record.pinned && preview_hint_exceeds(previews_dir, &cid, remaining_budget) {
+            continue;
+        }
         if stub_preview_present(previews_dir, &cid)
             || marker_is_fresh(
                 &stub_preview_missing_marker(previews_dir, &cid),
@@ -2913,7 +2999,11 @@ pub async fn pump_stub_previews_budgeted(
             summary.cancelled = true;
             break;
         }
-        if !pinned && remaining_budget == Some(0) {
+        // Re-checked per item: the headroom shrinks as this pass installs.
+        if !pinned
+            && (remaining_budget == Some(0)
+                || preview_hint_exceeds(previews_dir, &cid, remaining_budget))
+        {
             continue;
         }
         fetches += 1;
@@ -2937,9 +3027,13 @@ pub async fn pump_stub_previews_budgeted(
             }
         } else {
             // Unpinned background prefetch with finite remaining budget:
-            // inspect downloaded byte size before installing so an item larger
-            // than the remaining headroom never pushes an already-resident
-            // newer item out of the cache.
+            // admit on the response's declared size BEFORE reading the body,
+            // so an item larger than the remaining headroom is neither
+            // downloaded nor allowed to push an already-resident newer item
+            // out of the cache. A rejection leaves the headroom untouched
+            // (smaller previews later in the pass still fit) and records the
+            // size, so later passes skip this preview without spending a
+            // request slot until it fits.
             let marker = stub_preview_missing_marker(previews_dir, &cid);
             if stub_preview_present(previews_dir, &cid)
                 || marker_is_fresh(&marker, STUB_THUMB_RETRY_AFTER)
@@ -2950,6 +3044,11 @@ pub async fn pump_stub_previews_budgeted(
             let key = preview_key(&cid);
             match s3.get_object(bucket, &key, None).await {
                 Ok(output) => {
+                    let declared = output.content_length;
+                    if remaining_budget.is_some_and(|rem| declared > rem) {
+                        write_size_hint(&preview_size_hint_path(previews_dir, &cid), declared);
+                        continue;
+                    }
                     let bytes = match output.body.collect_capped(MAX_STUB_PREVIEW_BYTES).await {
                         Ok(b) => b,
                         Err(e) => {
@@ -2967,13 +3066,13 @@ pub async fn pump_stub_previews_budgeted(
                         summary.failed.push((rk, err));
                         continue;
                     }
+                    // The body is the authority on what lands on disk.
                     let len = bytes.len() as u64;
                     if let Some(rem) = remaining_budget.as_mut() {
                         if len > *rem {
-                            *rem = 0;
+                            write_size_hint(&preview_size_hint_path(previews_dir, &cid), len);
                             continue;
                         }
-                        *rem -= len;
                     }
                     let dest = stub_preview_path(previews_dir, &cid);
                     if let Err(e) = write_atomic(&dest, &bytes) {
@@ -2981,6 +3080,10 @@ pub async fn pump_stub_previews_budgeted(
                         summary.failed.push((rk, e));
                         continue;
                     }
+                    if let Some(rem) = remaining_budget.as_mut() {
+                        *rem -= len;
+                    }
+                    let _ = std::fs::remove_file(preview_size_hint_path(previews_dir, &cid));
                     let _ = std::fs::remove_file(&marker);
                     summary.fetched.push(rk);
                 }
@@ -3000,10 +3103,108 @@ pub async fn pump_stub_previews_budgeted(
     Ok(summary)
 }
 
+/// `true` when a remembered size for `content_id`'s preview is larger than
+/// the finite `remaining` headroom (no hint, or no budget: `false`).
+fn preview_hint_exceeds(
+    previews_dir: &Path,
+    content_id: &ContentId,
+    remaining: Option<u64>,
+) -> bool {
+    remaining.is_some_and(|rem| {
+        read_size_hint(&preview_size_hint_path(previews_dir, content_id))
+            .is_some_and(|len| len > rem)
+    })
+}
+
+/// Bytes of `budget_bytes` (`preview_budget_gb`) not yet taken by the
+/// resident preview store ([`preview_store_usage_bytes`]); `0` when the
+/// store is at or over budget. An unreadable store reads as empty, matching
+/// the budgeted pumps.
+pub fn preview_budget_remaining(previews_dir: &Path, thumbs_dir: &Path, budget_bytes: u64) -> u64 {
+    budget_bytes.saturating_sub(preview_store_usage_bytes(previews_dir, thumbs_dir).unwrap_or(0))
+}
+
+/// What [`admit_local_proxy`] decided for one original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalProxyAdmission {
+    /// The `.pxy.dng` is already in the store: nothing to generate.
+    Present,
+    /// Generate it now (pinned, a first proxy with headroom, or an evicted
+    /// proxy whose remembered size fits again).
+    Admit,
+    /// The proxy existed and [`evict_preview_store`] removed it under the
+    /// budget; its remembered size still does not fit the headroom.
+    /// Developing the original again would only be evicted again.
+    EvictedOverBudget,
+    /// The original never had a proxy here, and the store has no headroom
+    /// at all (a zero or full budget).
+    NoHeadroom,
+}
+
+impl LocalProxyAdmission {
+    /// `true` only for [`LocalProxyAdmission::Admit`].
+    pub fn admits(self) -> bool {
+        self == LocalProxyAdmission::Admit
+    }
+}
+
+/// §4.3 budget-aware admission for LOCAL smart-preview generation (the
+/// importing client developing its own original), the counterpart of the
+/// remote prefetch admission in [`pump_stub_previews_budgeted`]. Developing
+/// a RAW is the expensive step and its output size is unknown beforehand,
+/// so without this a zero or full `preview_budget_gb` makes every cycle
+/// develop the same originals and [`evict_preview_store`] delete the result.
+///
+/// `remaining_bytes` is the current headroom
+/// ([`preview_budget_remaining`]; recompute it after each generated proxy).
+/// The rule:
+///
+/// - already present → [`LocalProxyAdmission::Present`];
+/// - `pinned` → always admitted (pinned proxies are never evicted);
+/// - evicted before (the eviction left a size record next to the store) →
+///   admitted only when the recorded `.pxy.dng` + `_medium.jpg` bytes fit
+///   `remaining_bytes`, else [`LocalProxyAdmission::EvictedOverBudget`];
+/// - never generated → admitted while there is any headroom, else
+///   [`LocalProxyAdmission::NoHeadroom`]. A first proxy that overshoots a
+///   nearly-full store evicts the least-recently-used entries once; those
+///   then carry a size record and are not regenerated until they fit, so
+///   each original is developed at most once per time it fits.
+///
+/// Pure filesystem reads; never touches the network or the state db.
+pub fn admit_local_proxy(
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    content_id: &ContentId,
+    pinned: bool,
+    remaining_bytes: u64,
+) -> LocalProxyAdmission {
+    if stub_preview_present(previews_dir, content_id) {
+        return LocalProxyAdmission::Present;
+    }
+    if pinned {
+        return LocalProxyAdmission::Admit;
+    }
+    match read_size_hint(&preview_size_hint_path(previews_dir, content_id)) {
+        Some(proxy_len) => {
+            let medium_len =
+                read_size_hint(&medium_size_hint_path(thumbs_dir, content_id)).unwrap_or(0);
+            if proxy_len.saturating_add(medium_len) <= remaining_bytes {
+                LocalProxyAdmission::Admit
+            } else {
+                LocalProxyAdmission::EvictedOverBudget
+            }
+        }
+        None if remaining_bytes > 0 => LocalProxyAdmission::Admit,
+        None => LocalProxyAdmission::NoHeadroom,
+    }
+}
+
 struct PreviewStoreFile {
     path: PathBuf,
     stem: String,
     len: u64,
+    /// `true` for a `.pxy.dng`, `false` for a `_medium.jpg`.
+    is_proxy: bool,
     modified: std::time::SystemTime,
 }
 
@@ -3024,11 +3225,10 @@ fn collect_preview_store_files(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Some(stem) = suffixes
-                .iter()
-                .find_map(|sfx| name.strip_suffix(sfx))
-                .map(str::to_owned)
-            else {
+            let Some((stem, is_proxy)) = suffixes.iter().find_map(|sfx| {
+                name.strip_suffix(sfx)
+                    .map(|stem| (stem.to_owned(), *sfx == PROXY_FILE_SUFFIX))
+            }) else {
                 continue;
             };
             let Ok(meta) = item.metadata() else {
@@ -3041,6 +3241,7 @@ fn collect_preview_store_files(
                 path,
                 stem,
                 len: meta.len(),
+                is_proxy,
                 modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
             });
         }
@@ -3072,6 +3273,13 @@ pub fn preview_store_usage_bytes(previews_dir: &Path, thumbs_dir: &Path) -> std:
 /// (e.g. pinned items or the preview currently being opened) are counted
 /// toward the resident total but never evicted. Returns the number of bytes
 /// reclaimed.
+///
+/// Every evicted file leaves its byte length behind as a size record
+/// (`<previews_dir>/<content_id>.pxysize` for a proxy,
+/// `<thumbs_dir>/<content_id>.medsize` for a medium thumb). That record is
+/// how the budgeted pumps and [`admit_local_proxy`] know the entry was
+/// evicted under the budget (rather than never made) and whether it fits
+/// again, without a request or a RAW development.
 pub fn evict_preview_store(
     previews_dir: &Path,
     thumbs_dir: &Path,
@@ -3103,6 +3311,12 @@ pub fn evict_preview_store(
             Ok(()) => {
                 total = total.saturating_sub(entry.len);
                 reclaimed = reclaimed.saturating_add(entry.len);
+                let hint = if entry.is_proxy {
+                    previews_dir.join(format!("{}.pxysize", entry.stem))
+                } else {
+                    thumbs_dir.join(format!("{}.medsize", entry.stem))
+                };
+                write_size_hint(&hint, entry.len);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 total = total.saturating_sub(entry.len);

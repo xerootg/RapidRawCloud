@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEditorStore } from '../store/useEditorStore';
 import { Invokes } from '../types/invokes';
 import { Adjustments } from './adjustments';
+import { releasePreviewUrl } from './ImageLRUCache';
 
 const CACHED_EFFECT_MAP_PREFIX = '__cached__:';
 const EFFECT_MAP_KEYS = ['lensBlurDepthMap', 'fogDepthMap', 'motionBlurDepthMap', 'relightNormalMap'] as const;
@@ -42,20 +43,72 @@ const resettingPatchCache = async <T>(command: string, args?: Record<string, unk
   }
 };
 
-let currentEditorSessionId = 0;
+/**
+ * Editor session tokens: the webview half of `EDITOR_SESSION_GATE` in
+ * `src-tauri/src/sync/low_memory.rs` (Low-RAM editor teardown).
+ *
+ * One session is one committed editor occupant: a photo selection, or a still
+ * the video editor installs. IDs only ever grow, and every ID has exactly one
+ * owner, recorded here together with the path it was opened for:
+ *
+ * - `openEditorSession` is called at the moment an occupant is committed (not
+ *   before any `await` that can still abandon it), so a leave can never close
+ *   an ID that nothing owns yet.
+ * - `editorSessionFor` is how a reload finds its owner: it returns the open
+ *   session only when it was opened for the same path, and otherwise opens a
+ *   fresh one. A load therefore never inherits another occupant's token, and
+ *   never a closed one.
+ * - `closeEditorSession` hands the leave the ID to close and forgets the
+ *   owner, so whatever loads next must open a new session. With nothing open
+ *   it returns the newest ID ever issued, which the backend has either closed
+ *   already or never seen; the leave still tears down, and no later open can
+ *   be cancelled by it.
+ * - `leaveEditorSession` is the whole leave for a caller that has nothing else
+ *   to do at that point (a closed video project): it revokes the preview blob
+ *   URLs captured with `livePreviewUrls` before the editor state was cleared
+ *   and sends `leaveEditor` with the closed ID.
+ */
+interface EditorSession {
+  id: number;
+  path: string;
+}
 
-export const nextEditorSessionId = (): number => {
-  currentEditorSessionId += 1;
-  return currentEditorSessionId;
+let lastEditorSessionId = 0;
+let openSession: EditorSession | null = null;
+
+export const openEditorSession = (path: string): number => {
+  lastEditorSessionId += 1;
+  openSession = { id: lastEditorSessionId, path };
+  return lastEditorSessionId;
 };
 
-export const getEditorSessionId = (): number => currentEditorSessionId;
+export const editorSessionFor = (path: string): number =>
+  openSession?.path === path ? openSession.id : openEditorSession(path);
 
-export const loadImage = <T>(path: string, sessionId?: number) =>
-  resettingPatchCache<T>(Invokes.LoadImage, {
-    path,
-    sessionId: sessionId ?? (currentEditorSessionId || nextEditorSessionId()),
-  });
+export const closeEditorSession = (): number => {
+  const id = openSession?.id ?? lastEditorSessionId;
+  openSession = null;
+  return id;
+};
+
+/**
+ * The blob URLs the editor is showing right now. Capture them before anything
+ * clears editor state (closing a video project does, without revoking), then
+ * pass each to `releasePreviewUrl`: a URL that is dropped but never revoked
+ * keeps its decoded image data resident in WebKit.
+ */
+export const livePreviewUrls = (): Array<string | null | undefined> => {
+  const { finalPreviewUrl, uncroppedAdjustedPreviewUrl, originalPreview, interactivePatch } = useEditorStore.getState();
+  return [finalPreviewUrl, uncroppedAdjustedPreviewUrl, originalPreview?.url, interactivePatch?.url];
+};
+
+export const leaveEditorSession = (path: string, previewUrls: Array<string | null | undefined>) => {
+  previewUrls.forEach(releasePreviewUrl);
+  invoke(Invokes.SyncFlushPath, { path, leaveEditor: true, editorSessionId: closeEditorSession() }).catch(() => {});
+};
+
+export const loadImage = <T>(path: string, sessionId: number) =>
+  resettingPatchCache<T>(Invokes.LoadImage, { path, sessionId });
 
 export const clearSessionCaches = () => resettingPatchCache<void>('clear_session_caches');
 

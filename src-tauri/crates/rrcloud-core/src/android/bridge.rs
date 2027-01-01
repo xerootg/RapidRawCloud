@@ -49,8 +49,9 @@ mod imp {
     use crate::semhash::ContentId;
     use crate::state::{StateError, SyncDb};
     use crate::transfer::{
-        probe_backend, pump_downloads, pump_stub_thumbs, pump_uploads, repair_stub_state_drift,
-        stored_backend_profile, stub_pending_originals_bounded, CancelFlag, TransferConfig,
+        probe_backend, pump_downloads, pump_stub_thumbs_budgeted, pump_uploads,
+        repair_stub_state_drift, stored_backend_profile, stub_pending_originals_bounded,
+        CancelFlag, TransferConfig,
     };
     use crate::worker::mint_worker_device_id;
 
@@ -83,11 +84,31 @@ mod imp {
         bucket: String,
         #[serde(default)]
         region: String,
+        /// `sync.previewBudgetGb` (`app_settings::SyncSettings
+        /// ::preview_budget_gb`, §3.5 / §4.3): the cap on the durable
+        /// smart-preview + medium-thumb store this cycle writes into. The
+        /// default must stay equal to the app's
+        /// `default_preview_budget_gb` — a `settings.json` written before
+        /// the setting existed has no such key on either side.
+        #[serde(default = "default_preview_budget_gb", rename = "previewBudgetGb")]
+        preview_budget_gb: u32,
+    }
+
+    /// Mirrors `app_settings::default_preview_budget_gb` (kept in sync by
+    /// hand, like the struct above).
+    fn default_preview_budget_gb() -> u32 {
+        10
     }
 
     impl AndroidSyncSettings {
         fn is_usable(&self) -> bool {
             self.enabled && !self.endpoint.is_empty() && !self.bucket.is_empty()
+        }
+
+        /// `preview_budget_gb` in bytes — the same arithmetic as the
+        /// foreground cycle's `SyncManager::preview_budget_bytes`.
+        fn preview_budget_bytes(&self) -> u64 {
+            (self.preview_budget_gb as u64).saturating_mul(1024 * 1024 * 1024)
         }
     }
 
@@ -401,6 +422,8 @@ mod imp {
         bucket: &str,
         root: PathBuf,
         thumbs_dir: PathBuf,
+        previews_dir: PathBuf,
+        preview_budget_bytes: u64,
         budget: CycleBudget,
         cancel: CancelFlag,
     ) -> Result<(), String> {
@@ -546,7 +569,25 @@ mod imp {
         // the cloud badge) instead of a blank tile. Runs BEFORE the download
         // pump: it is a handful of tiny GETs, and the pump may spend the rest
         // of the window on pinned originals.
-        match pump_stub_thumbs(db, s3, bucket, &thumbs_dir, &cancel, STUB_THUMBS_PER_CYCLE).await {
+        //
+        // Budget-aware, with the SAME admission policy as the foreground
+        // cycle (`sync::manager`): `_small` grid tiles are always fetched,
+        // unpinned `_medium` thumbs only while the store shared with the
+        // smart previews has `preview_budget_gb` headroom. Both cycles write
+        // the one durable thumb store, so an unbudgeted pump here would
+        // refill the medium thumbs the foreground LRU just evicted while the
+        // UI is closed — including at a budget of zero.
+        match pump_stub_thumbs_budgeted(
+            db,
+            s3,
+            bucket,
+            &thumbs_dir,
+            Some((&previews_dir, preview_budget_bytes)),
+            &cancel,
+            STUB_THUMBS_PER_CYCLE,
+        )
+        .await
+        {
             Ok(s) => {
                 if !s.fetched.is_empty() || s.not_published > 0 {
                     log::info!(
@@ -689,12 +730,19 @@ mod imp {
         // background cycle fetches is exactly what the grid links on its
         // next look.
         let thumbs_dir = state_dir.join("thumbs");
+        // The durable smart-preview store, `<state_dir>/previews` — the
+        // host app's `SyncManager::preview_store_dir`
+        // (`app_data_dir/rrcloud/previews`). Read here only to measure what
+        // `preview_budget_gb` already holds; this cycle fetches no proxies.
+        let previews_dir = state_dir.join("previews");
         let outcome = runtime.block_on(run_bounded_cycle(
             &db,
             &s3,
             &settings.bucket,
             root,
             thumbs_dir,
+            previews_dir,
+            settings.preview_budget_bytes(),
             budget,
             cancel,
         ));

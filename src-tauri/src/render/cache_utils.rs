@@ -585,6 +585,16 @@ impl DecodedImageCache {
         {
             self.items.remove(pos);
         }
+        crate::sync::hooks::enforce_decoded_cache_limits(
+            self.capacity(),
+            *DECODED_CACHE_BUDGET_BYTES,
+            &mut self.items,
+            |e| e.image.byte_size(),
+            |e| match &e.image {
+                CachedImage::Full(image) => Arc::as_ptr(image) as usize,
+                CachedImage::Half { .. } => 0,
+            },
+        );
     }
 
     pub fn compaction_candidates(&self, keep: &[String]) -> Vec<String> {

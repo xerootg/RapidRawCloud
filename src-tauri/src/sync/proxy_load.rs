@@ -34,9 +34,28 @@ fn proxy_scale(orig_long_edge: u32, proxy_long_edge: u32) -> f32 {
     }
 }
 
+/// §4.4 `proxy_scale` for a decoded smart preview: the ratio of the DECODED
+/// proxy's long edge to the journaled original's long edge.
+///
+/// The scale must come from the pixels the render paths actually get, not
+/// from the nominal `min(orig_long_edge, PROXY_LONG_EDGE)`: §4.3 lets a
+/// generator build a smaller preview (`ProxyParams::long_edge`), and
+/// `validate_proxy_dng` accepts any long edge up to `PROXY_LONG_EDGE`. With
+/// the nominal value, a valid 1280px preview of a 6000px original registered
+/// `2560 / 6000` while the base was `1280 / 6000` of the original, so every
+/// original-pixel-space crop, mask and AI patch landed at twice its
+/// coordinates. The long edge is orientation-independent, so a decode that
+/// applies the orientation tag gives the same answer.
+pub fn decoded_proxy_scale(journal_dims: (u32, u32), proxy_decoded_dims: (u32, u32)) -> f32 {
+    proxy_scale(
+        journal_dims.0.max(journal_dims.1),
+        proxy_decoded_dims.0.max(proxy_decoded_dims.1),
+    )
+}
+
 /// §4.4 (w,h) provenance invariant: proxy-mode load reports the **original**
 /// (journal) dimensions, never the decoded proxy's reduced size. The reduced
-/// size feeds only `proxy_scale`. A pure helper so the invariant is directly
+/// size feeds only `proxy_scale` ([`decoded_proxy_scale`]). A pure helper so the invariant is directly
 /// unit-testable — "journal dims == proxy-mode reported dims" — and so the
 /// loader branch cannot drift from it.
 pub fn proxy_reported_dimensions(
@@ -49,7 +68,9 @@ pub fn proxy_reported_dimensions(
 /// §4.4 proxy edit mode load. Decodes the smart preview DNG through
 /// [`crate::decode::image_loader::load_base_image_from_bytes`] (hitting the LinearRaw branch with the
 /// §4.1 clamp fix), registers `(orig_dims, proxy_scale)` on the decoded `Arc`
-/// via [`crate::sync::hooks::register_proxy_base`], sets
+/// via [`crate::sync::hooks::register_proxy_base`] — the scale measured from
+/// the decoded pixels by [`decoded_proxy_scale`], never the handle's nominal
+/// `proxy_long_edge` — sets
 /// `original_image`, and returns a [`LoadImageResult`] reporting the ORIGINAL
 /// (journal) dimensions via [`proxy_reported_dimensions`].
 ///
@@ -72,11 +93,6 @@ pub async fn load_image_from_proxy(
     let generation_tracker = state.load_image_generation.clone();
     let cancel_token = Some((generation_tracker.clone(), my_generation));
 
-    // §4.4: proxy_scale = proxy_long_edge / orig_long_edge. Both share the
-    // §4.2-step-3 develop provenance, so this cannot misplace masks.
-    let orig_long = handle.orig_width.max(handle.orig_height);
-    let proxy_scale = proxy_scale(orig_long, handle.proxy_long_edge);
-
     // §4.1/§4.4: disable the loader's own color-NR so we can re-apply it
     // scaled by `proxy_scale` (E2) rather than at the full-resolution amount.
     // (The `linear_raw_mode` pin this path used to carry went with upstream's
@@ -86,15 +102,13 @@ pub async fn load_image_from_proxy(
     let orig_color_nr = settings.raw_preprocessing_color_nr.unwrap_or(0.5);
     let mut decode_settings = settings.clone();
     decode_settings.raw_preprocessing_color_nr = Some(0.0);
-
-    // E2: the full-resolution enhance amounts, scaled to the proxy resolution.
-    let color_nr_amount = orig_color_nr.clamp(0.0, 1.0) * proxy_scale;
+    let journal_dims = (handle.orig_width, handle.orig_height);
 
     let dng_path = handle.dng_path.clone();
     let dng_path_str = dng_path.to_string_lossy().to_string();
 
     let decoded = tokio::task::spawn_blocking(
-        move || -> Result<(DynamicImage, HashMap<String, String>, crate::decode::as_shot::AsShot), String> {
+        move || -> Result<(DynamicImage, f32, HashMap<String, String>, crate::decode::as_shot::AsShot), String> {
             if generation_tracker.load(Ordering::SeqCst) != my_generation {
                 return Err("Load cancelled".to_string());
             }
@@ -118,6 +132,13 @@ pub async fn load_image_from_proxy(
                 cancel_token.clone(),
             )
             .map_err(|e| e.to_string())?;
+            // §4.4: proxy_scale = proxy_long_edge / orig_long_edge, with the
+            // proxy long edge read off the decoded base. Both share the
+            // §4.2-step-3 develop provenance, so this cannot misplace masks.
+            let proxy_scale = decoded_proxy_scale(journal_dims, img.dimensions());
+            // E2: the full-resolution enhance amount, scaled to the proxy
+            // resolution by the same measured scale the geometry uses.
+            let color_nr_amount = orig_color_nr.clamp(0.0, 1.0) * proxy_scale;
             let img = crate::decode::develop::enhance(img, color_nr_amount);
             let exif = crate::metadata::sidecar::read_exif_data(&dng_path_str, &bytes);
             // As-shot white balance and exposure are properties of the
@@ -126,13 +147,13 @@ pub async fn load_image_from_proxy(
             // highlight preservation — from its as-shot record).
             let as_shot = crate::sync::hooks::proxy_as_shot(&bytes)
                 .unwrap_or_else(crate::decode::as_shot::AsShot::reference);
-            Ok((img, exif, as_shot))
+            Ok((img, proxy_scale, exif, as_shot))
         },
     )
     .await
     .map_err(|e| e.to_string())??;
 
-    let (proxy_img, exif_data, as_shot) = decoded;
+    let (proxy_img, proxy_scale, exif_data, as_shot) = decoded;
 
     if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
         return Err("Load cancelled".to_string());
@@ -140,17 +161,11 @@ pub async fn load_image_from_proxy(
 
     // §4.4 (w,h) provenance: report the ORIGINAL (journal) dimensions, never
     // the decoded proxy's reduced size — the latter only feeds `proxy_scale`.
-    let (reported_width, reported_height) = proxy_reported_dimensions(
-        (handle.orig_width, handle.orig_height),
-        proxy_img.dimensions(),
-    );
+    let (reported_width, reported_height) =
+        proxy_reported_dimensions(journal_dims, proxy_img.dimensions());
 
     let image = Arc::new(proxy_img);
-    crate::sync::hooks::register_proxy_base(
-        &image,
-        (handle.orig_width, handle.orig_height),
-        proxy_scale,
-    );
+    crate::sync::hooks::register_proxy_base(&image, journal_dims, proxy_scale);
 
     crate::sync::hooks::publish_loaded_image(
         state,
@@ -179,4 +194,44 @@ pub async fn load_image_from_proxy(
         as_shot_white_balance: as_shot.white_balance,
         is_embedded_preview: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decoded_proxy_scale, proxy_reported_dimensions};
+
+    /// The registered scale follows the decoded proxy, so a valid preview
+    /// smaller than the nominal 2560px long edge still maps original-space
+    /// geometry onto its own pixels (PR 68 review).
+    #[test]
+    fn scale_is_measured_from_the_decoded_proxy_not_the_nominal_long_edge() {
+        // Nominal case: unchanged.
+        assert_eq!(
+            decoded_proxy_scale((6000, 4000), (2560, 1707)),
+            2560.0 / 6000.0
+        );
+        // A smaller `ProxyParams::long_edge`: half the nominal scale.
+        assert_eq!(
+            decoded_proxy_scale((6000, 4000), (1280, 853)),
+            1280.0 / 6000.0
+        );
+        // Orientation applied by the decode does not change the long edge.
+        assert_eq!(
+            decoded_proxy_scale((4000, 6000), (853, 1280)),
+            1280.0 / 6000.0
+        );
+        assert_eq!(
+            decoded_proxy_scale((6000, 4000), (853, 1280)),
+            1280.0 / 6000.0
+        );
+        // An original no larger than the proxy is edited at full scale.
+        assert_eq!(decoded_proxy_scale((1600, 1200), (1600, 1200)), 1.0);
+        // Unknown original dimensions never divide by zero.
+        assert_eq!(decoded_proxy_scale((0, 0), (1280, 853)), 1.0);
+        // The reported dimensions stay the journaled original's.
+        assert_eq!(
+            proxy_reported_dimensions((6000, 4000), (1280, 853)),
+            (6000, 4000)
+        );
+    }
 }

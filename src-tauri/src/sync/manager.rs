@@ -1681,11 +1681,12 @@ mod imp {
     use rrcloud_core::state::{ItemRecord, ItemState, StateError, SyncDb};
     use rrcloud_core::transfer::{
         BackendProfile, CancelFlag, ExpectedDownload, PreviewFetch, ThumbFetch, TransferConfig,
-        TransferError, bucket_key_for, download_item, evict_preview_store, fetch_stub_preview,
-        fetch_stub_small_thumb, fetch_stub_thumbs, local_target_path, preview_store_usage_bytes,
-        probe_backend, pump_downloads, pump_stub_previews_budgeted, pump_stub_thumbs_budgeted,
-        pump_uploads, repair_stub_state_drift, stored_backend_profile, stub_content_id,
-        stub_preview_path, stub_preview_present, stub_small_thumb_present, stub_thumb_path,
+        TransferError, admit_local_proxy, bucket_key_for, download_item, evict_preview_store,
+        fetch_stub_preview, fetch_stub_small_thumb, fetch_stub_thumbs, local_target_path,
+        preview_budget_remaining, preview_store_usage_bytes, probe_backend, pump_downloads,
+        pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, pump_uploads,
+        repair_stub_state_drift, stored_backend_profile, stub_content_id, stub_preview_path,
+        stub_preview_present, stub_small_thumb_present, stub_thumb_path,
     };
 
     use super::{
@@ -3081,7 +3082,10 @@ mod imp {
         /// `PendingDown` / `Downloading`) unconditionally and, when
         /// `prefer_for_resident` is true (Low-RAM mode or an oversized RAW
         /// whose full develop would exceed available RAM), also covers
-        /// resident `Hydrated`/`Synced` RAW originals.
+        /// resident `Hydrated`/`Synced` RAW originals — but only while the
+        /// file at `path` still holds the tracked content
+        /// ([`Self::resident_matches_record`]); otherwise `None`, so the
+        /// loader opens the current local file.
         pub fn editor_proxy_handle(
             &self,
             path: &Path,
@@ -3100,6 +3104,15 @@ mod imp {
                 return None;
             }
             let content_id = stub_content_id(&record)?;
+            if !Self::placeholder_state(record.state)
+                && !Self::resident_matches_record(path, &record, &content_id)
+            {
+                log::debug!(
+                    "smart preview not used for {}: local file differs from the tracked content",
+                    path.display()
+                );
+                return None;
+            }
             let (w, h) = self.resolve_record_dims(&rk, &record, &content_id)?;
             let previews = self.preview_store_dir();
             let dng_path = stub_preview_path(&previews, &content_id);
@@ -3139,6 +3152,69 @@ mod imp {
                 orig_height: h,
                 proxy_long_edge,
             })
+        }
+
+        /// `true` when the resident file at `path` still holds the bytes
+        /// `record` tracks, so its content-keyed smart preview
+        /// (`previews/<content_id>.pxy.dng`) is a picture of THIS file.
+        ///
+        /// A `Hydrated`/`Synced` record only says what the file held when the
+        /// engine last looked. Between an out-of-band overwrite and the §2.5
+        /// intake that marks the item `Dirty`, the record still names the old
+        /// content: reusing its proxy would show the old photo and save crop
+        /// and mask coordinates against it, while export (which reads `path`)
+        /// renders the replacement.
+        ///
+        /// Fast path, one `stat`: the §2.5 pre-check facts — the length equals
+        /// `record.size` and the mtime equals `record.mtime_unix_ns` (at whole
+        /// seconds when the record carries a whole-second journal mtime, which
+        /// is what a download stamps on the file). A different length is a
+        /// different file. An equal length under a different mtime is not
+        /// proof either way — the §2.2 earliest-mtime rule lowers a `Synced`
+        /// record's mtime without re-stamping the user's file
+        /// (`rrcloud_core::mtime::restamp_local_file`), and a copy tool can
+        /// reset a file's mtime — so that case alone is settled by hashing
+        /// the file (streamed, never buffered: this runs in Low-RAM mode)
+        /// against the record's blake3. An unreadable file does not match.
+        fn resident_matches_record(
+            path: &Path,
+            record: &ItemRecord,
+            content_id: &ContentId,
+        ) -> bool {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            if !meta.is_file() || meta.len() != record.size {
+                return false;
+            }
+            let file_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64);
+            const NANOS_PER_SEC: i64 = 1_000_000_000;
+            let mtime_matches = file_ns.is_some_and(|ns| {
+                ns == record.mtime_unix_ns
+                    || (record.mtime_unix_ns.rem_euclid(NANOS_PER_SEC) == 0
+                        && ns.div_euclid(NANOS_PER_SEC)
+                            == record.mtime_unix_ns.div_euclid(NANOS_PER_SEC))
+            });
+            if mtime_matches {
+                return true;
+            }
+            // The journal `blake3` is the hash of the published bytes; the
+            // content id is the same value for an original (§1.2) and stands
+            // in when the record predates it.
+            let expected = record
+                .blake3
+                .as_ref()
+                .map(ContentId::from_blake3)
+                .unwrap_or_else(|| content_id.clone());
+            let mut hasher = blake3::Hasher::new();
+            match std::fs::File::open(path).and_then(|mut f| std::io::copy(&mut f, &mut hasher)) {
+                Ok(_) => hasher.finalize().to_hex().as_str() == expected.as_str(),
+                Err(_) => false,
+            }
         }
 
         fn preview_budget_bytes(&self) -> u64 {
@@ -3299,6 +3375,20 @@ mod imp {
         /// upload lane drains (so only fully-backed-up originals are
         /// considered) and is wholly best-effort — undecodable or
         /// content-id-less items are silently skipped.
+        ///
+        /// Generation is admitted against `preview_budget_gb` first
+        /// (`rrcloud_core::transfer::admit_local_proxy`, §3.5 / §4.3), the
+        /// same policy the remote prefetch pump applies. The cycle ends with
+        /// [`Self::enforce_preview_budget`], which evicts unpinned proxies
+        /// over the budget; without admission a missing cache file read as
+        /// "needs its first proxy", so with a zero or full budget every cycle
+        /// fully developed the same RAWs and deleted the result again. The
+        /// eviction leaves a size record, which is what tells an evicted
+        /// entry (regenerated only once its recorded size fits the headroom)
+        /// from an original that never had a proxy (generated while there is
+        /// any headroom). Pinned originals are always admitted. `budget`
+        /// counts originals actually handed to the generator, so ones that
+        /// already have a proxy, or are held back, do not use it up.
         pub fn generate_pending_proxies(&self, budget: usize) {
             if budget == 0 {
                 return;
@@ -3310,6 +3400,10 @@ mod imp {
                     return;
                 }
             };
+            let previews_dir = self.preview_store_dir();
+            let thumbs_dir = self.thumb_store_dir();
+            let budget_bytes = self.preview_budget_bytes();
+            let mut remaining = preview_budget_remaining(&previews_dir, &thumbs_dir, budget_bytes);
             let mut made = 0usize;
             for (rk, record) in items {
                 if made >= budget {
@@ -3321,9 +3415,28 @@ mod imp {
                 {
                     continue;
                 }
+                // The key `store_proxy` writes under; no identity, no proxy.
+                let Some(content_id) = stub_content_id(&record) else {
+                    continue;
+                };
+                if !admit_local_proxy(
+                    &previews_dir,
+                    &thumbs_dir,
+                    &content_id,
+                    record.pinned,
+                    remaining,
+                )
+                .admits()
+                {
+                    continue;
+                }
                 let path = local_target_path(&self.sync_root, &rk, record.kind);
                 match self.generate_and_store_proxy(&path) {
-                    Ok(()) => made += 1,
+                    Ok(()) => {
+                        made += 1;
+                        remaining =
+                            preview_budget_remaining(&previews_dir, &thumbs_dir, budget_bytes);
+                    }
                     Err(e) => log::warn!("proxy backfill {}: {e}", path.display()),
                 }
             }
@@ -4038,9 +4151,16 @@ mod imp {
 
         /// Fetches the bucket thumbs for the stub at `image_path` into the
         /// durable store right now (§3.5 on-demand path, called from the
-        /// thumbnail worker threads for stubs on screen). When the preview
-        /// budget is full and the stub is unpinned, fetches only `_small.jpg`
-        /// so grid scrolling never re-downloads evicted `_medium.jpg` files.
+        /// thumbnail worker threads for stubs on screen). An unpinned stub
+        /// gets only its `_small.jpg` grid tile here: that tile is outside
+        /// `preview_budget_gb`, so a grid miss needs no budget decision — and
+        /// therefore no scan of the two preview directories, which scrolling
+        /// a large library would otherwise repeat for every miss. Its
+        /// `_medium.jpg` counts toward the budget and is left to the paths
+        /// that admit against it: the cycle's `pump_stub_thumbs_budgeted`
+        /// and Quick Cull's [`Self::stub_medium_thumb_bytes`]. A pinned stub
+        /// is always admitted (its thumbs are never evicted), so it fetches
+        /// both.
         pub fn fetch_stub_thumbs_blocking(
             &self,
             image_path: &Path,
@@ -4056,12 +4176,7 @@ mod imp {
                 return Err(se("fetch_stub_thumbs: not a stub with a known content id"));
             };
             let store = self.thumb_store_dir();
-            let previews = self.preview_store_dir();
-            let budget_bytes = self.preview_budget_bytes();
-            let allow_medium = record.pinned
-                || preview_store_usage_bytes(&previews, &store)
-                    .map(|used| used < budget_bytes)
-                    .unwrap_or(true);
+            let allow_medium = record.pinned;
             if !allow_medium && stub_small_thumb_present(&store, &cid) {
                 return Ok(ThumbFetch::Present);
             }

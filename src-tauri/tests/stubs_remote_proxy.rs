@@ -18,7 +18,12 @@
 //!      returns `None` from `editor_proxy_handle` (opening the resident RAW),
 //!      whereas Low-RAM mode (`low_memory::set_active(true)`) returns the
 //!      2560 px `ProxyHandle` so the Chromebook still edits in ~50 MB of float
-//!      RAM while exports continue to read the hydrated original.
+//!      RAM while exports continue to read the hydrated original. A resident
+//!      file overwritten out-of-band (before sync notices) is NOT opened
+//!      through the old content's proxy.
+//!   3. **Budget admission:** a grid thumbnail miss fetches only the
+//!      unbudgeted small tile, and local proxy generation is admitted against
+//!      `preview_budget_gb` (second test).
 
 #![cfg(feature = "sync")]
 
@@ -32,7 +37,7 @@ use rapidraw_lib::rrcloud_core::as_shot::AsShotExposure;
 use rapidraw_lib::rrcloud_core::clock::{DeviceId, VersionVector};
 use rapidraw_lib::rrcloud_core::journal::{JOURNAL_VERSION, JournalEntry, Kind, Op};
 use rapidraw_lib::rrcloud_core::keys::{RelKey, ThumbSize, library_key, preview_key, thumb_key};
-use rapidraw_lib::rrcloud_core::proxy::synthetic_proxy_dng;
+use rapidraw_lib::rrcloud_core::proxy::{synthetic_proxy_dng, synthetic_proxy_dng_with_dims};
 use rapidraw_lib::rrcloud_core::publisher::{
     DeviceProfile, enqueue_entry, publish_pending, put_device_entry,
 };
@@ -260,6 +265,25 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
     )
     .expect("reconfigure client budget");
 
+    // A grid miss on an unpinned stub fetches only the small tile, even with
+    // budget headroom: the medium thumb counts toward `preview_budget_gb`
+    // and belongs to the budgeted pump and Quick Cull, so the grid path
+    // needs no per-miss scan of the preview store (PR 68 review).
+    let thumb_store = client_state.path().join("thumbs");
+    let durable_small = thumb_store.join(format!("{}_small.jpg", cid.as_str()));
+    let durable_medium = thumb_store.join(format!("{}_medium.jpg", cid.as_str()));
+    std::fs::remove_file(&durable_small).expect("drop the durable small thumb");
+    let refetch_cache = tempfile::tempdir().expect("refetch thumb cache");
+    let (small_again, medium_again) = mgr
+        .stub_thumbnails(&local_nef, refetch_cache.path())
+        .expect("a grid miss refetches the small tile");
+    assert_eq!(small_again, medium_again);
+    assert!(durable_small.is_file(), "small tile fetched on demand");
+    assert!(
+        !durable_medium.exists(),
+        "a grid miss never fetches the budgeted medium thumb for an unpinned stub"
+    );
+
     // 1. Editor open fetches `.pxy.dng` on demand without hydrating the 0-byte stub!
     let handle = sync::hooks::editor_proxy_handle(&local_nef)
         .await
@@ -297,8 +321,160 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
     assert_eq!(low_mem_handle.orig_height, 5504);
     assert_eq!(low_mem_handle.proxy_long_edge, 2560);
 
+    // 3. An out-of-band overwrite the sync engine has not noticed yet: the
+    // record still names the old content, so its proxy must not stand in for
+    // the replacement file (PR 68 review). Same length, so only the mtime
+    // pre-check and the hash behind it can tell.
+    let mut replaced = orig_bytes.clone();
+    replaced[0] ^= 0xff;
+    std::fs::write(&local_nef, &replaced).expect("overwrite original in place");
+    assert!(
+        sync::hooks::editor_proxy_handle(&local_nef).await.is_none(),
+        "an overwritten resident original opens from the current local file"
+    );
+    std::fs::write(&local_nef, &replaced[..replaced.len() - 1]).expect("shorter overwrite");
+    assert!(
+        sync::hooks::editor_proxy_handle(&local_nef).await.is_none(),
+        "a resident original of another length is not the tracked content"
+    );
+    // The tracked bytes under a new mtime (a copy tool, a restore) are still
+    // the tracked content: the hash settles what the mtime cannot.
+    std::fs::write(&local_nef, &orig_bytes).expect("restore original bytes");
+    assert_eq!(
+        sync::hooks::editor_proxy_handle(&local_nef).await,
+        Some(low_mem_handle.clone()),
+        "the same bytes under a different mtime still edit through the smart preview"
+    );
+
     // Invalidating an unusable cached proxy removes the file cleanly.
     sync::hooks::invalidate_proxy_handle(&low_mem_handle);
     assert!(!low_mem_handle.dng_path.exists());
     sync::low_memory::set_active(false);
+}
+
+fn modified(path: &std::path::Path) -> std::time::SystemTime {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .expect("mtime")
+}
+
+/// §4.3 local generation is admitted against `preview_budget_gb` (PR 68
+/// review). The cycle ends by evicting unpinned proxies over the budget, so
+/// without admission a zero budget made every cycle develop the same
+/// `Synced` RAW and delete the result. Pins, on a decodable synthetic DNG:
+///   * zero budget, never generated: no proxy is developed at all (nothing is
+///     written to the preview store, not even an eviction's size record);
+///   * headroom: the cycle generates the proxy (the control that proves the
+///     original is decodable and the pass is wired);
+///   * zero budget again: the proxy is evicted once, leaving its size record,
+///     and later cycles do not develop it again (the record is not rewritten).
+#[tokio::test]
+async fn local_proxy_generation_is_admitted_against_the_preview_budget() {
+    let Some(garage) = garage::shared() else {
+        if std::env::var_os("CI").is_some() {
+            panic!("CI=1 set, but Garage binary not found");
+        }
+        eprintln!("SKIP: no Garage binary; set GARAGE_BIN to run");
+        return;
+    };
+    let _g = global_guard().await;
+
+    let bucket = garage.create_unique_bucket("local-proxy-admission");
+    let root = tempfile::tempdir().expect("root");
+    let state = tempfile::tempdir().expect("state");
+    let settings_with_budget = |preview_budget_gb: u32| SyncSettings {
+        enabled: true,
+        endpoint: garage.endpoint(),
+        bucket: bucket.clone(),
+        region: garage.region().to_string(),
+        force_path_style: true,
+        preview_budget_gb,
+        low_memory_mode: Some(false),
+        ..SyncSettings::default()
+    };
+    let creds = || Credentials {
+        access_key: garage.access_key_id.clone(),
+        secret_key: garage.secret_access_key.clone(),
+    };
+
+    let mgr = SyncManager::new_inert();
+    mgr.configure(
+        settings_with_budget(0),
+        creds(),
+        root.path().to_path_buf(),
+        state.path().to_path_buf(),
+    )
+    .expect("configure with a zero preview budget");
+    sync::install_global_manager(mgr.clone());
+
+    let raw = synthetic_proxy_dng_with_dims(
+        64,
+        48,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    let original = root.path().join("lib/IMG_0001.DNG");
+    std::fs::create_dir_all(original.parent().unwrap()).expect("mkdir");
+    std::fs::write(&original, &raw).expect("write original");
+    mgr.note_new_original(&original);
+
+    let cid = blake3::hash(&raw).to_hex().to_string();
+    let previews = state.path().join("previews");
+    let proxy = previews.join(format!("{cid}.pxy.dng"));
+    let size_record = previews.join(format!("{cid}.pxysize"));
+
+    // Zero budget: the upload settles the original as `Synced`, and neither
+    // that cycle nor the next develops it.
+    mgr.run_once().await.expect("upload cycle");
+    mgr.run_once().await.expect("second cycle");
+    assert!(!proxy.exists(), "no proxy is kept under a zero budget");
+    assert!(
+        !size_record.exists(),
+        "a zero budget never develops a first proxy only to evict it"
+    );
+
+    // Headroom: the same pass generates it.
+    mgr.release_for_background()
+        .expect("release redb lock before reconfiguring");
+    mgr.configure(
+        settings_with_budget(1),
+        creds(),
+        root.path().to_path_buf(),
+        state.path().to_path_buf(),
+    )
+    .expect("reconfigure with headroom");
+    mgr.run_once().await.expect("cycle with headroom");
+    assert!(
+        proxy.is_file(),
+        "with headroom the cycle builds the first proxy"
+    );
+
+    // Zero budget again: evicted once, remembered, and left alone after.
+    mgr.release_for_background()
+        .expect("release redb lock before reconfiguring");
+    mgr.configure(
+        settings_with_budget(0),
+        creds(),
+        root.path().to_path_buf(),
+        state.path().to_path_buf(),
+    )
+    .expect("reconfigure back to a zero budget");
+    mgr.run_once().await.expect("evicting cycle");
+    assert!(!proxy.exists(), "the proxy is evicted under a zero budget");
+    assert!(size_record.is_file(), "the eviction leaves a size record");
+    let evicted_at = modified(&size_record);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    mgr.run_once().await.expect("cycle after the eviction");
+    mgr.run_once()
+        .await
+        .expect("another cycle after the eviction");
+    assert!(!proxy.exists());
+    assert_eq!(
+        modified(&size_record),
+        evicted_at,
+        "an evicted proxy that still does not fit is not developed and evicted again"
+    );
 }
