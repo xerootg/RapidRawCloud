@@ -160,15 +160,22 @@ driver is `components/esp_lcd_rpi_dsi`, a vendored copy of
 its `LICENSE` is in the directory; every local change is marked `rrcloud:` where it sits, and
 the header of its `CMakeLists.txt` lists them). It brings up, in one call:
 
-- a TC358762-compatible DSI-to-DPI bridge on **one** data lane, fed RGB888 and configured
-  with DSI Generic Long Writes (the legacy Linux `panel-raspberrypi-touchscreen.c` sequence)
-  before video starts. It derives its pixel clock from the DSI clock lane (lane rate / 24), so
-  the clock lane stays in high-speed mode continuously and the dock runs the lane at exactly
-  24 × the pixel clock: 40 MHz / 960 Mbit/s, 1056 × 631 porches, 60 Hz, burst mode (the
-  comment in `main/display.c` records what was tried on the Hosyond panel and why);
+- a TC358762- or ICN6211-based DSI-to-DPI bridge on **one** data lane, fed RGB888. The
+  video stream starts first with the clock lane held in high-speed mode, and only then is
+  the bridge released from reset and configured with the `tc358762.c` Generic Long Writes
+  (vertical blanking LP opened for those packets); the host asks for no acknowledge to
+  frames or commands. The Hosyond 5-inch clone carries a Chipone **ICN6211** pre-configured
+  by its onboard MCU for 901×525 (`48/40/13`, `1/31/13`) at `lane / 24`, so the dock runs
+  **640 Mbit/s, 26.67 MHz**, non-burst with sync pulses, LP disabled, 56.4 Hz (a mismatched
+  frame total drifts the ICN6211 FIFO and flashes blue; see `main/display.c`);
 - the controller at **I2C 0x45** for power sequencing, the bridge/LCD/touch resets and the
-  backlight PWM. `REG_ID` (0x80) reads 0xde on firmware revision 1 and 0xc3 on revision 2; the
-  driver logs which one answered (`rpi_dsi: ATTINY firmware revision …`);
+  backlight PWM (`REG_PWM` 0x86). `REG_ID` (0x80) reads 0xde on firmware revision 1 and
+  0xc3 on revision 2; the driver logs which one answered (`rpi_dsi: ATTINY firmware revision …`).
+  Hardware note: on some Hosyond 5-inch PCB revisions the **`KEY` and `PWM` silkscreen
+  labels on the `0R` backlight-mode jumper are printed swapped**, leaving the backlight at
+  fixed maximum brightness (ignoring both `0x86` and the side `Backlight` button) until the
+  `0R` resistor is moved to the other pad; the UI's black sleep cover hides stale status on
+  unmodified panels as well;
 - the **FT5x06** touch controller at I2C 0x38 (`espressif/esp_lcd_touch_ft5x06`).
 
 The I2C bus is the board's internal one (SDA 7, SCL 8), which the DSI connector carries; the
@@ -181,14 +188,17 @@ portrait one of the 4.3" board for the panel standing up; **Device › Display �
 on the screen (config key `display_rotation`: 0, 90, 180 or 270 degrees from the panel's
 native landscape) picks which, and which way is up, at runtime. LVGL draws RGB565 into a
 96 KB draw buffer in PSRAM and each dirty area is expanded to RGB888 and copied, rotated as
-needed, into the single 800×480 framebuffer (LVGL rotates touch points back; the P4's own
+needed, into the hidden one of two 800×480 framebuffers, which are swapped at a frame
+boundary when a redraw is complete (LVGL rotates touch points back; the P4's own
 RGB565-to-RGB888 expansion in the DSI bridge gives this panel a stream it cannot lock to). The
 touch controller is polled from its own task, so I2C never stalls rendering. The PoE board has no free user key, so the BOOT-key screen toggle
 of the 4.3" board is absent; the screen sleeps and wakes on touch.
 
 Bringing up another clone of the Pi display is done from the serial console, without
 reflashing: `dsi-timing` shows or changes the lane rate, pixel clock, porches and video mode
-live; `dsi-reg` writes a bridge register; `fb-pattern` holds a known-clean test pattern in the
+live; `dsi-reg` writes a bridge register; `attiny-reg` reads or writes a register of the
+controller at 0x45 (some clones answer every write with an ACK whether or not they act on
+it, and writing some registers makes them hold the bus until the dock restarts); `fb-pattern` holds a known-clean test pattern in the
 framebuffer (so a smear or stripe that survives it is the panel's, one that does not is the
 renderer's) and `fb-dump` prints the framebuffer as base64 rows.
 

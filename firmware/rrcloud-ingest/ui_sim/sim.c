@@ -58,12 +58,20 @@ static void read_cb(lv_indev_t *in, lv_indev_data_t *data)
 
 typedef struct { bool used; uint32_t token, due; char method[8], path[48]; char *body; } job_t;
 static job_t jobs[32];
+static uint32_t status_delay_ms = 15;
+
+static bool status_job_inflight(void)
+{
+    for (int i = 0; i < 32; i++) if (jobs[i].used && !strcmp(jobs[i].path, "/api/status")) return true;
+    return false;
+}
 
 static void host_request(const char *method, const char *path, const char *body, uint32_t token)
 {
     for (int i = 0; i < 32; i++) {
         if (jobs[i].used) continue;
-        jobs[i] = (job_t){.used = true, .token = token, .due = now_ms + 15};
+        uint32_t delay = !strcmp(path, "/api/status") ? status_delay_ms : 15;
+        jobs[i] = (job_t){.used = true, .token = token, .due = now_ms + delay};
         snprintf(jobs[i].method, sizeof jobs[i].method, "%s", method);
         snprintf(jobs[i].path, sizeof jobs[i].path, "%s", path);
         jobs[i].body = body ? strdup(body) : NULL;
@@ -510,6 +518,10 @@ int main(int argc, char **argv)
     run(33000);   /* ≤ 15 s until the periodic config refresh sees the new timeout, then 15 s idle */
     CHECK(rrc_ui_asleep(), "screen did not sleep after the timeout");
     CHECK(fake.backlight == 0, "backlight still on while asleep (%d)", fake.backlight);
+    /* a panel whose backlight cannot be switched off must show nothing while asleep */
+    run(50);
+    { size_t lit = 0; for (size_t i = 0; i < PIXELS; i++) lit += shown[i] != 0;
+      CHECK(lit == 0, "%zu pixels still lit while asleep", lit); }
     nav(3);      /* lands on the shield: wakes only */
     CHECK(!rrc_ui_asleep(), "touch did not wake the screen");
     CHECK(find("Uploaded by this dock"), "the waking touch navigated away");
@@ -530,8 +542,41 @@ int main(int argc, char **argv)
     CHECK(find("Identity"), "correct password did not unlock");
     rrc_ui_user_key();
     CHECK(rrc_ui_asleep(), "user key did not sleep the screen");
+    run(50);
     rrc_ui_user_key();
     CHECK(!rrc_ui_asleep(), "user key did not wake the screen");
+    /* awake, but nothing from before the sleep may show until a fresh status is drawn */
+    run(5);
+    { size_t lit = 0; for (size_t i = 0; i < PIXELS; i++) lit += shown[i] != 0;
+      CHECK(lit == 0, "%zu pixels of the old screen shown right after waking", lit); }
+    run(300);
+    { size_t lit = 0; for (size_t i = 0; i < PIXELS; i++) lit += shown[i] != 0;
+      CHECK(lit != 0, "screen still black after the status arrived"); }
+
+    /* An /api/status fetch started before sleep that completes after wake must not drop
+     * the wake shield or show pre-sleep values; it must trigger a fresh post-wake fetch. */
+    nav(0);
+    run(200);
+    status_delay_ms = 300;
+    for (int t = 0; t < 1200 && !status_job_inflight(); t += 20) run(20);
+    CHECK(status_job_inflight(), "no status poll queued before sleep");
+    rrc_ui_user_key();
+    CHECK(rrc_ui_asleep(), "user key did not sleep with status in flight");
+    run(40);
+    rrc_ui_user_key();
+    CHECK(!rrc_ui_asleep(), "user key did not wake with status in flight");
+    CHECK(status_job_inflight(), "pre-sleep status poll not still in flight at wake");
+    run(300);   /* pre-sleep fetch completes here; post-wake fetch is queued with 300 ms delay */
+    { size_t lit = 0; for (size_t i = 0; i < PIXELS; i++) lit += shown[i] != 0;
+      CHECK(lit == 0, "pre-sleep status completion dropped the wake shield early (%zu lit)", lit); }
+    CHECK(status_job_inflight(), "stale pre-sleep status completion did not start a fresh fetch");
+    fake.phase = "idle";
+    status_delay_ms = 15;
+    run(350);
+    { size_t lit = 0; for (size_t i = 0; i < PIXELS; i++) lit += shown[i] != 0;
+      CHECK(lit != 0, "screen still black after post-wake status arrived"); }
+    CHECK(find("Camera connected"), "post-wake status not shown");
+    fake.phase = "uploading";
 
     /* Leak check: walk every tab and sub-page a few times, come back to Status. */
     cJSON_ReplaceItemInObject(fake_config, "admin_auth", cJSON_CreateFalse());

@@ -216,8 +216,33 @@ static int cmd_dsi_reg(int argc, char **argv)
     printf("bridge 0x%04x <= 0x%08lx: %s\n", reg, (unsigned long)val, esp_err_to_name(e));
     return e == ESP_OK ? 0 : 1;
 }
+static int cmd_attiny_reg(int argc, char **argv)
+{
+    if (argc != 2 && argc != 3) { printf("usage: attiny-reg <reg hex> [value hex]\n"); return 1; }
+    char *e1, *e2 = "";
+    unsigned long r = strtoul(argv[1], &e1, 16), v = argc == 3 ? strtoul(argv[2], &e2, 16) : 0;
+    if (!argv[1][0] || *e1 || *e2 || (argc == 3 && !argv[2][0]) || r > 0xFF || v > 0xFF) {
+        printf("attiny-reg: register and value 00..ff, both hex\n");   /* a typo must not write register 0 */
+        return 1;
+    }
+    uint8_t val = (uint8_t)v;
+    esp_err_t e = display_dsi_attiny_reg((uint8_t)r, argc == 3 ? &val : NULL, &val);
+    if (argc == 3) printf("attiny 0x%02lx <= 0x%02x: %s\n", r, val, esp_err_to_name(e));
+    else if (e == ESP_OK) printf("attiny 0x%02lx = 0x%02x\n", r, val);
+    else printf("attiny 0x%02lx: %s\n", r, esp_err_to_name(e));
+    return e == ESP_OK ? 0 : 1;
+}
 static int cmd_fb_pattern(int argc, char **argv) { display_dsi_test_pattern(!(argc > 1 && !strcmp(argv[1], "off"))); return 0; }
 static int cmd_fb_dump(int argc, char **argv) { (void)argc; (void)argv; display_dsi_dump_framebuffer(); return 0; }
+static int cmd_ui_load(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    int64_t window, busy, max; uint32_t calls;
+    display_ui_load(&window, &busy, &max, &calls);
+    printf("ui-load: LVGL task busy %lld ms of the last %lld ms (%.1f%%), longest stretch %lld ms, %u passes\n",
+           busy / 1000, window / 1000, window > 0 ? 100.0 * (double)busy / (double)window : 0.0, max / 1000, (unsigned)calls);
+    return 0;
+}
 static int cmd_touch_poll(int argc, char **argv) { display_touch_poll(!(argc > 1 && !strcmp(argv[1], "off"))); printf("touch polling %s\n", argc > 1 && !strcmp(argv[1], "off") ? "off" : "on"); return 0; }
 #endif
 #ifdef BOARD_I2C_SDA_GPIO
@@ -567,8 +592,10 @@ esp_err_t console_start(void)
 #endif
 #if CONFIG_RRC_DISPLAY_RPI_DSI
         {.command = "dsi-reg", .help = "dsi-reg <reg> <value>: write a TC358762 bridge register (hex) over DSI (bring-up tool)", .func = cmd_dsi_reg},
+        {.command = "attiny-reg", .help = "attiny-reg <reg> [value]: read or write a register (hex) of the Pi display's ATTINY power/backlight controller over I2C (bring-up tool)", .func = cmd_attiny_reg},
         {.command = "fb-pattern", .help = "fb-pattern [off]: hold a test pattern in the Pi DSI framebuffer, bypassing LVGL, until `fb-pattern off` (bring-up tool)", .func = cmd_fb_pattern},
         {.command = "fb-dump", .help = "Print the Pi DSI framebuffer as base64 rows (bring-up tool, ~1.5 MB on the console)", .func = cmd_fb_dump},
+        {.command = "ui-load", .help = "ui-load: how long the on-screen UI's passes took since the last call (it outranks the sync tasks; an upper bound on the processor time it took), and the longest single pass", .func = cmd_ui_load},
         {.command = "touch-poll", .help = "touch-poll [off]: stop or resume polling the touch controller over I2C (bring-up tool)", .func = cmd_touch_poll},
         {.command = "dsi-timing", .help = "dsi-timing [lane_mbps dpi_mhz hsw hbp hfp vsw vbp vfp burst|nonburst lp|nolp]: show or change the Pi DSI panel's link timing live (bring-up tool)", .func = cmd_dsi_timing},
 #endif

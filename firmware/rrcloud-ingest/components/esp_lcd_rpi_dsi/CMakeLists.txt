@@ -2,8 +2,11 @@
 # GPL-2.0-only (LICENSE). Sources are the upstream files; every local change is marked
 # "rrcloud:" where it sits (this file, idf_component.yml, esp_lcd_rpi_dsi.c and .h,
 # esp_lcd_rpi_dsi_panel.c and .h): the ESP-IDF 5.5.5 build (upstream targets 6.x; its
-# README says so), two config fields (frame buffer format, touch I2C speed) and the
-# bridge-register entry point the dock's bring-up console uses.
+# README says so), three config fields (frame buffer format, touch I2C speed, frame
+# buffer count), the bridge- and controller-register entry points the dock's bring-up
+# console uses, and the panel bring-up order and host settings (video and the
+# high-speed clock first, then the bridge out of reset; no frame or command
+# acknowledge; the bridge's LCD timing registers written).
 #
 # rrcloud: the DSI HAL headers the panel driver uses (hal/mipi_dsi_hal.h, hal/mipi_dsi_host_ll.h)
 # live in the `hal` component before IDF 6.0 and in `esp_hal_lcd` from 6.0.

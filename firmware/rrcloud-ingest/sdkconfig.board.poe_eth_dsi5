@@ -10,6 +10,11 @@ CONFIG_RRC_BOARD_P4_POE_ETH_DSI5=y
 # the driver's IDF 6 API; the dock builds on 5.5.5 and rotates into the framebuffer with the
 # CPU anyway.
 CONFIG_ESP_LCD_RPI_DSI_USE_DMA2D=n
+# The DPI panel streams one frame per DMA transfer and restarts it from the transfer-done
+# interrupt. A flash erase masks every interrupt that is not cache-safe for longer than the
+# vertical blanking, which would delay that restart whenever the sync journal is written.
+# This keeps the interrupt running through flash operations.
+CONFIG_LCD_DSI_ISR_CACHE_SAFE=y
 # The FT5x06 reports panel-native 800x480 coordinates with its origin at the opposite corner
 # from the framebuffer's (measured on the Hosyond: a tap at the UI's top-left read x=789 y=28);
 # LVGL then rotates the mirrored point with the display (main/display.c).
