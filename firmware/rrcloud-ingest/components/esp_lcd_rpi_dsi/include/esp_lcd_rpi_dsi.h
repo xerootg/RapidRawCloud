@@ -20,10 +20,10 @@
  * rrcloud: plus the bridge's own LCD_* timing registers, as the newer
  * drivers/gpu/drm/bridge/tc358762.c programs them, and in a different order:
  * the video stream and the high-speed clock come up first, then the bridge is
- * released from reset and configured (see panel_rpi_dsi_init()). Upstream
- * left the timing registers out because they gave wrong colours on a clone;
- * on the Hosyond 5-inch panel the picture is right with them and only held
- * on one hand-found timing without.
+ * released from reset and configured (see panel_rpi_dsi_init()). Clones such
+ * as the Hosyond 5-inch carry a Chipone ICN6211 pre-configured over I2C by
+ * their onboard MCU (which ignores TC358762 writes and wants its pre-programmed
+ * 901x525 @ lane/24 timing), while a genuine TC358762 uses the DSI writes.
  *
  * Two things are needed that neither kernel driver makes obvious, and without
  * either one the panel just sits there white with its backlight on:

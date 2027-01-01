@@ -10,19 +10,22 @@
  *     by components/esp_lcd_rpi_dsi (one DSI lane, RGB888 framebuffer, the panel's
  *     own controller doing power and backlight, FT5x06 touch). The user picks the
  *     orientation on the Device page (config display_rotation: 0 or 180 for the
- *     landscape UI, 90 or 270 for the portrait one). LVGL renders into small draw
- *     buffers and each dirty area is copied, rotated as needed, into the single DPI
- *     framebuffer; touch points are rotated back by LVGL.
+ *     landscape UI, 90 or 270 for the portrait one). LVGL renders into a partial
+ *     draw buffer and each dirty area is copied, rotated as needed, into the hidden
+ *     one of two DPI framebuffers, swapped at a frame boundary; touch points are
+ *     rotated back by LVGL.
  *
  * Rendering budget. The dock's real job is moving photos: uploads keep both
  * cores busy with BLAKE3, TLS and lwIP, and internal RAM is the scarcest
  * resource on the board (README "Throughput notes"). So the UI:
  *   - keeps every pixel buffer in PSRAM (the ST7701 path renders straight into the
  *     two DPI framebuffers, LVGL direct mode, swapped on vsync; the Pi DSI path
- *     draws into one 96 KB partial buffer): no internal RAM for pixels;
+ *     draws into one 96 KB partial buffer and swaps two DPI framebuffers on vsync):
+ *     no internal RAM for pixels;
  *   - keeps LVGL's heap and its task stack in PSRAM (lv_*_core below);
- *   - runs at a priority below the sync and upload tasks, on one draw unit, so a
- *     busy dock renders a little later rather than uploading slower;
+ *   - runs one priority above the sync and upload tasks (below the USB host tasks),
+ *     on one draw unit, so short UI bursts keep taps responsive without slowing
+ *     uploads;
  *   - stops polling and turns the backlight off when the screen sleeps.
  *
  * API bridge. rrc_ui talks to the dock through the same routes as the web page
@@ -304,11 +307,15 @@ static void rpi_present(int y1, int y2)
     rpi_dirty_y1 = INT32_MAX; rpi_dirty_y2 = -1;
 }
 
+static int rpi_last_bl_raw = -1;
+
 static void backlight_set(int pct)
 {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    if (rpi) esp_lcd_rpi_dsi_set_brightness(rpi, (uint8_t)(255 * pct / 100));
+    uint8_t raw = (uint8_t)(255 * pct / 100);
+    if (!rpi || (int)raw == rpi_last_bl_raw) return;
+    if (esp_lcd_rpi_dsi_set_brightness(rpi, raw) == ESP_OK) rpi_last_bl_raw = raw;
 }
 
 /* Bring the driver up on the bus with rpi_cfg and take the framebuffer. */
@@ -316,6 +323,7 @@ static esp_err_t rpi_panel_up(void)
 {
     if (!vsync_sem) vsync_sem = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(vsync_sem, ESP_ERR_NO_MEM, TAG, "vsync semaphore");
+    rpi_last_bl_raw = -1;
     rpi_cfg.num_fbs = 2;
     ESP_RETURN_ON_ERROR(esp_lcd_rpi_dsi_start(&rpi_cfg, &rpi), TAG, "rpi_dsi");
     void *fb = NULL, *fb1 = NULL;
@@ -360,23 +368,24 @@ static esp_err_t rpi_panel_init(void)
     rpi_cfg.ldo_voltage_mv = BOARD_DSI_PHY_LDO_MV;
     rpi_cfg.brightness = 255;
     rpi_cfg.touch_scl_speed_hz = 400000;
-    /* Link timing for the Hosyond 5-inch panel: 600 Mbit/s, 26 MHz, non-burst with sync
-     * pulses, about 47 Hz. These are the values other ESP32-P4 projects run this panel
-     * family on, and the picture was checked by eye on the panel with them, steady under
-     * sync load. An earlier version ran 960 Mbit/s / 40 MHz in burst mode with the lane at
-     * exactly 24x the pixel clock, the one combination that held a picture while the
-     * driver left the bridge's own timing registers unset; the driver writes them now
-     * (components/esp_lcd_rpi_dsi), and that combination no longer gives a picture. Try
-     * others live with the console's `dsi-timing`. */
+    /* Link timing for the Hosyond 5-inch panel: 640 Mbit/s, 26.67 MHz (240 MHz / 9,
+     * exactly lane / 24), 901 x 525 (48/40/13, 1/31/13), non-burst with sync pulses,
+     * LP disabled, 56.4 Hz. Read directly out of the panel's Chipone ICN6211 bridge
+     * registers over MIPI-DSI BTA (ID c1 62 11, PLL_CTRL(6)=0x92 MIPI clock, P=6 M=32
+     * S=16 -> PCLK = lane / 24, H 800+13+48+40 = 901, V 480+13+1+31 = 525, locked to
+     * I2C config by the panel MCU at power-on). Feeding a different frame total (such
+     * as 1058 x 526 at 600 Mbit/s / 26 MHz) drifts the ICN6211's FIFO every frame until
+     * it drops sync and flashes blue; disabling LP keeps the host from dropping to LP
+     * inside the 13-clock horizontal front porch. Try other panels live with `dsi-timing`. */
     rpi_cfg.timing = (esp_lcd_video_timing_t){
         .h_size = ESP_LCD_RPI_DSI_H_RES, .v_size = ESP_LCD_RPI_DSI_V_RES,
-        .hsync_pulse_width = 2, .hsync_back_porch = 46, .hsync_front_porch = 210,
-        .vsync_pulse_width = 20, .vsync_back_porch = 4, .vsync_front_porch = 22,
+        .hsync_pulse_width = 48, .hsync_back_porch = 40, .hsync_front_porch = 13,
+        .vsync_pulse_width = 1, .vsync_back_porch = 31, .vsync_front_porch = 13,
     };
-    rpi_cfg.dpi_clock_freq_mhz = 26.0f;
-    rpi_cfg.lane_bit_rate_mbps = 600.0f;
+    rpi_cfg.dpi_clock_freq_mhz = 240.0f / 9.0f;
+    rpi_cfg.lane_bit_rate_mbps = 640.0f;
     rpi_cfg.flags.non_burst_video = 1;
-    rpi_cfg.flags.disable_lp = 0;
+    rpi_cfg.flags.disable_lp = 1;
     esp_err_t e = rpi_panel_up();
     if (e != ESP_OK) { i2c_del_master_bus(rpi_i2c); rpi_i2c = NULL; }
     return e;

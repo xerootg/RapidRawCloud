@@ -139,7 +139,16 @@ static esp_err_t rpi_dsi_bus_hal(esp_lcd_dsi_bus_handle_t bus, mipi_dsi_hal_cont
 static esp_err_t rpi_dsi_attiny_write(rpi_dsi_panel_t *ctx, uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = { reg, val };
-    return i2c_master_transmit(ctx->attiny, buf, sizeof(buf), 100);
+    esp_err_t err = ESP_FAIL;
+    // rrcloud: retry transient NACKs/timeouts while a clone MCU services an interrupt
+    for (int i = 0; i < 3; i++) {
+        err = i2c_master_transmit(ctx->attiny, buf, sizeof(buf), 100);
+        if (err == ESP_OK) {
+            return ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return err;
 }
 
 static esp_err_t rpi_dsi_attiny_read(rpi_dsi_panel_t *ctx, uint8_t reg, uint8_t *val)
@@ -248,6 +257,7 @@ esp_err_t esp_lcd_new_panel_rpi_dsi(esp_lcd_panel_io_handle_t io,
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = vendor_config->i2c_addr ? vendor_config->i2c_addr : ESP_LCD_RPI_DSI_ATTINY_ADDR,
         .scl_speed_hz = vendor_config->i2c_scl_speed_hz ? vendor_config->i2c_scl_speed_hz : 100000,
+        .scl_wait_us = 50000,   // rrcloud: bit-banged and clone MCUs stretch SCL
     };
     ESP_GOTO_ON_ERROR(i2c_master_bus_add_device(vendor_config->i2c_bus, &attiny_config, &ctx->attiny), err, TAG,
                       "add ATTINY to I2C bus failed");
@@ -336,13 +346,15 @@ static esp_err_t panel_rpi_dsi_init(esp_lcd_panel_t *panel)
      * and needs the high-speed clock running to do it, so the video stream starts first,
      * the clock lane is held in high speed, and only then is the bridge let out of reset
      * and configured. The host must not wait for an acknowledge to those writes either.
-     * In video mode the host sends commands in low power only if that is enabled, which
-     * the disable_lp flag turns off, so it is forced on for the writes and put back after.
+     * In video mode the host drains low-power commands only during blanking periods that
+     * are allowed to enter low power, which disable_lp turns off, so vertical blanking LP
+     * and LP command transmission are forced on for the writes and put back after.
      * The clock lane is forced whatever the bus was created with: this panel does not
      * work without it (the continuous_clock flag says as much). */
     ESP_RETURN_ON_ERROR(ctx->init(panel), TAG, "starting the DPI video stream failed");
     mipi_dsi_host_ll_set_clock_lane_state(ctx->hal->host, MIPI_DSI_LL_CLOCK_LANE_STATE_HS);
     mipi_dsi_host_ll_enable_cmd_ack(ctx->hal->host, false);
+    mipi_dsi_host_ll_dpi_enable_lp_vertical_timing(ctx->hal->host, true, true, true, true);
     mipi_dsi_host_ll_dpi_enable_lp_command(ctx->hal->host, true);
 
     ESP_RETURN_ON_ERROR(rpi_dsi_bridge_release(ctx), TAG, "releasing the bridge failed");
@@ -363,11 +375,15 @@ static esp_err_t panel_rpi_dsi_init(esp_lcd_panel_t *panel)
         }
     }
 
-    mipi_dsi_host_ll_dpi_enable_lp_command(ctx->hal->host, !ctx->disable_lp);   // rrcloud
+    if (ctx->disable_lp) {   // rrcloud
+        mipi_dsi_host_ll_dpi_enable_lp_vertical_timing(ctx->hal->host, false, false, false, false);
+        mipi_dsi_host_ll_dpi_enable_lp_command(ctx->hal->host, false);
+    }
 
     /* rrcloud: the touch controller comes out of reset last. The caller probes it as soon
      * as this returns, and an FT5x06 needs time after reset before it answers (Linux's
-     * edt-ft5x06 waits 300 ms). */
+     * edt-ft5x06 waits 300 ms). Some clones also gate backlight PWM on REG_POWERON. */
+    rpi_dsi_attiny_write(ctx, REG_POWERON, 1);
     ESP_RETURN_ON_ERROR(rpi_dsi_attiny_write(ctx, REG_PORTC,
                                              PC_LED_EN | PC_RST_BRIDGE_N | PC_RST_LCD_N | PC_RST_TP_N),
                         TAG, "releasing the touch reset failed");
@@ -394,7 +410,17 @@ esp_err_t esp_lcd_panel_rpi_dsi_set_brightness(esp_lcd_panel_handle_t panel, uin
 esp_err_t esp_lcd_panel_rpi_dsi_bridge_write(esp_lcd_panel_handle_t panel, uint16_t reg, uint32_t val)
 {
     ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid panel handle");
-    rpi_dsi_bridge_write(panel->user_data, reg, val);   // rrcloud
+    rpi_dsi_panel_t *ctx = panel->user_data;   // rrcloud
+    if (ctx->disable_lp) {
+        mipi_dsi_host_ll_dpi_enable_lp_vertical_timing(ctx->hal->host, true, true, true, true);
+        mipi_dsi_host_ll_dpi_enable_lp_command(ctx->hal->host, true);
+    }
+    rpi_dsi_bridge_write(ctx, reg, val);
+    if (ctx->disable_lp) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+        mipi_dsi_host_ll_dpi_enable_lp_vertical_timing(ctx->hal->host, false, false, false, false);
+        mipi_dsi_host_ll_dpi_enable_lp_command(ctx->hal->host, false);
+    }
     return ESP_OK;
 }
 

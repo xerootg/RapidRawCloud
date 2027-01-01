@@ -59,7 +59,8 @@ Both were needed to get a picture, and neither is obvious from the Linux drivers
 
 Non-burst video mode and disabling low-power blanking transitions are both exposed
 as Kconfig knobs. (rrcloud: upstream measured both unnecessary once the clock lane is
-continuous; the dock runs non-burst, see its `main/display.c`.)
+continuous; the dock runs non-burst with LP disabled so short horizontal porches never
+drop to LP mid-line, see its `main/display.c`.)
 
 ## Bring-up notes
 

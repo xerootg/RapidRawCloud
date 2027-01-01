@@ -160,16 +160,22 @@ driver is `components/esp_lcd_rpi_dsi`, a vendored copy of
 its `LICENSE` is in the directory; every local change is marked `rrcloud:` where it sits, and
 the header of its `CMakeLists.txt` lists them). It brings up, in one call:
 
-- a TC358762-compatible DSI-to-DPI bridge on **one** data lane, fed RGB888 and configured
-  with DSI Generic Long Writes (the Linux `panel-raspberrypi-touchscreen.c` sequence plus the
-  bridge's LCD timing registers, as `tc358762.c` writes them). The video stream starts first
-  with the clock lane held in high-speed mode, and only then is the bridge released from
-  reset and configured; the host asks for no acknowledge to frames or commands. The dock runs
-  600 Mbit/s, 26 MHz, non-burst with sync pulses, about 47 Hz (the comment in
-  `main/display.c` has the history);
+- a TC358762- or ICN6211-based DSI-to-DPI bridge on **one** data lane, fed RGB888. The
+  video stream starts first with the clock lane held in high-speed mode, and only then is
+  the bridge released from reset and configured with the `tc358762.c` Generic Long Writes
+  (vertical blanking LP opened for those packets); the host asks for no acknowledge to
+  frames or commands. The Hosyond 5-inch clone carries a Chipone **ICN6211** pre-configured
+  by its onboard MCU for 901×525 (`48/40/13`, `1/31/13`) at `lane / 24`, so the dock runs
+  **640 Mbit/s, 26.67 MHz**, non-burst with sync pulses, LP disabled, 56.4 Hz (a mismatched
+  frame total drifts the ICN6211 FIFO and flashes blue; see `main/display.c`);
 - the controller at **I2C 0x45** for power sequencing, the bridge/LCD/touch resets and the
-  backlight PWM. `REG_ID` (0x80) reads 0xde on firmware revision 1 and 0xc3 on revision 2; the
-  driver logs which one answered (`rpi_dsi: ATTINY firmware revision …`);
+  backlight PWM (`REG_PWM` 0x86). `REG_ID` (0x80) reads 0xde on firmware revision 1 and
+  0xc3 on revision 2; the driver logs which one answered (`rpi_dsi: ATTINY firmware revision …`).
+  Hardware note: on some Hosyond 5-inch PCB revisions the **`KEY` and `PWM` silkscreen
+  labels on the `0R` backlight-mode jumper are printed swapped**, leaving the backlight at
+  fixed maximum brightness (ignoring both `0x86` and the side `Backlight` button) until the
+  `0R` resistor is moved to the other pad; the UI's black sleep cover hides stale status on
+  unmodified panels as well;
 - the **FT5x06** touch controller at I2C 0x38 (`espressif/esp_lcd_touch_ft5x06`).
 
 The I2C bus is the board's internal one (SDA 7, SCL 8), which the DSI connector carries; the
