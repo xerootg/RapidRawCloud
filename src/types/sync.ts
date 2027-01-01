@@ -17,6 +17,7 @@ export interface SyncSettings {
   autoWatchDcim: boolean;
   watchedMediaBuckets: string[];
   workerBackfill: boolean;
+  lowMemoryMode?: boolean | null;
 }
 
 /// A device in the shared registry for the settings device panel (§2.10/§3.8).
@@ -40,6 +41,8 @@ export interface SyncStatusDto {
   credentialsConfigured: boolean;
   deviceId: string | null;
   peerDevices: SyncPeerDevice[];
+  lowMemoryActive: boolean;
+  lowMemoryAutoDetected: boolean;
 }
 
 /// A soft-deleted item in the "Recently Deleted" view (§3.8).

@@ -37,6 +37,8 @@ pub mod headless_gpu;
 pub mod hooks;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod import_date_format_tests;
+#[cfg(feature = "sync")]
+pub mod low_memory;
 #[cfg(all(test, target_os = "linux"))]
 mod lut_traversal_tests;
 pub mod manager;

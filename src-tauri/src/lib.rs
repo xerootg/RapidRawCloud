@@ -663,8 +663,20 @@ pub fn run() {
             merge_session: Arc::new(Mutex::new(None)),
             merge_generation: Arc::new(AtomicU64::new(0)),
             indexing_task_handle: Mutex::new(None),
-            lut_cache: Mutex::new(LutCache::new(LUT_CACHE_BUDGET_BYTES)),
-            swatch_lut_cache: Mutex::new(LutCache::new(SWATCH_LUT_CACHE_BUDGET_BYTES)),
+            lut_cache: Mutex::new(LutCache::new(
+                crate::sync::hooks::lut_cache_budgets((
+                    LUT_CACHE_BUDGET_BYTES,
+                    SWATCH_LUT_CACHE_BUDGET_BYTES,
+                ))
+                .0,
+            )),
+            swatch_lut_cache: Mutex::new(LutCache::new(
+                crate::sync::hooks::lut_cache_budgets((
+                    LUT_CACHE_BUDGET_BYTES,
+                    SWATCH_LUT_CACHE_BUDGET_BYTES,
+                ))
+                .1,
+            )),
             pending_open_paths: Mutex::new(Vec::new()),
             open_generation: AtomicUsize::new(0),
             pending_edit_session: Mutex::new(None),
@@ -691,7 +703,9 @@ pub fn run() {
             decode_flights: Default::default(),
             image_preloader: Default::default(),
             thumbnail_manager: ThumbnailManager::new(),
-            memory_budget: crate::app::memory_budget::MemoryBudget::from_total_ram(0.6),
+            memory_budget: crate::app::memory_budget::MemoryBudget::from_total_ram(
+                crate::sync::hooks::memory_budget_fraction(0.6),
+            ),
             metadata_manager: MetadataManager::new(),
             disks_cache: Mutex::new(None),
             disks_cache_refreshing: AtomicBool::new(false),

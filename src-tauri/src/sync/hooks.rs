@@ -266,6 +266,134 @@ pub fn proxy_handle(path: &Path) -> Option<ProxyHandle> {
     }
 }
 
+/// Resolves the smart-preview [`ProxyHandle`] to open `path` with in the
+/// editor (§4.3 / §4.4):
+/// - For a cloud stub: uses the local `.pxy.dng` if cached, otherwise fetches
+///   `.rrcloud/v1/previews/<content_id>.pxy.dng` from S3 on demand off the
+///   async executor (`spawn_blocking`) so opening a synced photo edits the
+///   2560 px proxy instead of hydrating the full RAW.
+/// - For a resident (`Hydrated`/`Synced`) RAW original: also prefers its local
+///   or remote `.pxy.dng` when Low-RAM mode is active or when the full RAW's
+///   GPU develop peak would exceed available system memory.
+///
+/// Always `None` with `sync` off (upstream parity).
+pub async fn editor_proxy_handle(path: &Path) -> Option<ProxyHandle> {
+    #[cfg(feature = "sync")]
+    {
+        let owned = path.to_path_buf();
+        tokio::task::spawn_blocking(move || imp::editor_proxy_handle(&owned))
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Re-applies the Low-RAM runtime profile after `AppSettings` is saved. No-op
+/// when `sync` is off.
+pub fn on_settings_saved(app: &tauri::AppHandle, settings: &crate::app::settings::AppSettings) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::apply_profile(app, settings);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (app, settings);
+    }
+}
+
+/// Releases resident editor CPU/GPU buffers when leaving the editor for the
+/// library under Low-RAM mode. No-op otherwise and when `sync` is off.
+pub fn leave_editor(app: &tauri::AppHandle) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::release_editor_memory(app);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = app;
+    }
+}
+
+/// Effective byte cap for `DecodedImageCache` (`default_bytes` unchanged when
+/// Low-RAM mode or `sync` is off).
+pub fn decoded_cache_budget_bytes(default_bytes: usize) -> usize {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::decoded_cache_budget_bytes(default_bytes)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        default_bytes
+    }
+}
+
+/// Effective editor preview target resolution (`configured` unchanged when
+/// Low-RAM mode or `sync` is off).
+pub fn effective_preview_resolution(configured: u32) -> u32 {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::effective_preview_resolution(configured)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        configured
+    }
+}
+
+/// Effective thumbnail worker thread count (`configured` unchanged when
+/// Low-RAM mode or `sync` is off).
+pub fn effective_thumbnail_threads(configured: usize) -> usize {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::effective_thumbnail_threads(configured)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        configured
+    }
+}
+
+/// Effective `(max_entries, max_bytes)` for `thumbnail_source_cache`.
+pub fn thumbnail_source_cache_limits(defaults: (usize, usize)) -> (usize, usize) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::thumbnail_source_cache_limits(defaults)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        defaults
+    }
+}
+
+/// Effective `(lut_bytes, swatch_lut_bytes)` budgets for `LutCache`.
+pub fn lut_cache_budgets(defaults: (usize, usize)) -> (usize, usize) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::lut_cache_budgets(defaults)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        defaults
+    }
+}
+
+/// Effective fraction of total RAM reserved by `MemoryBudget`.
+pub fn memory_budget_fraction(default_fraction: f64) -> f64 {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::memory_budget_fraction(default_fraction)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        default_fraction
+    }
+}
+
 /// The as-shot white balance and exposure for the cloud stub at `path`
 /// (§4.4): `Some` for a stub — its local smart preview's values (see
 /// [`proxy_as_shot`]), or the reference when it has no proxy — and `None`
@@ -695,6 +823,9 @@ mod imp {
     }
 
     pub fn preload_fits(path: &Path) -> bool {
+        if crate::sync::low_memory::is_active() {
+            return false;
+        }
         // A cloud placeholder (iCloud dataless file, Immich placeholder,
         // sync stub) must not be touched here: reading it could hydrate it
         // and block the preload worker. Let upstream's own
@@ -852,6 +983,33 @@ mod imp {
         // routes the editor load through the proxy DNG. No configured manager
         // or no proxy ⇒ `None`, so the loader falls through to hydrate.
         global_manager().and_then(|mgr| mgr.proxy_handle(path))
+    }
+
+    /// True when `path` is a resident file whose full-resolution GPU RAW
+    /// develop peak would exceed currently available system memory.
+    fn resident_raw_exceeds_available_ram(path: &Path) -> bool {
+        if !crate::decode::formats::is_raw_file(path)
+            || crate::library::file_ops::is_cloud_placeholder(path)
+        {
+            return false;
+        }
+        let probed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| header_pixel_count(path)));
+        let Some(pixels) = probed.unwrap_or(None) else {
+            return false;
+        };
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return false;
+        };
+        sys.refresh_memory();
+        !develop_fits(pixels, sys.available_memory())
+    }
+
+    pub fn editor_proxy_handle(path: &Path) -> Option<super::ProxyHandle> {
+        let mgr = global_manager()?;
+        let prefer_for_resident =
+            crate::sync::low_memory::is_active() || resident_raw_exceeds_available_ram(path);
+        mgr.editor_proxy_handle(path, prefer_for_resident)
     }
 
     pub fn stub_as_shot(path: &Path) -> Option<crate::decode::as_shot::AsShot> {

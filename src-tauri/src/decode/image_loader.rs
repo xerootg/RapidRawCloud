@@ -1279,31 +1279,34 @@ pub async fn load_image(
         .unwrap()
         .promote(&source_path_str);
 
+    // P3/§4.4 smart-preview ("proxy edit mode") load: for any cloud stub whose
+    // `.pxy.dng` is local or fetchable from S3 — and, under Low-RAM mode or
+    // tight memory, also for tracked resident RAW originals — decode the proxy
+    // instead of the full RAW while reporting the ORIGINAL (journal) dims.
+    // Always `None` when `sync` is off.
+    if let Some(handle) = crate::sync::hooks::editor_proxy_handle(&source_path).await {
+        drop(_preload_guard);
+        return crate::sync::proxy_load::load_image_from_proxy(
+            path,
+            handle,
+            metadata,
+            settings.clone(),
+            state,
+            my_generation,
+        )
+        .await;
+    }
+
     // A 0-byte file under a configured sync is a placeholder whatever the
     // stub mirror says: the mirror can lag the durable state (issue #37), and
     // the alternative is handing an empty file to the RAW decoder, which
-    // surfaces as "No decoder found". §3.5 guard: a RapidRawCloud sync stub is
-    // hydrated in place and the load proceeds on the real bytes; a non-stub
-    // placeholder (macOS iCloud) keeps upstream's error in `decode_pristine`.
+    // surfaces as "No decoder found". §3.5 guard: a RapidRawCloud sync stub
+    // without a smart preview is hydrated in place and the load proceeds on
+    // the real bytes; a non-stub placeholder (macOS iCloud) keeps upstream's
+    // error in `decode_pristine`.
     if crate::sync::hooks::is_stub(&source_path)
         || crate::sync::hooks::is_empty_placeholder(&source_path)
     {
-        // P3 proxy edit mode (§4.4): if a smart preview is present locally,
-        // decode the PROXY instead of hydrating, but report the ORIGINAL
-        // (journal) dimensions. `proxy_handle` is `None` when sync is off or no
-        // proxy is present, so this is inert on the upstream/hydrate path.
-        if let Some(handle) = crate::sync::hooks::proxy_handle(&source_path) {
-            drop(_preload_guard);
-            return crate::sync::proxy_load::load_image_from_proxy(
-                path,
-                handle,
-                metadata,
-                settings.clone(),
-                state,
-                my_generation,
-            )
-            .await;
-        }
         crate::sync::hooks::ensure_local(&source_path, "load_image").map_err(|e| e.to_string())?;
     }
 

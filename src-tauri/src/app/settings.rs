@@ -692,6 +692,11 @@ pub struct SyncSettings {
     /// Desktop app performs worker (backfill) duties.
     #[serde(default)]
     pub worker_backfill: bool,
+    /// Per-device Low-RAM / Chromebook runtime profile (`None` = auto-detect
+    /// from system RAM / Chromebook markers; `Some(true)` = force on;
+    /// `Some(false)` = force off). Preserved across cloud pairing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_memory_mode: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -723,6 +728,7 @@ impl Default for SyncSettings {
             auto_watch_dcim: false,
             watched_media_buckets: Vec::new(),
             worker_backfill: false,
+            low_memory_mode: None,
         }
     }
 }
@@ -1433,6 +1439,7 @@ pub fn save_settings(mut settings: AppSettings, app_handle: AppHandle) -> Result
         .lock()
         .unwrap()
         .set_capacity(cache_size);
+    crate::sync::hooks::on_settings_saved(&app_handle, &settings);
     crate::app::storage::apply_cache_limits(&settings);
 
     if previous_gpu_acceleration != Some(settings.ai_gpu_acceleration) {

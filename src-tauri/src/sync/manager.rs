@@ -1164,6 +1164,28 @@ impl SyncManager {
         }
     }
 
+    /// §4.3 / §4.4 editor smart-preview lookup with on-demand S3 fetch:
+    /// resolves a local `.pxy.dng` or downloads `.rrcloud/v1/previews/<cid>.pxy.dng`
+    /// for cloud stubs (and, when `prefer_for_resident` is set, also for
+    /// tracked resident RAW originals under Low-RAM mode or tight memory).
+    pub fn editor_proxy_handle(
+        &self,
+        path: &Path,
+        prefer_for_resident: bool,
+    ) -> Option<super::hooks::ProxyHandle> {
+        #[cfg(feature = "sync")]
+        {
+            self.configured()
+                .ok()
+                .and_then(|cfg| cfg.editor_proxy_handle(path, prefer_for_resident))
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            let _ = (path, prefer_for_resident);
+            None
+        }
+    }
+
     /// §4.3 importing-client generation entry point: build and durably store
     /// the smart preview + thumbs for the local original at `path` (callable by
     /// the P4 headless-worker backfill as well). A no-op when sync is off; a
@@ -1628,6 +1650,11 @@ pub fn start_in_setup(app: &tauri::AppHandle, manager: &Arc<SyncManager>) {
     // (§3.8) from its cycle / local-change / hydrate paths.
     *manager.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
     crate::sync::install_global_manager(manager.clone());
+    #[cfg(feature = "sync")]
+    {
+        let settings = crate::app::settings::load_settings(app.clone()).unwrap_or_default();
+        crate::sync::low_memory::apply_profile(app, &settings);
+    }
 }
 
 #[cfg(feature = "sync")]
@@ -1653,10 +1680,12 @@ mod imp {
     use rrcloud_core::semhash::{Blake3Hex, ContentId};
     use rrcloud_core::state::{ItemRecord, ItemState, StateError, SyncDb};
     use rrcloud_core::transfer::{
-        BackendProfile, CancelFlag, ExpectedDownload, ThumbFetch, TransferConfig, TransferError,
-        bucket_key_for, download_item, fetch_stub_thumbs, local_target_path, probe_backend,
-        pump_downloads, pump_stub_thumbs, pump_uploads, repair_stub_state_drift,
-        stored_backend_profile, stub_content_id, stub_thumb_path, stub_thumbs_present,
+        BackendProfile, CancelFlag, ExpectedDownload, PreviewFetch, ThumbFetch, TransferConfig,
+        TransferError, bucket_key_for, download_item, evict_preview_store, fetch_stub_preview,
+        fetch_stub_thumbs, local_target_path, probe_backend, pump_downloads, pump_stub_previews,
+        pump_stub_thumbs, pump_uploads, repair_stub_state_drift, stored_backend_profile,
+        stub_content_id, stub_preview_path, stub_preview_present, stub_thumb_path,
+        stub_thumbs_present,
     };
 
     use super::{
@@ -1682,6 +1711,10 @@ mod imp {
     /// full raw decode + demosaic, scheduled on the thumbnail worker priority
     /// tier in the architecture; the desktop cycle only nibbles the backlog.
     const PROXY_BACKFILL_PER_CYCLE: usize = 2;
+
+    /// Remote `.pxy.dng` smart previews prefetched per foreground cycle (§4.3).
+    const STUB_PREVIEWS_PER_CYCLE: usize = 4;
+    const STUB_PREVIEWS_PER_CYCLE_LOW_MEM: usize = 2;
 
     /// Write `bytes` to `path` via a sibling temp file + rename, so a crash
     /// mid-write never leaves a torn smart preview in the durable store.
@@ -2956,20 +2989,86 @@ mod imp {
         pub fn proxy_handle(&self, path: &Path) -> Option<super::super::hooks::ProxyHandle> {
             let rk = relkey(path, &self.sync_root).ok()?;
             let record = self.db.get_item(&rk).ok().flatten()?;
-            if record.deleted || record.state != ItemState::Stub {
+            if record.deleted || record.state != ItemState::Stub || record.kind != Kind::Original {
                 return None;
             }
-            let content_id = record.content_id?;
+            let content_id = stub_content_id(&record)?;
             let (w, h) = (record.w?, record.h?);
             if w == 0 || h == 0 {
                 return None;
             }
-            let dng_path = self.preview_store_dir().join(format!(
-                "{}{}",
-                content_id.as_str(),
-                rrcloud_core::proxy::PROXY_FILE_SUFFIX
-            ));
-            if !dng_path.is_file() {
+            let previews = self.preview_store_dir();
+            if !stub_preview_present(&previews, &content_id) {
+                return None;
+            }
+            let dng_path = stub_preview_path(&previews, &content_id);
+            let _ = rrcloud_core::mtime::set_mtime(&dng_path, std::time::SystemTime::now());
+            let orig_long = w.max(h);
+            let proxy_long_edge = orig_long.min(rrcloud_core::proxy::PROXY_LONG_EDGE);
+            Some(super::super::hooks::ProxyHandle {
+                dng_path,
+                orig_width: w,
+                orig_height: h,
+                proxy_long_edge,
+            })
+        }
+
+        /// §4.3 / §4.4 editor smart-preview lookup with on-demand remote
+        /// `.pxy.dng` download. Covers cloud placeholders (`Stub` /
+        /// `PendingDown` / `Downloading`) unconditionally and, when
+        /// `prefer_for_resident` is true (Low-RAM mode or an oversized RAW
+        /// whose full develop would exceed available RAM), also covers
+        /// resident `Hydrated`/`Synced` RAW originals.
+        pub fn editor_proxy_handle(
+            &self,
+            path: &Path,
+            prefer_for_resident: bool,
+        ) -> Option<super::super::hooks::ProxyHandle> {
+            let rk = relkey(path, &self.sync_root).ok()?;
+            let record = self.db.get_item(&rk).ok().flatten()?;
+            if record.deleted || record.kind != Kind::Original {
+                return None;
+            }
+            let eligible = Self::placeholder_state(record.state)
+                || (prefer_for_resident
+                    && matches!(record.state, ItemState::Hydrated | ItemState::Synced)
+                    && crate::decode::formats::is_raw_file(path));
+            if !eligible {
+                return None;
+            }
+            let content_id = stub_content_id(&record)?;
+            let (w, h) = (record.w?, record.h?);
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let previews = self.preview_store_dir();
+            let dng_path = stub_preview_path(&previews, &content_id);
+            if !stub_preview_present(&previews, &content_id) {
+                let mut s3_config = self.s3.config().clone();
+                s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
+                s3_config.request_timeout = Some(std::time::Duration::from_secs(60));
+                let bucket = self.bucket.clone();
+                let cid_dl = content_id.clone();
+                let previews_dl = previews.clone();
+                match run_blocking(async move {
+                    let s3 = S3Client::new(s3_config).map_err(se)?;
+                    fetch_stub_preview(&s3, &bucket, &previews_dl, &cid_dl)
+                        .await
+                        .map_err(se)
+                }) {
+                    Ok(PreviewFetch::Fetched | PreviewFetch::Present) => {
+                        self.enforce_preview_budget(Some(&content_id));
+                    }
+                    Ok(PreviewFetch::NotPublished | PreviewFetch::Throttled) => return None,
+                    Err(e) => {
+                        log::debug!("smart preview fetch {}: {e}", path.display());
+                        return None;
+                    }
+                }
+            } else {
+                let _ = rrcloud_core::mtime::set_mtime(&dng_path, std::time::SystemTime::now());
+            }
+            if !stub_preview_present(&previews, &content_id) {
                 return None;
             }
             let orig_long = w.max(h);
@@ -2980,6 +3079,37 @@ mod imp {
                 orig_height: h,
                 proxy_long_edge,
             })
+        }
+
+        /// Enforces `settings.preview_budget_gb` over `previews/*.pxy.dng` and
+        /// `thumbs/*_medium.jpg` (§3.5 / §4.3), protecting pinned items and
+        /// `extra_protected`.
+        pub fn enforce_preview_budget(&self, extra_protected: Option<&ContentId>) {
+            let budget_bytes =
+                (self.settings.preview_budget_gb as u64).saturating_mul(1024 * 1024 * 1024);
+            let mut protected = std::collections::HashSet::new();
+            if let Some(cid) = extra_protected {
+                protected.insert(cid.clone());
+            }
+            if let Ok(items) = self.db.iter_items() {
+                for (_, record) in items {
+                    if !record.deleted
+                        && record.pinned
+                        && record.kind == Kind::Original
+                        && let Some(cid) = stub_content_id(&record)
+                    {
+                        protected.insert(cid);
+                    }
+                }
+            }
+            if let Err(e) = evict_preview_store(
+                &self.preview_store_dir(),
+                &self.thumb_store_dir(),
+                budget_bytes,
+                &protected,
+            ) {
+                log::warn!("preview store eviction: {e}");
+            }
         }
 
         /// §4.3 importing-client generation: decode the local original at
@@ -4515,6 +4645,46 @@ mod imp {
                     }
                     Err(e) => log::warn!("stub thumbs: {e}"),
                 }
+            }
+
+            // §4.3 smart-preview recency prefetch + `preview_budget_gb` LRU:
+            // pull a small batch of recent/pinned `.pxy.dng` proxies so opening
+            // recent photos in the editor hits local disk immediately, while
+            // keeping `previews/` + `_medium.jpg` thumbs within budget.
+            if !cancel.is_cancelled() {
+                let now = now_unix();
+                let per_cycle = if crate::sync::low_memory::is_active() {
+                    STUB_PREVIEWS_PER_CYCLE_LOW_MEM
+                } else {
+                    STUB_PREVIEWS_PER_CYCLE
+                };
+                match pump_stub_previews(
+                    &self.db,
+                    self.s3.as_ref(),
+                    &self.bucket,
+                    &self.preview_store_dir(),
+                    self.settings.preview_prefetch_months,
+                    now,
+                    cancel,
+                    per_cycle,
+                )
+                .await
+                {
+                    Ok(summary) => {
+                        if !summary.fetched.is_empty() || summary.not_published > 0 {
+                            log::info!(
+                                "stub previews: prefetched {} proxy(s), {} not published yet",
+                                summary.fetched.len(),
+                                summary.not_published
+                            );
+                        }
+                        for (relkey, err) in &summary.failed {
+                            log::warn!("stub previews: {relkey}: {err}");
+                        }
+                    }
+                    Err(e) => log::warn!("stub previews: {e}"),
+                }
+                self.enforce_preview_budget(None);
             }
 
             if let Some(e) = first_error {

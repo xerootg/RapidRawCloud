@@ -173,6 +173,7 @@ pub fn merge_cloud_sync(local: &SyncSettings, cloud: &SyncSettings) -> SyncSetti
     let mut merged = cloud.clone();
     merged.auto_watch_dcim = local.auto_watch_dcim;
     merged.watched_media_buckets = local.watched_media_buckets.clone();
+    merged.low_memory_mode = local.low_memory_mode;
     merged
 }
 
@@ -535,6 +536,7 @@ mod tests {
             endpoint: "http://old.local".into(),
             auto_watch_dcim: true,
             watched_media_buckets: vec!["Camera".into(), "158ND750".into()],
+            low_memory_mode: Some(true),
             ..SyncSettings::default()
         };
 
@@ -547,6 +549,7 @@ mod tests {
             // choices) — they must not matter.
             auto_watch_dcim: false,
             watched_media_buckets: vec!["SomeoneElsesFolder".into()],
+            low_memory_mode: Some(false),
             ..SyncSettings::default()
         };
 
@@ -557,6 +560,7 @@ mod tests {
         // Device-local fields preserved verbatim:
         assert!(merged.auto_watch_dcim);
         assert_eq!(merged.watched_media_buckets, vec!["Camera", "158ND750"]);
+        assert_eq!(merged.low_memory_mode, Some(true));
     }
 
     #[test]

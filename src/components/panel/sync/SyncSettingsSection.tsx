@@ -26,6 +26,7 @@ const DEFAULT_SYNC: SyncSettings = {
   autoWatchDcim: false,
   watchedMediaBuckets: [],
   workerBackfill: false,
+  lowMemoryMode: null,
 };
 
 /**
@@ -155,9 +156,44 @@ export default function SyncSettingsSection() {
 
   const credsConfigured = status?.credentialsConfigured ?? false;
   const isAndroid = useIsAndroid();
+  const autoDetectedLabel = status?.lowMemoryAutoDetected
+    ? 'Auto (Active on this device)'
+    : 'Auto (Off on this device)';
+  const lowMemSelectValue = form.lowMemoryMode === true ? 'on' : form.lowMemoryMode === false ? 'off' : 'auto';
+
+  const onLowMemoryChange = async (raw: string) => {
+    const lowMemoryMode = raw === 'on' ? true : raw === 'off' ? false : null;
+    const next = { ...form, lowMemoryMode };
+    setForm(next);
+    if (appSettings) {
+      await handleSettingsChange({ ...appSettings, sync: next });
+    }
+    await refreshStatus();
+  };
 
   return (
     <div className="flex flex-col gap-6">
+      <section className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-text-primary font-medium">Low-memory / Chromebook mode</h3>
+          <select
+            aria-label="Low-memory / Chromebook mode"
+            value={lowMemSelectValue}
+            onChange={(e) => void onLowMemoryChange(e.target.value)}
+            className="px-2 py-1 rounded-md bg-bg-primary border border-border-color/40 text-text-primary text-sm"
+          >
+            <option value="auto">{autoDetectedLabel}</option>
+            <option value="on">On</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <p className="text-text-secondary text-sm">
+          Edits 2560 px smart previews instead of full RAWs, disables background neighbor preloading, caps
+          CPU/GPU/WebKit caches, and releases editor memory when returning to the library. Exports still render from
+          full originals.
+        </p>
+      </section>
+
       <section className="flex flex-col gap-3">
         <h3 className="text-text-primary font-medium">Pair with cloud</h3>
         <p className="text-text-secondary text-sm">

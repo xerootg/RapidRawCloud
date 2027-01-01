@@ -56,6 +56,10 @@ pub struct SyncStatusDto {
     pub device_id: Option<String>,
     /// The shared device registry (§2.10) for the settings device panel.
     pub peer_devices: Vec<PeerDevice>,
+    /// Whether the Low-RAM / Chromebook runtime profile is currently active.
+    pub low_memory_active: bool,
+    /// Whether hardware auto-detection recommends Low-RAM mode on this device.
+    pub low_memory_auto_detected: bool,
 }
 
 // ===== testable command cores (no Tauri types) ============================
@@ -85,6 +89,8 @@ pub fn status_core(manager: &SyncManager, credentials_configured: bool) -> SyncS
         credentials_configured,
         device_id: manager.device_id(),
         peer_devices: manager.peer_devices(),
+        low_memory_active: crate::sync::low_memory::is_active(),
+        low_memory_auto_detected: crate::sync::low_memory::auto_detected(),
     }
 }
 
@@ -421,12 +427,20 @@ pub async fn sync_retire_device(
 
 /// §3.7 editor-hold flush hint: the webview calls this at the three
 /// `debouncedSave` flush points so the editor-open path's queued sidecar is
-/// admitted promptly on image-switch / back-to-library. Advisory (the P1
-/// admission policy already quiesces every dirty item), so it is best-effort
-/// and never fails.
+/// admitted promptly on image-switch / back-to-library. When `leave_editor` is
+/// `Some(true)` (leaving the Editor back to the Library), Low-RAM mode also
+/// releases resident editor CPU/GPU buffers immediately.
 #[tauri::command]
-pub fn sync_flush_path(path: String, state: State<'_, AppState>) {
+pub fn sync_flush_path(
+    path: String,
+    leave_editor: Option<bool>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) {
     state.sync_manager.note_flush_hint(&PathBuf::from(path));
+    if leave_editor == Some(true) {
+        crate::sync::hooks::leave_editor(&app);
+    }
 }
 
 /// Kicks a wholeness reconcile (§3.5) — the settings "Verify library" action.

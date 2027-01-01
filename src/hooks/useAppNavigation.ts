@@ -8,6 +8,7 @@ import { canvasToolState, useEditorStore } from '../store/useEditorStore';
 import { useUIStore } from '../store/useUIStore';
 import { useProcessStore } from '../store/useProcessStore';
 import { useSettingsStore } from '../store/useSettingsStore';
+import { useSyncStore } from '../store/useSyncStore';
 import { confirmProjectLeave, enterLibrary, routeLibraryOpen } from '../store/videoIntegration';
 import { Invokes } from '../types/invokes';
 import { LibraryViewMode } from '../types/settings';
@@ -164,8 +165,17 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     });
 
     debouncedSave.flush();
-    // §3.7: hint the sync engine to admit the editor-held sidecar now.
-    if (selectedImage?.path) invoke(Invokes.SyncFlushPath, { path: selectedImage.path }).catch(() => {});
+    // §3.7: hint the sync engine to admit the editor-held sidecar now; under
+    // Low-RAM mode `leaveEditor` also drops resident CPU/GPU editor buffers.
+    const lowMemLeave =
+      useSyncStore.getState().status?.lowMemoryActive === true ||
+      useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
+    if (lowMemLeave) {
+      globalImageCache.clear();
+    }
+    if (selectedImage?.path) {
+      invoke(Invokes.SyncFlushPath, { path: selectedImage.path, leaveEditor: true }).catch(() => {});
+    }
     debouncedSetHistory.flush();
 
     const lastActivePath = projectPath ?? selectedImage?.path ?? null;
@@ -435,7 +445,15 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         if (!preserveEditor && !projectPath && selectedImage) {
           debouncedSave.flush();
           // §3.7: flush hint before tearing down the editor for this image.
-          if (selectedImage.path) invoke(Invokes.SyncFlushPath, { path: selectedImage.path }).catch(() => {});
+          const lowMemLeave =
+            useSyncStore.getState().status?.lowMemoryActive === true ||
+            useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
+          if (lowMemLeave) {
+            globalImageCache.clear();
+          }
+          if (selectedImage.path) {
+            invoke(Invokes.SyncFlushPath, { path: selectedImage.path, leaveEditor: true }).catch(() => {});
+          }
           stashHistory();
           setEditor({ selectedImage: null, finalPreviewUrl: null, uncroppedAdjustedPreviewUrl: null, histogram: null });
           setEditor({ adjustments: INITIAL_ADJUSTMENTS });

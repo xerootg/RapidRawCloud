@@ -543,10 +543,13 @@ fn generate_thumbnail_data_with_metadata(
             let mut cache = state.thumbnail_source_cache.lock().unwrap();
             cache.remove(path_str);
             let bytes = |entry: &ThumbnailSource| entry.image.as_bytes().len();
+            let (max_entries, max_bytes) = crate::sync::hooks::thumbnail_source_cache_limits((
+                THUMBNAIL_SOURCE_CACHE_ENTRIES,
+                THUMBNAIL_SOURCE_CACHE_BYTES,
+            ));
             let mut total: usize = cache.values().map(|entry| bytes(entry)).sum();
             while !cache.is_empty()
-                && (cache.len() >= THUMBNAIL_SOURCE_CACHE_ENTRIES
-                    || total + bytes(&base) > THUMBNAIL_SOURCE_CACHE_BYTES)
+                && (cache.len() >= max_entries || total + bytes(&base) > max_bytes)
             {
                 let key = cache.keys().next().cloned().unwrap();
                 total -= cache.remove(&key).map_or(0, |entry| bytes(&entry));
@@ -942,7 +945,9 @@ pub fn start_thumbnail_workers(app_handle: tauri::AppHandle) {
     let state = app_handle.state::<AppState>();
     let manager = state.thumbnail_manager.clone();
     let settings = load_settings(app_handle.clone()).unwrap_or_default();
-    let thread_count = settings.thumbnail_worker_threads.unwrap_or(4).clamp(1, 16);
+    let thread_count = crate::sync::hooks::effective_thumbnail_threads(
+        settings.thumbnail_worker_threads.unwrap_or(4).clamp(1, 16) as usize,
+    );
 
     for worker in 0..thread_count {
         let app_clone = app_handle.clone();

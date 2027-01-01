@@ -534,7 +534,9 @@ impl DecodedImageCache {
             .fold((0, 0), |(count, bytes), e| {
                 (count + 1, bytes + e.image.byte_size())
             });
-        kept_count < self.capacity() && kept_bytes + estimate <= *DECODED_CACHE_BUDGET_BYTES
+        kept_count < self.capacity()
+            && kept_bytes + estimate
+                <= crate::sync::hooks::decoded_cache_budget_bytes(*DECODED_CACHE_BUDGET_BYTES)
     }
 
     pub fn clear(&mut self) {
@@ -578,7 +580,7 @@ impl DecodedImageCache {
             .iter()
             .map(|e| e.image.byte_size())
             .sum::<usize>()
-            > *DECODED_CACHE_BUDGET_BYTES
+            > crate::sync::hooks::decoded_cache_budget_bytes(*DECODED_CACHE_BUDGET_BYTES)
             && let Some(pos) = self.oldest_evictable()
         {
             self.items.remove(pos);
