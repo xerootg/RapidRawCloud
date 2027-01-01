@@ -93,13 +93,21 @@ impl Drop for BackgroundCycleGuard {
     fn drop(&mut self) {
         // Release CYCLE_LOCK before waking waiting foreground threads so a
         // woken foreground cycle can immediately acquire both state.redb and
-        // CYCLE_LOCK without a transient race.
+        // CYCLE_LOCK without a transient race. Only clear BG_CYCLE_STATE if it
+        // still points to THIS guard (a successor background cycle may have
+        // acquired CYCLE_LOCK and installed itself in the brief window after
+        // `self.cycle.take()`).
         self.cycle.take();
         let mut slot = BG_CYCLE_STATE
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *slot = None;
+        if slot
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(&a.preempted, &self.preempted))
+        {
+            *slot = None;
+        }
         BG_COMPLETED_GEN.fetch_add(1, Ordering::SeqCst);
         BG_CYCLE_STATE.1.notify_all();
     }
@@ -182,10 +190,14 @@ pub fn preempt_and_wait_background_cycle(timeout: Duration) -> bool {
     let Some(active) = slot.as_ref() else {
         return false;
     };
+    let target = Arc::clone(&active.preempted);
     active.preempted.store(true, Ordering::SeqCst);
     active.cancel.cancel();
     let deadline = Instant::now() + timeout;
-    while slot.is_some() {
+    while slot
+        .as_ref()
+        .is_some_and(|a| Arc::ptr_eq(&a.preempted, &target))
+    {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return false;
         };
@@ -197,7 +209,11 @@ pub fn preempt_and_wait_background_cycle(timeout: Duration) -> bool {
             .wait_timeout(slot, remaining)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         slot = guard;
-        if wait_res.timed_out() && slot.is_some() {
+        if wait_res.timed_out()
+            && slot
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(&a.preempted, &target))
+        {
             return false;
         }
     }

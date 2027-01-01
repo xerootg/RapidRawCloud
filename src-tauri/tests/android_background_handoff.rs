@@ -457,6 +457,17 @@ async fn release_for_background_cancels_spawned_foreground_cycle_and_stays_parke
         .expect("reacquire_after_foreground after worker finishes");
     assert!(mgr.status().configured);
 
+    // Ensure the spawned foreground cycle thread has fully released CYCLE_LOCK
+    // before releasing `CYCLE_TEST_LOCK`.
+    let lock_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rrcloud_core::cycle::try_lock_cycle().is_none() {
+        assert!(
+            std::time::Instant::now() < lock_deadline,
+            "spawned foreground cycle should release CYCLE_LOCK promptly"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&state);
 }
