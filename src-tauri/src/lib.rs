@@ -347,6 +347,7 @@ pub fn run() {
                 let cache_size = settings.image_cache_size.unwrap_or(5) as usize;
                 state.decoded_image_cache.lock().unwrap().set_capacity(cache_size);
             }
+            crate::sync::hooks::on_settings_saved(&app_handle, &settings);
             crate::app::storage::apply_cache_limits(&settings);
 
             let backend =

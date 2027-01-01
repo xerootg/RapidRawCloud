@@ -1682,10 +1682,10 @@ mod imp {
     use rrcloud_core::transfer::{
         BackendProfile, CancelFlag, ExpectedDownload, PreviewFetch, ThumbFetch, TransferConfig,
         TransferError, bucket_key_for, download_item, evict_preview_store, fetch_stub_preview,
-        fetch_stub_thumbs, local_target_path, probe_backend, pump_downloads, pump_stub_previews,
-        pump_stub_thumbs, pump_uploads, repair_stub_state_drift, stored_backend_profile,
-        stub_content_id, stub_preview_path, stub_preview_present, stub_thumb_path,
-        stub_thumbs_present,
+        fetch_stub_small_thumb, fetch_stub_thumbs, local_target_path, preview_store_usage_bytes,
+        probe_backend, pump_downloads, pump_stub_previews_budgeted, pump_stub_thumbs_budgeted,
+        pump_uploads, repair_stub_state_drift, stored_backend_profile, stub_content_id,
+        stub_preview_path, stub_preview_present, stub_small_thumb_present, stub_thumb_path,
     };
 
     use super::{
@@ -1716,12 +1716,45 @@ mod imp {
     const STUB_PREVIEWS_PER_CYCLE: usize = 4;
     const STUB_PREVIEWS_PER_CYCLE_LOW_MEM: usize = 2;
 
-    /// Write `bytes` to `path` via a sibling temp file + rename, so a crash
-    /// mid-write never leaves a torn smart preview in the durable store.
+    /// Write `bytes` to `path` via an exclusively created sibling temp file +
+    /// rename, so concurrent writers never collide on a shared temp path and a
+    /// crash mid-write never leaves a torn smart preview in the durable store.
     fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::write(&tmp, bytes).map_err(se)?;
-        std::fs::rename(&tmp, path).map_err(se)?;
+        use std::io::Write;
+        use std::sync::atomic::AtomicU64;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "out".to_owned());
+        let pid = std::process::id();
+
+        let (tmp, mut file) = loop {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".rr.tmp-{name}-{pid}-{seq}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(se(e)),
+            }
+        };
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(se(e));
+        }
+        drop(file);
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(se(e));
+        }
         Ok(())
     }
 
@@ -2981,6 +3014,39 @@ mod imp {
                 .join("previews")
         }
 
+        /// Resolves `(w, h)` for `record` from either the item record itself or
+        /// `SyncDb::get_preview_dims(&content_id)` (persisting any reconciled
+        /// dimensions back onto the item record).
+        fn resolve_record_dims(
+            &self,
+            rk: &RelKey,
+            record: &ItemRecord,
+            content_id: &ContentId,
+        ) -> Option<(u32, u32)> {
+            if let (Some(w), Some(h)) = (record.w, record.h)
+                && w > 0
+                && h > 0
+            {
+                return Some((w, h));
+            }
+            let (w, h) = self.db.get_preview_dims(content_id).ok().flatten()?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let _ = self.db.update_item(rk, record.state, |r| {
+                if r.w.is_none() {
+                    r.w = Some(w);
+                }
+                if r.h.is_none() {
+                    r.h = Some(h);
+                }
+                if r.content_id.is_none() {
+                    r.content_id = Some(content_id.clone());
+                }
+            });
+            Some((w, h))
+        }
+
         /// §4.4 proxy edit-mode lookup: `Some(ProxyHandle)` when `path` is a
         /// `Stub` original whose content id is known, whose durable
         /// `previews/<content_id>.pxy.dng` is present locally, and which
@@ -2993,10 +3059,7 @@ mod imp {
                 return None;
             }
             let content_id = stub_content_id(&record)?;
-            let (w, h) = (record.w?, record.h?);
-            if w == 0 || h == 0 {
-                return None;
-            }
+            let (w, h) = self.resolve_record_dims(&rk, &record, &content_id)?;
             let previews = self.preview_store_dir();
             if !stub_preview_present(&previews, &content_id) {
                 return None;
@@ -3037,10 +3100,7 @@ mod imp {
                 return None;
             }
             let content_id = stub_content_id(&record)?;
-            let (w, h) = (record.w?, record.h?);
-            if w == 0 || h == 0 {
-                return None;
-            }
+            let (w, h) = self.resolve_record_dims(&rk, &record, &content_id)?;
             let previews = self.preview_store_dir();
             let dng_path = stub_preview_path(&previews, &content_id);
             if !stub_preview_present(&previews, &content_id) {
@@ -3081,12 +3141,22 @@ mod imp {
             })
         }
 
-        /// Enforces `settings.preview_budget_gb` over `previews/*.pxy.dng` and
-        /// `thumbs/*_medium.jpg` (§3.5 / §4.3), protecting pinned items and
-        /// `extra_protected`.
+        fn preview_budget_bytes(&self) -> u64 {
+            (self.settings.preview_budget_gb as u64).saturating_mul(1024 * 1024 * 1024)
+        }
+
+        /// Enforces `settings.preview_budget_gb` over `previews/*.pxy.dng`,
+        /// `previews/*_medium.jpg`, and `thumbs/*_medium.jpg` (§3.5 / §4.3),
+        /// protecting pinned items and `extra_protected`.
         pub fn enforce_preview_budget(&self, extra_protected: Option<&ContentId>) {
-            let budget_bytes =
-                (self.settings.preview_budget_gb as u64).saturating_mul(1024 * 1024 * 1024);
+            let budget_bytes = self.preview_budget_bytes();
+            let previews_dir = self.preview_store_dir();
+            let thumbs_dir = self.thumb_store_dir();
+            if preview_store_usage_bytes(&previews_dir, &thumbs_dir)
+                .is_ok_and(|used| used <= budget_bytes)
+            {
+                return;
+            }
             let mut protected = std::collections::HashSet::new();
             if let Some(cid) = extra_protected {
                 protected.insert(cid.clone());
@@ -3102,12 +3172,9 @@ mod imp {
                     }
                 }
             }
-            if let Err(e) = evict_preview_store(
-                &self.preview_store_dir(),
-                &self.thumb_store_dir(),
-                budget_bytes,
-                &protected,
-            ) {
+            if let Err(e) =
+                evict_preview_store(&previews_dir, &thumbs_dir, budget_bytes, &protected)
+            {
                 log::warn!("preview store eviction: {e}");
             }
         }
@@ -3910,56 +3977,94 @@ mod imp {
             stub_content_id(&record)
         }
 
-        /// Links the durable `_small`/`_medium` thumbs of the stub at
-        /// `image_path` into the webview cache (§3.5), when both are present
-        /// in the store. `Some((small, medium))` cache paths, `None` when the
-        /// path is not a stub or its thumbs have not been fetched yet.
+        /// Links the durable `_small` (and, when resident, `_medium`) thumbs of
+        /// the stub at `image_path` into the webview cache (§3.5). Small grid
+        /// thumbnails seed independently of `_medium.jpg` so a full or zero
+        /// `preview_budget_gb` never blanks grid tiles or triggers repeated
+        /// medium-thumbnail downloads.
         pub fn link_stub_thumbs_into_cache(
             &self,
             image_path: &Path,
             cache_thumbnails_dir: &Path,
         ) -> Option<(PathBuf, PathBuf)> {
             let cid = self.stub_content_id_for(image_path)?;
-            let store = self.thumb_store_dir();
-            if !stub_thumbs_present(&store, &cid) {
-                return None;
-            }
-            let mut linked = Vec::with_capacity(2);
-            for (size, variant) in [
-                (ThumbSize::Small, ThumbVariant::Small),
-                (ThumbSize::Medium, ThumbVariant::Medium),
-            ] {
-                let durable = stub_thumb_path(&store, &cid, size);
-                match self.link_thumb_into_cache(
-                    &durable,
+            let thumbs = self.thumb_store_dir();
+            let previews = self.preview_store_dir();
+            let durable_small = [
+                stub_thumb_path(&thumbs, &cid, ThumbSize::Small),
+                stub_thumb_path(&previews, &cid, ThumbSize::Small),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())?;
+
+            let small_linked = match self.link_thumb_into_cache(
+                &durable_small,
+                image_path,
+                ThumbVariant::Small.suffix(),
+                cache_thumbnails_dir,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("stub thumbs: link {}: {e}", durable_small.display());
+                    return None;
+                }
+            };
+
+            let durable_medium = [
+                stub_thumb_path(&thumbs, &cid, ThumbSize::Medium),
+                stub_thumb_path(&previews, &cid, ThumbSize::Medium),
+            ]
+            .into_iter()
+            .find(|p| p.is_file());
+
+            let medium_linked = match durable_medium {
+                Some(med) => match self.link_thumb_into_cache(
+                    &med,
                     image_path,
-                    variant.suffix(),
+                    ThumbVariant::Medium.suffix(),
                     cache_thumbnails_dir,
                 ) {
-                    Ok(p) => linked.push(p),
+                    Ok(p) => p,
                     Err(e) => {
-                        log::warn!("stub thumbs: link {}: {e}", durable.display());
-                        return None;
+                        log::warn!("stub thumbs: link {}: {e}", med.display());
+                        small_linked.clone()
                     }
-                }
-            }
-            let medium = linked.pop()?;
-            let small = linked.pop()?;
-            Some((small, medium))
+                },
+                None => small_linked.clone(),
+            };
+
+            Some((small_linked, medium_linked))
         }
 
         /// Fetches the bucket thumbs for the stub at `image_path` into the
         /// durable store right now (§3.5 on-demand path, called from the
-        /// thumbnail worker threads for stubs on screen). Synchronous: runs
-        /// the two GETs on a dedicated-thread runtime with its own S3 client,
-        /// for the same pooled-connection reason `hydrate` documents.
+        /// thumbnail worker threads for stubs on screen). When the preview
+        /// budget is full and the stub is unpinned, fetches only `_small.jpg`
+        /// so grid scrolling never re-downloads evicted `_medium.jpg` files.
         pub fn fetch_stub_thumbs_blocking(
             &self,
             image_path: &Path,
         ) -> Result<ThumbFetch, SyncError> {
-            let Some(cid) = self.stub_content_id_for(image_path) else {
+            let rk = relkey(image_path, &self.sync_root).map_err(se)?;
+            let Some(record) = self.db.get_item(&rk).map_err(se)? else {
+                return Err(se("fetch_stub_thumbs: not a tracked stub"));
+            };
+            if record.deleted || record.state != ItemState::Stub || record.kind != Kind::Original {
+                return Err(se("fetch_stub_thumbs: not a stub original"));
+            }
+            let Some(cid) = stub_content_id(&record) else {
                 return Err(se("fetch_stub_thumbs: not a stub with a known content id"));
             };
+            let store = self.thumb_store_dir();
+            let previews = self.preview_store_dir();
+            let budget_bytes = self.preview_budget_bytes();
+            let allow_medium = record.pinned
+                || preview_store_usage_bytes(&previews, &store)
+                    .map(|used| used < budget_bytes)
+                    .unwrap_or(true);
+            if !allow_medium && stub_small_thumb_present(&store, &cid) {
+                return Ok(ThumbFetch::Present);
+            }
             // Bounded, unlike the cycle client: this runs on a thumbnail
             // worker thread while the grid is on screen, and an unreachable
             // endpoint must cost a visible tile seconds, not a hung worker.
@@ -3967,12 +4072,17 @@ mod imp {
             s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
             s3_config.request_timeout = Some(std::time::Duration::from_secs(30));
             let bucket = self.bucket.clone();
-            let store = self.thumb_store_dir();
             run_blocking(async move {
                 let s3 = S3Client::new(s3_config).map_err(se)?;
-                fetch_stub_thumbs(&s3, &bucket, &store, &cid)
-                    .await
-                    .map_err(se)
+                if allow_medium {
+                    fetch_stub_thumbs(&s3, &bucket, &store, &cid)
+                        .await
+                        .map_err(se)
+                } else {
+                    fetch_stub_small_thumb(&s3, &bucket, &store, &cid)
+                        .await
+                        .map_err(se)
+                }
             })
         }
 
@@ -3988,9 +4098,26 @@ mod imp {
             {
                 return Some(bytes);
             }
-            use rrcloud_core::transfer::ThumbFetch;
-            match self.fetch_stub_thumbs_blocking(image_path) {
+            let preview_med = stub_thumb_path(&self.preview_store_dir(), &cid, ThumbSize::Medium);
+            if let Ok(bytes) = std::fs::read(&preview_med)
+                && !bytes.is_empty()
+            {
+                return Some(bytes);
+            }
+            let mut s3_config = self.s3.config().clone();
+            s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
+            s3_config.request_timeout = Some(std::time::Duration::from_secs(30));
+            let bucket = self.bucket.clone();
+            let store_dl = store.clone();
+            let cid_dl = cid.clone();
+            match run_blocking(async move {
+                let s3 = S3Client::new(s3_config).map_err(se)?;
+                fetch_stub_thumbs(&s3, &bucket, &store_dl, &cid_dl)
+                    .await
+                    .map_err(se)
+            }) {
                 Ok(ThumbFetch::Fetched | ThumbFetch::Present) => {
+                    self.enforce_preview_budget(Some(&cid));
                     std::fs::read(&medium).ok().filter(|b| !b.is_empty())
                 }
                 Ok(ThumbFetch::NotPublished | ThumbFetch::Throttled) => None,
@@ -4612,12 +4739,17 @@ mod imp {
             // cloud badge) without being opened. Best-effort: a failure here
             // never fails the cycle — the next one retries, and the thumbnail
             // generator fetches on demand for whatever is on screen.
+            let previews_dir = self.preview_store_dir();
+            let thumbs_dir = self.thumb_store_dir();
+            let budget_bytes = self.preview_budget_bytes();
+
             if !cancel.is_cancelled() {
-                match pump_stub_thumbs(
+                match pump_stub_thumbs_budgeted(
                     &self.db,
                     self.s3.as_ref(),
                     &self.bucket,
-                    &self.thumb_store_dir(),
+                    &thumbs_dir,
+                    Some((&previews_dir, budget_bytes)),
                     cancel,
                     STUB_THUMBS_PER_CYCLE,
                 )
@@ -4658,11 +4790,12 @@ mod imp {
                 } else {
                     STUB_PREVIEWS_PER_CYCLE
                 };
-                match pump_stub_previews(
+                match pump_stub_previews_budgeted(
                     &self.db,
                     self.s3.as_ref(),
                     &self.bucket,
-                    &self.preview_store_dir(),
+                    &previews_dir,
+                    Some((&thumbs_dir, budget_bytes)),
                     self.settings.preview_prefetch_months,
                     now,
                     cancel,

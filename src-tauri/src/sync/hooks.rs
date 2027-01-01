@@ -293,8 +293,67 @@ pub async fn editor_proxy_handle(path: &Path) -> Option<ProxyHandle> {
     }
 }
 
-/// Re-applies the Low-RAM runtime profile after `AppSettings` is saved. No-op
-/// when `sync` is off.
+/// Admits a new `load_image` call and returns its generation token, rejecting
+/// stale or already-closed editor session IDs before touching shared caches.
+pub fn begin_editor_load(
+    state: &crate::app::state::AppState,
+    session_id: Option<u64>,
+) -> Result<usize, String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::begin_editor_load(state, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        Ok(state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+}
+
+/// Publishes `loaded` into `state.original_image` under the editor session
+/// lock so an unawaited Low-RAM `leave_editor` and an in-flight `load_image`
+/// cannot race.
+pub fn publish_loaded_image(
+    state: &crate::app::state::AppState,
+    session_id: Option<u64>,
+    my_generation: usize,
+    loaded: crate::app::state::LoadedImage,
+) -> Result<(), String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::publish_loaded_image(state, session_id, my_generation, loaded)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+            return Err("Load cancelled".to_string());
+        }
+        *state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(loaded);
+        Ok(())
+    }
+}
+
+/// Removes an unusable cached `.pxy.dng` file so a failed proxy read/decode is
+/// treated as a cache miss and falls back to the original load path.
+pub fn invalidate_proxy_handle(handle: &ProxyHandle) {
+    #[cfg(feature = "sync")]
+    {
+        let _ = std::fs::remove_file(&handle.dng_path);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = handle;
+    }
+}
+
+/// Re-applies the Low-RAM runtime profile after `AppSettings` is saved (and at
+/// startup before background workers spawn). No-op when `sync` is off.
 pub fn on_settings_saved(app: &tauri::AppHandle, settings: &crate::app::settings::AppSettings) {
     #[cfg(feature = "sync")]
     {
@@ -307,15 +366,16 @@ pub fn on_settings_saved(app: &tauri::AppHandle, settings: &crate::app::settings
 }
 
 /// Releases resident editor CPU/GPU buffers when leaving the editor for the
-/// library under Low-RAM mode. No-op otherwise and when `sync` is off.
-pub fn leave_editor(app: &tauri::AppHandle) {
+/// library under Low-RAM mode, guarded by `editor_session_id`. No-op otherwise
+/// and when `sync` is off.
+pub fn leave_editor(app: &tauri::AppHandle, editor_session_id: Option<u64>) {
     #[cfg(feature = "sync")]
     {
-        crate::sync::low_memory::release_editor_memory(app);
+        crate::sync::low_memory::release_editor_memory(app, editor_session_id);
     }
     #[cfg(not(feature = "sync"))]
     {
-        let _ = app;
+        let _ = (app, editor_session_id);
     }
 }
 
@@ -355,6 +415,21 @@ pub fn effective_thumbnail_threads(configured: usize) -> usize {
     #[cfg(not(feature = "sync"))]
     {
         configured
+    }
+}
+
+/// Whether thumbnail worker `worker_index` (`0..configured`) is active under
+/// the current memory profile (`worker 0` is always active; extra workers park
+/// on the queue condvar while Low-RAM mode is active and wake when toggled off).
+pub fn thumbnail_worker_enabled(worker_index: usize, configured: usize) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::thumbnail_worker_enabled(worker_index, configured)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (worker_index, configured);
+        true
     }
 }
 

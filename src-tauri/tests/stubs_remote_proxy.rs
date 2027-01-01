@@ -31,7 +31,7 @@ use common::garage;
 use rapidraw_lib::rrcloud_core::as_shot::AsShotExposure;
 use rapidraw_lib::rrcloud_core::clock::{DeviceId, VersionVector};
 use rapidraw_lib::rrcloud_core::journal::{JOURNAL_VERSION, JournalEntry, Kind, Op};
-use rapidraw_lib::rrcloud_core::keys::{RelKey, library_key, preview_key};
+use rapidraw_lib::rrcloud_core::keys::{RelKey, ThumbSize, library_key, preview_key, thumb_key};
 use rapidraw_lib::rrcloud_core::proxy::synthetic_proxy_dng;
 use rapidraw_lib::rrcloud_core::publisher::{
     DeviceProfile, enqueue_entry, publish_pending, put_device_entry,
@@ -109,6 +109,22 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
     )
     .await
     .expect("put remote proxy");
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid, ThumbSize::Small),
+        Bytes::from_static(b"small-thumb-bytes"),
+        &opts,
+    )
+    .await
+    .expect("put small thumb");
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid, ThumbSize::Medium),
+        Bytes::from_static(b"medium-thumb-bytes"),
+        &opts,
+    )
+    .await
+    .expect("put medium thumb");
 
     let mut vv = VersionVector::new();
     vv.bump(&peer_id);
@@ -179,7 +195,8 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
             bucket: bucket.clone(),
             region: garage.region().to_string(),
             force_path_style: true,
-            preview_prefetch_months: 0,
+            preview_budget_gb: 0,
+            preview_prefetch_months: 12,
             low_memory_mode: Some(false),
             ..SyncSettings::default()
         },
@@ -207,8 +224,41 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
     );
     assert!(
         sync::hooks::proxy_handle(&local_nef).is_none(),
-        "no local proxy was prefetched when preview_prefetch_months = 0"
+        "no unpinned proxy is prefetched in the background when preview_budget_gb = 0"
     );
+    let thumb_cache = tempfile::tempdir().expect("thumb cache");
+    let (small_cached, medium_fallback) = mgr
+        .stub_thumbnails(&local_nef, thumb_cache.path())
+        .expect("small grid thumbnail still seeds even at preview_budget_gb = 0");
+    assert_eq!(small_cached, medium_fallback);
+    assert_eq!(
+        std::fs::read(&small_cached).expect("read seeded small thumb"),
+        b"small-thumb-bytes"
+    );
+
+    // Raise preview budget for on-demand open so the downloaded proxy stays cached.
+    mgr.release_for_background()
+        .expect("release redb lock before reconfiguring");
+    mgr.configure(
+        SyncSettings {
+            enabled: true,
+            endpoint: garage.endpoint(),
+            bucket: bucket.clone(),
+            region: garage.region().to_string(),
+            force_path_style: true,
+            preview_budget_gb: 1,
+            preview_prefetch_months: 0,
+            low_memory_mode: Some(false),
+            ..SyncSettings::default()
+        },
+        Credentials {
+            access_key: garage.access_key_id.clone(),
+            secret_key: garage.secret_access_key.clone(),
+        },
+        client_root.path().to_path_buf(),
+        client_state.path().to_path_buf(),
+    )
+    .expect("reconfigure client budget");
 
     // 1. Editor open fetches `.pxy.dng` on demand without hydrating the 0-byte stub!
     let handle = sync::hooks::editor_proxy_handle(&local_nef)
@@ -246,5 +296,9 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
     assert_eq!(low_mem_handle.orig_width, 8256);
     assert_eq!(low_mem_handle.orig_height, 5504);
     assert_eq!(low_mem_handle.proxy_long_edge, 2560);
+
+    // Invalidating an unusable cached proxy removes the file cleanly.
+    sync::hooks::invalidate_proxy_handle(&low_mem_handle);
+    assert!(!low_mem_handle.dng_path.exists());
     sync::low_memory::set_active(false);
 }

@@ -103,10 +103,10 @@ fn process_preview_job(
     let new_transform_hash = calculate_transform_hash(&adjustments_clone);
     let live_quality = settings.live_preview_quality.as_deref().unwrap_or("high");
 
-    let default_preview_dim = crate::sync::hooks::effective_preview_resolution(
-        settings.editor_preview_resolution.unwrap_or(1920),
+    let default_preview_dim = settings.editor_preview_resolution.unwrap_or(1920);
+    let preview_dim = crate::sync::hooks::effective_preview_resolution(
+        target_resolution.unwrap_or(default_preview_dim),
     );
-    let preview_dim = target_resolution.unwrap_or(default_preview_dim);
 
     let has_roi = roi.is_some();
     let (interactive_divisor, interactive_quality) = match live_quality {

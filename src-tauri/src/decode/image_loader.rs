@@ -1242,6 +1242,7 @@ fn file_has_gain_map(source_path: &Path) -> bool {
 #[tauri::command]
 pub async fn load_image(
     path: String,
+    session_id: Option<u64>,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<LoadImageResult, String> {
@@ -1249,8 +1250,8 @@ pub async fn load_image(
     let source_path_str = source_path.to_string_lossy().to_string();
     let _preload_guard = state.image_preloader.begin_load(&source_path_str);
 
+    let my_generation = crate::sync::hooks::begin_editor_load(&state, session_id)?;
     state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
-    let my_generation = state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let cancel_token = Some((state.load_image_generation.clone(), my_generation));
 
     {
@@ -1284,17 +1285,39 @@ pub async fn load_image(
     // tight memory, also for tracked resident RAW originals — decode the proxy
     // instead of the full RAW while reporting the ORIGINAL (journal) dims.
     // Always `None` when `sync` is off.
-    if let Some(handle) = crate::sync::hooks::editor_proxy_handle(&source_path).await {
-        drop(_preload_guard);
-        return crate::sync::proxy_load::load_image_from_proxy(
-            path,
-            handle,
-            metadata,
+    let proxy_candidate = crate::sync::hooks::editor_proxy_handle(&source_path).await;
+    if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+        return Err("Load cancelled".to_string());
+    }
+    if let Some(handle) = proxy_candidate {
+        match crate::sync::proxy_load::load_image_from_proxy(
+            path.clone(),
+            handle.clone(),
+            metadata.clone(),
             settings.clone(),
-            state,
+            &state,
+            session_id,
             my_generation,
         )
-        .await;
+        .await
+        {
+            Ok(result) => {
+                drop(_preload_guard);
+                return Ok(result);
+            }
+            Err(err) if err == "Load cancelled" => return Err(err),
+            Err(err) => {
+                log::warn!(
+                    "Smart preview read/decode failed for '{}' ({}); invalidating cached proxy and loading original",
+                    source_path_str,
+                    err
+                );
+                crate::sync::hooks::invalidate_proxy_handle(&handle);
+            }
+        }
+        if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+            return Err("Load cancelled".to_string());
+        }
     }
 
     // A 0-byte file under a configured sync is a placeholder whatever the
@@ -1343,16 +1366,21 @@ pub async fn load_image(
         );
     }
 
-    *state.original_image.lock().unwrap() = Some(LoadedImage {
-        path: path.clone(),
-        image: pristine_arc,
-        is_raw,
-        as_shot,
-        has_gain_map: !is_raw && file_has_gain_map(&source_path),
-        source_time: None,
-        footage: false,
-        lens_source: None,
-    });
+    crate::sync::hooks::publish_loaded_image(
+        &state,
+        session_id,
+        my_generation,
+        LoadedImage {
+            path: path.clone(),
+            image: pristine_arc,
+            is_raw,
+            as_shot,
+            has_gain_map: !is_raw && file_has_gain_map(&source_path),
+            source_time: None,
+            footage: false,
+            lens_source: None,
+        },
+    )?;
 
     crate::ai::jobs::prioritize(&app_handle, &path);
 

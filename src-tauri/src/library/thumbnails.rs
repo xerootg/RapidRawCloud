@@ -547,14 +547,17 @@ fn generate_thumbnail_data_with_metadata(
                 THUMBNAIL_SOURCE_CACHE_ENTRIES,
                 THUMBNAIL_SOURCE_CACHE_BYTES,
             ));
-            let mut total: usize = cache.values().map(|entry| bytes(entry)).sum();
-            while !cache.is_empty()
-                && (cache.len() >= max_entries || total + bytes(&base) > max_bytes)
-            {
-                let key = cache.keys().next().cloned().unwrap();
-                total -= cache.remove(&key).map_or(0, |entry| bytes(&entry));
+            let base_bytes = bytes(&base);
+            if max_entries > 0 && base_bytes <= max_bytes {
+                let mut total: usize = cache.values().map(|entry| bytes(entry)).sum();
+                while !cache.is_empty()
+                    && (cache.len() >= max_entries || total + base_bytes > max_bytes)
+                {
+                    let key = cache.keys().next().cloned().unwrap();
+                    total -= cache.remove(&key).map_or(0, |entry| bytes(&entry));
+                }
+                cache.insert(path_str.to_string(), Arc::clone(&base));
             }
-            cache.insert(path_str.to_string(), Arc::clone(&base));
             base
         };
 
@@ -945,9 +948,7 @@ pub fn start_thumbnail_workers(app_handle: tauri::AppHandle) {
     let state = app_handle.state::<AppState>();
     let manager = state.thumbnail_manager.clone();
     let settings = load_settings(app_handle.clone()).unwrap_or_default();
-    let thread_count = crate::sync::hooks::effective_thumbnail_threads(
-        settings.thumbnail_worker_threads.unwrap_or(4).clamp(1, 16) as usize,
-    );
+    let thread_count = settings.thumbnail_worker_threads.unwrap_or(4).clamp(1, 16) as usize;
 
     for worker in 0..thread_count {
         let app_clone = app_handle.clone();
@@ -957,7 +958,9 @@ pub fn start_thumbnail_workers(app_handle: tauri::AppHandle) {
             loop {
                 let path_to_process: String = {
                     let mut queue = manager_clone.queue.lock().unwrap();
-                    while queue.is_empty() {
+                    while queue.is_empty()
+                        || !crate::sync::hooks::thumbnail_worker_enabled(worker, thread_count)
+                    {
                         queue = manager_clone.cvar.wait(queue).unwrap();
                     }
                     let path = queue.pop_back().unwrap();

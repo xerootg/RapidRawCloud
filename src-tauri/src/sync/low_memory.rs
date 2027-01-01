@@ -29,8 +29,8 @@
 
 #![cfg(feature = "sync")]
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use tauri::Manager;
 
@@ -38,7 +38,7 @@ use crate::adjustments::lut_processing::{
     LUT_CACHE_BUDGET_BYTES, LutCache, SWATCH_LUT_CACHE_BUDGET_BYTES,
 };
 use crate::app::settings::AppSettings;
-use crate::app::state::AppState;
+use crate::app::state::{AppState, LoadedImage};
 
 /// Auto-enable Low-RAM mode on any system with `<= 6 GiB` total RAM (covers
 /// 2 GB / 4 GB machines and typical 8 GB ChromeOS Crostini guests whose VM gets
@@ -67,6 +67,55 @@ const STATE_ON: u8 = 2;
 
 static ACTIVE_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
 static APPLIED_LUT_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct EditorSessionGate {
+    active: u64,
+    closed_through: u64,
+}
+
+impl EditorSessionGate {
+    fn try_enter(&mut self, session_id: Option<u64>) -> bool {
+        if let Some(sid) = session_id {
+            if sid <= self.closed_through || sid < self.active {
+                return false;
+            }
+            self.active = sid;
+        }
+        true
+    }
+
+    fn can_publish(&self, session_id: Option<u64>) -> bool {
+        match session_id {
+            Some(sid) => sid > self.closed_through && sid >= self.active,
+            None => true,
+        }
+    }
+
+    /// Records a leave for `session_id` and returns `true` when editor buffers
+    /// should be torn down (`false` when a newer session `> session_id` is
+    /// already active).
+    fn note_leave(&mut self, session_id: Option<u64>) -> bool {
+        if let Some(sid) = session_id {
+            self.closed_through = self.closed_through.max(sid);
+            if self.active > sid {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Serializes `load_image` entry, `original_image` publication, and Low-RAM
+/// `leave_editor` teardown so:
+/// 1. an unawaited `leave_editor` from session `N` cannot clear a newly opened
+///    session `N + 1`; and
+/// 2. leaving session `N` cancels any in-flight `load_image` for `<= N` and
+///    prevents it from restoring buffers after teardown.
+static EDITOR_SESSION_GATE: Mutex<EditorSessionGate> = Mutex::new(EditorSessionGate {
+    active: 0,
+    closed_through: 0,
+});
 
 #[derive(Clone, Copy, Debug)]
 struct SystemMemoryFacts {
@@ -187,6 +236,10 @@ pub fn effective_thumbnail_threads(configured: usize) -> usize {
     }
 }
 
+pub fn thumbnail_worker_enabled(worker_index: usize, configured: usize) -> bool {
+    worker_index == 0 || worker_index < effective_thumbnail_threads(configured)
+}
+
 pub fn thumbnail_source_cache_limits(defaults: (usize, usize)) -> (usize, usize) {
     if is_active() {
         (
@@ -225,6 +278,10 @@ pub fn apply_profile(app: &tauri::AppHandle, settings: &AppSettings) {
     set_active(active);
 
     if let Some(state) = app.try_state::<AppState>() {
+        state
+            .memory_budget
+            .set_fraction_of_total_ram(memory_budget_fraction(0.6));
+
         let desired_cap = if active {
             LOW_MEM_IMAGE_CACHE_CAPACITY
         } else {
@@ -260,6 +317,10 @@ pub fn apply_profile(app: &tauri::AppHandle, settings: &AppSettings) {
                 thumb_cache.remove(&key);
             }
         }
+
+        // Wake parked thumbnail workers when Low-RAM mode is toggled off (or
+        // re-evaluate concurrency when toggled on).
+        state.thumbnail_manager.cvar.notify_all();
     }
 
     #[cfg(target_os = "linux")]
@@ -289,16 +350,54 @@ fn apply_webkit_cache_model(app: &tauri::AppHandle, low_memory: bool) {
     }
 }
 
-/// Drops resident editor CPU float images, GPU float textures, compute
-/// ping-pong processor buffers, and stage caches when returning from the Editor
-/// to the Library under Low-RAM mode.
-pub fn release_editor_memory(app: &tauri::AppHandle) {
-    if !is_active() {
-        return;
+/// Admits a new `load_image` invocation under `EDITOR_SESSION_GATE` and returns
+/// its generation token, or rejects immediately if `session_id` was already
+/// superseded or closed by [`release_editor_memory`].
+pub fn begin_editor_load(state: &AppState, session_id: Option<u64>) -> Result<usize, String> {
+    let mut gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !gate.try_enter(session_id) {
+        return Err("Load cancelled".to_string());
     }
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
+    Ok(state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1)
+}
+
+/// Publishes `loaded` into `state.original_image` under `EDITOR_SESSION_GATE`,
+/// verifying that neither `load_image_generation` nor `session_id` has been
+/// invalidated by a newer load or [`release_editor_memory`].
+pub fn publish_loaded_image(
+    state: &AppState,
+    session_id: Option<u64>,
+    my_generation: usize,
+    loaded: LoadedImage,
+) -> Result<(), String> {
+    let gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !gate.can_publish(session_id)
+        || state.load_image_generation.load(Ordering::SeqCst) != my_generation
+    {
+        if is_active() {
+            state
+                .decoded_image_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        return Err("Load cancelled".to_string());
+    }
+    *state
+        .original_image
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(loaded);
+    Ok(())
+}
+
+fn clear_editor_buffers_locked(state: &AppState) {
+    // Cancel any in-flight `load_image` / `load_image_from_proxy` so it cannot
+    // repopulate caches after teardown.
+    state.load_image_generation.fetch_add(1, Ordering::SeqCst);
     *state
         .original_image
         .lock()
@@ -308,7 +407,7 @@ pub fn release_editor_memory(app: &tauri::AppHandle) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    crate::render::cache_utils::clear_source_caches(&state);
+    crate::render::cache_utils::clear_source_caches(state);
     *state
         .gpu_processor
         .lock()
@@ -335,8 +434,33 @@ pub fn release_editor_memory(app: &tauri::AppHandle) {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
     {
+        display.drop_pending_frame();
         display.original_texture = None;
-        display.rebind(&context.device);
+        display.edited_view = None;
+        display.frame = None;
+        display.current_bind_group = None;
+        display.content_key = None;
+        display.rect_key = None;
+        display.pending_rect = None;
+    }
+}
+
+/// Drops resident editor CPU float images, GPU float textures, compute
+/// ping-pong processor buffers, stage caches, and WgpuDisplay texture views
+/// when returning from the Editor to the Library under Low-RAM mode, guarded by
+/// `editor_session_id` so a delayed leave cannot wipe a newer editor open.
+pub fn release_editor_memory(app: &tauri::AppHandle, editor_session_id: Option<u64>) {
+    let mut gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !gate.note_leave(editor_session_id) {
+        return;
+    }
+    if !is_active() {
+        return;
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        clear_editor_buffers_locked(&state);
     }
 }
 
@@ -410,10 +534,39 @@ mod tests {
         set_active(false);
         assert_eq!(effective_preview_resolution(1920), 1920);
         assert_eq!(effective_thumbnail_threads(4), 4);
+        assert!(thumbnail_worker_enabled(3, 4));
         assert_eq!(
             decoded_cache_budget_bytes(2 * 1024 * 1024 * 1024),
             2 * 1024 * 1024 * 1024
         );
+
+        set_active(true);
+        assert!(thumbnail_worker_enabled(0, 4));
+        assert!(thumbnail_worker_enabled(1, 4));
+        assert!(!thumbnail_worker_enabled(2, 4));
+        assert!(!thumbnail_worker_enabled(3, 4));
         ACTIVE_STATE.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn editor_session_gate_prevents_stale_leave_and_blocks_closed_in_flight_loads() {
+        let mut gate = EditorSessionGate::default();
+        // Session 1 enters and starts loading.
+        assert!(gate.try_enter(Some(1)));
+        assert!(gate.can_publish(Some(1)));
+
+        // Leaving session 1 tears down buffers and invalidates any in-flight publish for session 1.
+        assert!(gate.note_leave(Some(1)));
+        assert!(!gate.can_publish(Some(1)));
+        assert!(!gate.try_enter(Some(1)));
+
+        // Fast reopen: session 3 enters BEFORE session 2's unawaited leave IPC arrives!
+        assert!(gate.try_enter(Some(3)));
+        assert!(
+            !gate.note_leave(Some(2)),
+            "delayed leave from session 2 must not tear down session 3"
+        );
+        assert!(gate.can_publish(Some(3)));
+        assert!(!gate.can_publish(Some(2)));
     }
 }

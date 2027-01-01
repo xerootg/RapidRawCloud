@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import DockSection from './DockSection';
 import { useIsAndroid } from '../../../hooks/useOsPlatform';
 import { invoke } from '@tauri-apps/api/core';
@@ -52,6 +52,7 @@ export default function SyncSettingsSection() {
   const [pickerManual, setPickerManual] = useState('');
   const [pairState, setPairState] = useState<'idle' | 'waiting' | 'applying' | 'done' | 'error'>('idle');
   const [pairMessage, setPairMessage] = useState('');
+  const ignoreSyncRef = useRef<SyncSettings | null>(null);
 
   useEffect(() => {
     void refreshStatus();
@@ -98,7 +99,13 @@ export default function SyncSettingsSection() {
   };
 
   useEffect(() => {
-    if (appSettings?.sync) setForm(appSettings.sync);
+    if (appSettings?.sync) {
+      if (ignoreSyncRef.current === appSettings.sync) {
+        ignoreSyncRef.current = null;
+        return;
+      }
+      setForm(appSettings.sync);
+    }
   }, [appSettings?.sync]);
 
   const patch = (next: Partial<SyncSettings>) => setForm((f) => ({ ...f, ...next }));
@@ -163,10 +170,11 @@ export default function SyncSettingsSection() {
 
   const onLowMemoryChange = async (raw: string) => {
     const lowMemoryMode = raw === 'on' ? true : raw === 'off' ? false : null;
-    const next = { ...form, lowMemoryMode };
-    setForm(next);
+    setForm((f) => ({ ...f, lowMemoryMode }));
     if (appSettings) {
-      await handleSettingsChange({ ...appSettings, sync: next });
+      const nextSavedSync: SyncSettings = { ...(appSettings.sync ?? DEFAULT_SYNC), lowMemoryMode };
+      ignoreSyncRef.current = nextSavedSync;
+      await handleSettingsChange({ ...appSettings, sync: nextSavedSync });
     }
     await refreshStatus();
   };

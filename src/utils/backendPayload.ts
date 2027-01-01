@@ -42,7 +42,20 @@ const resettingPatchCache = async <T>(command: string, args?: Record<string, unk
   }
 };
 
-export const loadImage = <T>(path: string) => resettingPatchCache<T>(Invokes.LoadImage, { path });
+let currentEditorSessionId = 0;
+
+export const nextEditorSessionId = (): number => {
+  currentEditorSessionId += 1;
+  return currentEditorSessionId;
+};
+
+export const getEditorSessionId = (): number => currentEditorSessionId;
+
+export const loadImage = <T>(path: string, sessionId?: number) =>
+  resettingPatchCache<T>(Invokes.LoadImage, {
+    path,
+    sessionId: sessionId ?? (currentEditorSessionId || nextEditorSessionId()),
+  });
 
 export const clearSessionCaches = () => resettingPatchCache<void>('clear_session_caches');
 

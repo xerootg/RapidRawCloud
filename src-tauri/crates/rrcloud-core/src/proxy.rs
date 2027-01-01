@@ -786,6 +786,135 @@ pub fn read_software_tag(dng_bytes: &[u8]) -> Option<String> {
         .and_then(|e| e.value.as_string().cloned())
 }
 
+/// Validates that `dng_bytes` is a structurally bounded RapidRawCloud smart
+/// preview DNG before caching or decoding it (§4.2 / §4.3):
+/// - `Software` TIFF tag equals [`PROXY_SOFTWARE_TAG`];
+/// - dry-run `rawler` metadata decode (`dummy = true`, no pixel buffer
+///   allocation) parses cleanly without panicking;
+/// - 3-channel (`cpp == 3`), 16-bit (`bps == 16`),
+///   [`RawPhotometricInterpretation::LinearRaw`];
+/// - non-zero dimensions with `width.max(height) <= PROXY_LONG_EDGE`, bounded
+///   checked sample count (`width * height * cpp <= PROXY_LONG_EDGE² * 3`),
+///   and any crop/active-area rectangles contained within `(width, height)`.
+///
+/// Returns the validated `(width, height)` of the proxy DNG.
+pub fn validate_proxy_dng(dng_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
+    if dng_bytes.is_empty() || read_software_tag(dng_bytes).as_deref() != Some(PROXY_SOFTWARE_TAG) {
+        return Err(ProxyError::Decode(
+            "missing RapidRawCloud/pxy1 Software tag".into(),
+        ));
+    }
+
+    let inspected = std::panic::catch_unwind(|| -> Result<(u32, u32), ProxyError> {
+        let source = RawSource::new_from_slice(dng_bytes);
+        let decoder =
+            rawler::get_decoder(&source).map_err(|e| ProxyError::Decode(e.to_string()))?;
+        let raw = decoder
+            .raw_image(&source, &RawDecodeParams::default(), true)
+            .map_err(|e| ProxyError::Decode(e.to_string()))?;
+
+        if !matches!(raw.photometric, RawPhotometricInterpretation::LinearRaw) {
+            return Err(ProxyError::Unsupported(
+                "proxy DNG must use LinearRaw photometric interpretation".into(),
+            ));
+        }
+        if raw.cpp != 3 || raw.bps != 16 {
+            return Err(ProxyError::Unsupported(format!(
+                "proxy DNG must be 3-channel 16-bit (got cpp={}, bps={})",
+                raw.cpp, raw.bps
+            )));
+        }
+        if raw.width == 0 || raw.height == 0 {
+            return Err(ProxyError::Decode("proxy DNG has zero dimensions".into()));
+        }
+        let max_edge = PROXY_LONG_EDGE as usize;
+        if raw.width > max_edge || raw.height > max_edge {
+            return Err(ProxyError::Decode(format!(
+                "proxy DNG dimensions {}x{} exceed PROXY_LONG_EDGE ({PROXY_LONG_EDGE})",
+                raw.width, raw.height
+            )));
+        }
+        let max_samples = max_edge * max_edge * 3;
+        let samples = raw
+            .width
+            .checked_mul(raw.height)
+            .and_then(|px| px.checked_mul(raw.cpp))
+            .ok_or_else(|| ProxyError::Decode("proxy DNG sample count overflow".into()))?;
+        if samples == 0 || samples > max_samples {
+            return Err(ProxyError::Decode(format!(
+                "proxy DNG sample count {samples} exceeds max {max_samples}"
+            )));
+        }
+        for area in [raw.active_area, raw.crop_area].into_iter().flatten() {
+            let end_x = area.p.x.checked_add(area.d.w);
+            let end_y = area.p.y.checked_add(area.d.h);
+            if area.d.w == 0
+                || area.d.h == 0
+                || end_x.is_none_or(|x| x > raw.width)
+                || end_y.is_none_or(|y| y > raw.height)
+            {
+                return Err(ProxyError::Decode(
+                    "proxy DNG crop/active area exceeds image bounds".into(),
+                ));
+            }
+        }
+        Ok((raw.width as u32, raw.height as u32))
+    });
+
+    match inspected {
+        Ok(res) => res,
+        Err(_) => Err(ProxyError::Decode(
+            "rawler panicked inspecting proxy DNG header".into(),
+        )),
+    }
+}
+
+/// Measures the original displayed `(orig_width, orig_height)` using the exact
+/// §2.2 / §4.2 step 1–3 develop + orientation provenance as
+/// [`generate_proxy_with`], without downscaling or encoding `.pxy.dng` / JPEG
+/// thumbnails. Used by the worker to reconcile missing dimensions once when a
+/// `.pxy.dng` already exists in the bucket from an older build.
+pub fn measure_original_dimensions(raw_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
+    let source = RawSource::new_from_slice(raw_bytes);
+    let decoder = rawler::get_decoder(&source).map_err(|e| ProxyError::Decode(e.to_string()))?;
+    let rd = RawDecodeParams::default();
+    let mut raw_image = decoder
+        .raw_image(&source, &rd, false)
+        .map_err(|e| ProxyError::Decode(e.to_string()))?;
+    let metadata = decoder
+        .raw_metadata(&source, &rd)
+        .map_err(|e| ProxyError::Decode(e.to_string()))?;
+    let orientation = metadata
+        .exif
+        .orientation
+        .and_then(Orientation::from_u16)
+        .unwrap_or(Orientation::Normal);
+    for level in raw_image.whitelevel.0.iter_mut() {
+        *level = u32::MAX;
+    }
+    let developer = RawDevelop::new_with(&[
+        ProcessingStep::Rescale,
+        ProcessingStep::Demosaic,
+        ProcessingStep::CropActiveArea,
+        ProcessingStep::CropDefault,
+    ]);
+    let intermediate = developer
+        .develop_image(raw_image)
+        .map_err(|e| ProxyError::Develop(e.to_string()))?;
+    let dim = intermediate.dim();
+    let (cam_w, cam_h) = (dim.w as u32, dim.h as u32);
+    if cam_w == 0 || cam_h == 0 {
+        return Err(ProxyError::Develop(
+            "develop produced an empty image".into(),
+        ));
+    }
+    Ok(if orientation_swaps_axes(orientation) {
+        (cam_h, cam_w)
+    } else {
+        (cam_w, cam_h)
+    })
+}
+
 /// The original's as-shot exposure a proxy carries ([`crate::as_shot`]), or
 /// `None` when `dng_bytes` holds no valid record (a proxy generated before
 /// the record existed, or not a proxy). The app's proxy-mode as-shot reader
@@ -803,7 +932,17 @@ pub fn read_as_shot_exposure(dng_bytes: &[u8]) -> Option<AsShotExposure> {
 /// cross-crate integration tests (`src-tauri/tests/`).
 #[doc(hidden)]
 pub fn synthetic_proxy_dng(as_shot_exposure: &AsShotExposure) -> Vec<u8> {
-    let (w, h) = (8usize, 6usize);
+    synthetic_proxy_dng_with_dims(8, 6, as_shot_exposure)
+}
+
+/// Same as [`synthetic_proxy_dng`] with explicit `(w, h)` dimensions (used by
+/// validation tests to construct both valid and oversized tagged DNGs).
+#[doc(hidden)]
+pub fn synthetic_proxy_dng_with_dims(
+    w: usize,
+    h: usize,
+    as_shot_exposure: &AsShotExposure,
+) -> Vec<u8> {
     let pix = PixU16::new_with(vec![1000u16; w * h * 3], w * 3, h);
     let mut raw = RawImage::new(
         rawler::decoders::Camera::default(),

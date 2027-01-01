@@ -65,7 +65,8 @@ pub async fn load_image_from_proxy(
     handle: crate::sync::hooks::ProxyHandle,
     metadata: ImageMetadata,
     settings: AppSettings,
-    state: tauri::State<'_, AppState>,
+    state: &AppState,
+    session_id: Option<u64>,
     my_generation: usize,
 ) -> Result<LoadImageResult, String> {
     let generation_tracker = state.load_image_generation.clone();
@@ -106,6 +107,9 @@ pub async fn load_image_from_proxy(
             if generation_tracker.load(Ordering::SeqCst) != my_generation {
                 return Err("Load cancelled".to_string());
             }
+            #[cfg(feature = "sync")]
+            rrcloud_core::proxy::validate_proxy_dng(&bytes)
+                .map_err(|e| format!("Invalid smart preview {}: {e}", dng_path.display()))?;
             let img = load_base_image_from_bytes(
                 &bytes,
                 &dng_path_str,
@@ -148,21 +152,23 @@ pub async fn load_image_from_proxy(
         proxy_scale,
     );
 
-    *state
-        .original_image
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(crate::app::state::LoadedImage {
-        path,
-        image,
-        is_raw: true,
-        as_shot,
-        // A smart preview carries no gain map and is never footage; the lens
-        // profile is looked up by the original's path.
-        has_gain_map: false,
-        source_time: None,
-        footage: false,
-        lens_source: None,
-    });
+    crate::sync::hooks::publish_loaded_image(
+        state,
+        session_id,
+        my_generation,
+        crate::app::state::LoadedImage {
+            path,
+            image,
+            is_raw: true,
+            as_shot,
+            // A smart preview carries no gain map and is never footage; the lens
+            // profile is looked up by the original's path.
+            has_gain_map: false,
+            source_time: None,
+            footage: false,
+            lens_source: None,
+        },
+    )?;
 
     Ok(LoadImageResult {
         width: reported_width,

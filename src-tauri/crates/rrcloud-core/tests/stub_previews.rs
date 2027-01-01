@@ -15,17 +15,22 @@ use rrcloud_core::as_shot::AsShotExposure;
 use rrcloud_core::clock::VersionVector;
 use rrcloud_core::engine::EngineConsumer;
 use rrcloud_core::journal::{JournalEntry, Kind, Op, JOURNAL_VERSION};
-use rrcloud_core::keys::{library_key, preview_key, ThumbSize};
-use rrcloud_core::proxy::synthetic_proxy_dng;
-use rrcloud_core::reader::JournalConsumer;
+use rrcloud_core::keys::{library_key, preview_key, thumb_key, ThumbSize};
+use rrcloud_core::proxy::{
+    synthetic_proxy_dng, synthetic_proxy_dng_with_dims, validate_proxy_dng, PROXY_LONG_EDGE,
+};
+use rrcloud_core::publisher::{enqueue_entry, publish_pending, put_device_entry, DeviceProfile};
+use rrcloud_core::reader::{self, JournalConsumer};
 use rrcloud_core::s3::PutObjectOptions;
 use rrcloud_core::semhash::{Blake3Hex, ContentId};
 use rrcloud_core::state::ItemState;
 use rrcloud_core::transfer::{
     evict_preview_store, fetch_stub_preview, fetch_stub_preview_with, pump_stub_previews,
-    stub_preview_path, stub_preview_present, stub_thumb_path, CancelFlag, PreviewFetch,
+    pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, stub_preview_path,
+    stub_preview_present, stub_small_thumb_present, stub_thumb_path, CancelFlag, PreviewFetch,
     TransferError,
 };
+use rrcloud_core::worker::{self, CycleOptions, Worker, WorkerConfig};
 
 fn valid_proxy_bytes() -> Vec<u8> {
     synthetic_proxy_dng(&AsShotExposure {
@@ -94,7 +99,8 @@ async fn fetch_stub_preview_validates_tag_throttles_misses_and_skips_present() {
         PreviewFetch::Present
     );
 
-    // 2. Invalid bytes are rejected and never written to the durable store.
+    // 2. Invalid bytes and oversized (> PROXY_LONG_EDGE) tagged DNGs are rejected
+    // and never written to the durable store.
     let err = fetch_stub_preview(&s3, &bucket, previews.path(), &cid_bad)
         .await
         .expect_err("corrupt preview must fail");
@@ -103,6 +109,34 @@ async fn fetch_stub_preview_validates_tag_throttles_misses_and_skips_present() {
         "expected PreviewInvalid, got {err:?}"
     );
     assert!(!stub_preview_present(previews.path(), &cid_bad));
+
+    let oversized_proxy = synthetic_proxy_dng_with_dims(
+        (PROXY_LONG_EDGE as usize) + 64,
+        16,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.66,
+        },
+    );
+    assert!(
+        validate_proxy_dng(&oversized_proxy).is_err(),
+        "oversized tagged DNG must fail dimension validation"
+    );
+    let (_, cid_oversized) = cid_of(b"orig-oversized");
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid_oversized),
+        Bytes::from(oversized_proxy),
+        &opts,
+    )
+    .await
+    .expect("put oversized proxy");
+    let err_over = fetch_stub_preview(&s3, &bucket, previews.path(), &cid_oversized)
+        .await
+        .expect_err("oversized tagged preview must fail");
+    assert!(matches!(err_over, TransferError::PreviewInvalid { .. }));
+    assert!(!stub_preview_present(previews.path(), &cid_oversized));
 
     // 3. Unpublished preview writes negative-cache marker and throttles until expiry.
     assert_eq!(
@@ -242,16 +276,19 @@ fn evict_preview_store_reclaims_oldest_proxies_and_medium_thumbs_preserving_smal
     let p_protected = stub_preview_path(previews.path(), &cid_protected);
     let p_newest = stub_preview_path(previews.path(), &cid_newest);
     let m_oldest = stub_thumb_path(thumbs.path(), &cid_oldest, ThumbSize::Medium);
+    let m_preview_dir = stub_thumb_path(previews.path(), &cid_oldest, ThumbSize::Medium);
     let s_oldest = stub_thumb_path(thumbs.path(), &cid_oldest, ThumbSize::Small);
 
     std::fs::write(&p_oldest, vec![1u8; 4000]).unwrap();
     std::fs::write(&m_oldest, vec![2u8; 1000]).unwrap();
+    std::fs::write(&m_preview_dir, vec![6u8; 500]).unwrap(); // medium JPEG in previews_dir (store_proxy)
     std::fs::write(&s_oldest, vec![3u8; 5000]).unwrap(); // small thumb: excluded from eviction
     std::fs::write(&p_protected, vec![4u8; 4000]).unwrap();
     std::fs::write(&p_newest, vec![5u8; 4000]).unwrap();
 
     let t = |secs: u64| UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs);
     rrcloud_core::mtime::set_mtime(&p_protected, t(10)).unwrap(); // oldest of all, but protected!
+    rrcloud_core::mtime::set_mtime(&m_preview_dir, t(15)).unwrap();
     rrcloud_core::mtime::set_mtime(&m_oldest, t(20)).unwrap();
     rrcloud_core::mtime::set_mtime(&p_oldest, t(30)).unwrap();
     rrcloud_core::mtime::set_mtime(&p_newest, SystemTime::now()).unwrap();
@@ -259,12 +296,16 @@ fn evict_preview_store_reclaims_oldest_proxies_and_medium_thumbs_preserving_smal
     let mut protected = HashSet::new();
     protected.insert(cid_protected.clone());
 
-    // Total counted = 4000 + 1000 + 4000 + 4000 = 13000 bytes (small thumb 5000 excluded).
-    // Budget = 8000 bytes -> must evict m_oldest (1000) and p_oldest (4000) = 5000 reclaimed,
-    // leaving p_protected (4000) + p_newest (4000) = 8000, plus s_oldest untouched!
+    // Total counted = 4000 + 1000 + 500 + 4000 + 4000 = 13500 bytes (small thumb 5000 excluded).
+    // Budget = 8000 bytes -> must evict m_preview_dir (500) + m_oldest (1000) + p_oldest (4000)
+    // = 5500 reclaimed, leaving p_protected (4000) + p_newest (4000) = 8000, plus s_oldest untouched!
     let reclaimed =
         evict_preview_store(previews.path(), thumbs.path(), 8000, &protected).expect("evict");
-    assert_eq!(reclaimed, 5000);
+    assert_eq!(reclaimed, 5500);
+    assert!(
+        !m_preview_dir.exists(),
+        "medium thumb in previews_dir evicted"
+    );
     assert!(!m_oldest.exists(), "oldest medium thumb evicted");
     assert!(!p_oldest.exists(), "oldest proxy evicted");
     assert!(
@@ -382,4 +423,458 @@ fn preview_put_and_equal_vv_manifest_backfill_dimensions_onto_dock_original_stub
     assert_eq!(rec2.w, Some(6048));
     assert_eq!(rec2.h, Some(4032));
     assert_eq!(rec2.content_id, Some(cid_2));
+}
+
+#[tokio::test]
+async fn concurrent_fetch_stub_preview_writers_never_collide_on_temp_files() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("stub-preview-concurrent");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().expect("previews dir");
+    let (_, cid) = cid_of(b"concurrent-orig");
+    let proxy_bytes = valid_proxy_bytes();
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid),
+        Bytes::from(proxy_bytes.clone()),
+        &PutObjectOptions::default(),
+    )
+    .await
+    .expect("put valid proxy");
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let client = g.client();
+        let b = bucket.clone();
+        let dir = previews.path().to_path_buf();
+        let c = cid.clone();
+        tasks.push(tokio::spawn(async move {
+            fetch_stub_preview(&client, &b, &dir, &c).await
+        }));
+    }
+    for task in tasks {
+        let res = task.await.expect("join").expect("fetch must not fail");
+        assert!(matches!(res, PreviewFetch::Fetched | PreviewFetch::Present));
+    }
+    assert_eq!(
+        std::fs::read(stub_preview_path(previews.path(), &cid)).expect("installed bytes"),
+        proxy_bytes
+    );
+}
+
+#[tokio::test]
+async fn preview_dimensions_converge_across_separate_writers_in_both_poll_orders() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let opts = PutObjectOptions::default();
+
+    // Order A: worker's device ID sorts BEFORE dock's device ID, so a fresh
+    // client's `reader::poll` consumes `Kind::Preview` BEFORE `Kind::Original`.
+    // Order B: dock's device ID sorts BEFORE worker's device ID, so a fresh
+    // client consumes `Kind::Original` BEFORE `Kind::Preview`.
+    let pairs = [
+        (
+            "preview-before-orig",
+            "11111111-1111-4111-8111-111111111111", // worker first
+            "99999999-9999-4999-8999-999999999999", // dock second
+        ),
+        (
+            "orig-before-preview",
+            "99999999-9999-4999-8999-999999999999", // worker second
+            "11111111-1111-4111-8111-111111111111", // dock first
+        ),
+    ];
+
+    for (tag, worker_uuid, dock_uuid) in pairs {
+        let bucket = g.create_unique_bucket(tag);
+        let s3 = g.client();
+        let worker_dev = rrcloud_core::clock::DeviceId::new(worker_uuid).unwrap();
+        let dock_dev = rrcloud_core::clock::DeviceId::new(dock_uuid).unwrap();
+
+        let (_wd, _wp, worker_db) = open_db(&worker_dev);
+        let (_dd, _dp, dock_db) = open_db(&dock_dev);
+        for (db, name) in [(&worker_db, "worker"), (&dock_db, "dock")] {
+            put_device_entry(
+                db,
+                &s3,
+                &bucket,
+                &DeviceProfile {
+                    name: name.into(),
+                    platform: "linux".into(),
+                    created: 1_760_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let rk = rel("DCIM/100NZ7_2/_DSC0777.NEF");
+        let (b3, cid) = cid_of(tag.as_bytes());
+        let mut vv = VersionVector::new();
+        vv.bump(&dock_dev);
+
+        enqueue_entry(
+            &dock_db,
+            &JournalEntry {
+                v: JOURNAL_VERSION,
+                seq: 0,
+                ts: 1_760_000_010,
+                device: dock_dev.clone(),
+                op: Op::Put,
+                kind: Kind::Original,
+                key: library_key(&rk),
+                vv: vv.clone(),
+                size: Some(42_000_000),
+                blake3: Some(b3),
+                sem_hash: None,
+                rating: None,
+                color_label: None,
+                content_id: None,
+                w: None,
+                h: None,
+                mtime: Some(1_760_000_010),
+                from_key: None,
+            },
+        )
+        .unwrap();
+        publish_pending(&dock_db, &s3, &bucket).await.unwrap();
+
+        let proxy = valid_proxy_bytes();
+        s3.put_object(
+            &bucket,
+            &preview_key(&cid),
+            Bytes::from(proxy.clone()),
+            &opts,
+        )
+        .await
+        .unwrap();
+        enqueue_entry(
+            &worker_db,
+            &JournalEntry {
+                v: JOURNAL_VERSION,
+                seq: 0,
+                ts: 1_760_000_020,
+                device: worker_dev.clone(),
+                op: Op::Put,
+                kind: Kind::Preview,
+                key: preview_key(&cid),
+                vv,
+                size: Some(proxy.len() as u64),
+                blake3: Some(Blake3Hex::from_bytes(&proxy)),
+                sem_hash: None,
+                rating: None,
+                color_label: None,
+                content_id: Some(cid.clone()),
+                w: Some(8256),
+                h: Some(5504),
+                mtime: None,
+                from_key: None,
+            },
+        )
+        .unwrap();
+        publish_pending(&worker_db, &s3, &bucket).await.unwrap();
+
+        // Fresh consuming client polls both writers in one pass.
+        let client_dev =
+            rrcloud_core::clock::DeviceId::new("55555555-5555-4555-8555-555555555555").unwrap();
+        let (_cd, _cp, client_db) = open_db(&client_dev);
+        let client_root = tempfile::tempdir().unwrap();
+        let mut sink = ();
+        let mut consumer = EngineConsumer::new(&client_db, client_root.path(), &mut sink).unwrap();
+        reader::poll(&client_db, &s3, &bucket, &mut consumer)
+            .await
+            .expect("poll both writers");
+
+        let rec = client_db
+            .get_item(&rk)
+            .unwrap()
+            .expect("original record created");
+        assert_eq!(rec.w, Some(8256), "order {tag}: width populated");
+        assert_eq!(rec.h, Some(5504), "order {tag}: height populated");
+        assert_eq!(rec.content_id, Some(cid), "order {tag}: content_id derived");
+    }
+}
+
+#[tokio::test]
+async fn worker_backfills_blake3_only_dock_original_and_reconciles_existing_preview_dims_once() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("worker-dock-dims");
+    let s3 = g.client();
+    let opts = PutObjectOptions::default();
+
+    let dock_dev = dev(DEV_A);
+    let (_dd, _dp, dock_db) = open_db(&dock_dev);
+    put_device_entry(
+        &dock_db,
+        &s3,
+        &bucket,
+        &DeviceProfile {
+            name: "dock".into(),
+            platform: "esp32".into(),
+            created: 1_760_000_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Two decodable originals uploaded by a blake3-only dock (`content_id: None`, `w/h: None`):
+    // - `rk_fresh`: no preview in bucket yet -> worker must derive `content_id` from `blake3`,
+    //   generate `.pxy.dng` + thumbs, and publish `Kind::Preview` with `(16, 12)`.
+    // - `rk_upgraded`: `.pxy.dng` ALREADY exists in S3 from a pre-upgrade worker (with no
+    //   dimension-bearing `Kind::Preview` after the client's cursor) -> worker must measure
+    //   and advertise `(20, 14)` once WITHOUT regenerating or overwriting `.pxy.dng`!
+    let orig_fresh = synthetic_proxy_dng_with_dims(
+        16,
+        12,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    let orig_upgraded = synthetic_proxy_dng_with_dims(
+        20,
+        14,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    let rk_fresh = rel("DCIM/100DOCK/DSC_0001.DNG");
+    let rk_upgraded = rel("DCIM/100DOCK/DSC_0002.DNG");
+
+    for (rk, bytes, pre_seed_preview) in [
+        (&rk_fresh, &orig_fresh, false),
+        (&rk_upgraded, &orig_upgraded, true),
+    ] {
+        let b3 = Blake3Hex::from_bytes(bytes);
+        let cid = ContentId::from_blake3(&b3);
+        s3.put_object(&bucket, &library_key(rk), Bytes::from(bytes.clone()), &opts)
+            .await
+            .unwrap();
+        if pre_seed_preview {
+            // Plant a sentinel valid `.pxy.dng` already in S3 so we can assert the worker
+            // does NOT regenerate or overwrite it when reconciling dimensions.
+            let pre_existing = valid_proxy_bytes();
+            s3.put_object(
+                &bucket,
+                &preview_key(&cid),
+                Bytes::from(pre_existing),
+                &opts,
+            )
+            .await
+            .unwrap();
+        }
+        let mut vv = VersionVector::new();
+        vv.bump(&dock_dev);
+        enqueue_entry(
+            &dock_db,
+            &JournalEntry {
+                v: JOURNAL_VERSION,
+                seq: 0,
+                ts: 1_760_000_100,
+                device: dock_dev.clone(),
+                op: Op::Put,
+                kind: Kind::Original,
+                key: library_key(rk),
+                vv,
+                size: Some(bytes.len() as u64),
+                blake3: Some(b3),
+                sem_hash: None,
+                rating: None,
+                color_label: None,
+                content_id: None,
+                w: None,
+                h: None,
+                mtime: Some(1_760_000_100),
+                from_key: None,
+            },
+        )
+        .unwrap();
+    }
+    publish_pending(&dock_db, &s3, &bucket).await.unwrap();
+
+    // Client polls BEFORE the worker runs (so `rk_upgraded` is a dimensionless stub on the client).
+    let client_dev = dev(DEV_B);
+    let (_cd, _cp, client_db) = open_db(&client_dev);
+    let client_root = tempfile::tempdir().unwrap();
+    {
+        let mut sink = ();
+        let mut consumer = EngineConsumer::new(&client_db, client_root.path(), &mut sink).unwrap();
+        reader::poll(&client_db, &s3, &bucket, &mut consumer)
+            .await
+            .unwrap();
+    }
+    assert_eq!(client_db.get_item(&rk_fresh).unwrap().unwrap().w, None);
+    assert_eq!(client_db.get_item(&rk_upgraded).unwrap().unwrap().w, None);
+
+    // Run real `worker::run_cycle`!
+    let worker_state = tempfile::tempdir().unwrap();
+    let s3_cfg = g.s3_config();
+    let wcfg = WorkerConfig {
+        state_dir: Some(worker_state.path().to_path_buf()),
+        endpoint: s3_cfg.endpoint,
+        bucket: bucket.clone(),
+        region: s3_cfg.region,
+        access_key_id: s3_cfg.access_key_id,
+        secret_access_key: s3_cfg.secret_access_key,
+    };
+    let worker = Worker::open(&wcfg).expect("open worker");
+    let report1 = worker::run_cycle(&worker, &CycleOptions::default())
+        .await
+        .expect("worker cycle 1");
+    assert_eq!(
+        report1.previews_backfilled,
+        vec![rk_fresh.clone()],
+        "blake3-only dock original must be backfilled, while existing preview is not regenerated"
+    );
+    assert_eq!(report1.previews_put, 1);
+
+    // Confirm the pre-seeded `.pxy.dng` for `rk_upgraded` was NOT overwritten.
+    let cid_upgraded = ContentId::from_blake3(&Blake3Hex::from_bytes(&orig_upgraded));
+    let stored_upgraded_pxy = s3
+        .get_object(&bucket, &preview_key(&cid_upgraded), None)
+        .await
+        .unwrap()
+        .body
+        .collect_capped(1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(stored_upgraded_pxy.as_ref(), valid_proxy_bytes().as_slice());
+
+    // Client polls again -> BOTH stubs now carry measured `(w, h)` and derived `content_id`!
+    {
+        let mut sink = ();
+        let mut consumer = EngineConsumer::new(&client_db, client_root.path(), &mut sink).unwrap();
+        reader::poll(&client_db, &s3, &bucket, &mut consumer)
+            .await
+            .unwrap();
+    }
+    let rec_fresh = client_db.get_item(&rk_fresh).unwrap().unwrap();
+    assert_eq!((rec_fresh.w, rec_fresh.h), (Some(16), Some(12)));
+    let rec_upgraded = client_db.get_item(&rk_upgraded).unwrap().unwrap();
+    assert_eq!((rec_upgraded.w, rec_upgraded.h), (Some(20), Some(14)));
+    assert_eq!(rec_upgraded.content_id, Some(cid_upgraded));
+
+    // Second worker cycle is completely idle (no duplicate re-advertisement).
+    let report2 = worker::run_cycle(&worker, &CycleOptions::default())
+        .await
+        .expect("worker cycle 2");
+    assert!(report2.previews_backfilled.is_empty());
+    assert_eq!(report2.journal_entries_published, 0);
+}
+
+#[tokio::test]
+async fn budgeted_pumps_prioritize_small_thumbs_and_avoid_unpinned_thrash_at_full_budget() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("stub-budget-aware");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+
+    let now_unix = 1_800_000_000i64;
+    let proxy = Bytes::from(valid_proxy_bytes());
+
+    // Pre-fill `previews` with an existing resident file exceeding a 100-byte budget.
+    let (_, cid_resident) = cid_of(b"already-resident");
+    std::fs::write(
+        stub_preview_path(previews.path(), &cid_resident),
+        vec![9u8; 500],
+    )
+    .unwrap();
+
+    // Two stubs: one unpinned, one pinned.
+    for (name, pinned) in [("2026/unpinned.NEF", false), ("2026/pinned.NEF", true)] {
+        let rk = rel(name);
+        let (b3, cid) = cid_of(name.as_bytes());
+        s3.put_object(&bucket, &preview_key(&cid), proxy.clone(), &opts)
+            .await
+            .unwrap();
+        s3.put_object(
+            &bucket,
+            &thumb_key(&cid, ThumbSize::Small),
+            Bytes::from_static(b"small-jpeg"),
+            &opts,
+        )
+        .await
+        .unwrap();
+        s3.put_object(
+            &bucket,
+            &thumb_key(&cid, ThumbSize::Medium),
+            Bytes::from_static(b"medium-jpeg-payload"),
+            &opts,
+        )
+        .await
+        .unwrap();
+        let mut rec = h::item_record(
+            Kind::Original,
+            ItemState::Stub,
+            10_000_000,
+            now_unix * 1_000_000_000,
+            db.device_id(),
+        );
+        rec.blake3 = Some(b3);
+        rec.pinned = pinned;
+        rec.w = Some(6000);
+        rec.h = Some(4000);
+        assert!(db.insert_item(&rk, &rec).unwrap());
+    }
+
+    let (_, cid_unpinned) = cid_of(b"2026/unpinned.NEF");
+    let (_, cid_pinned) = cid_of(b"2026/pinned.NEF");
+
+    // 1. At a full budget (100 bytes < 500 resident), `pump_stub_thumbs_budgeted` STILL
+    // fetches `_small.jpg` for BOTH stubs so grid tiles light up, fetches `_medium.jpg`
+    // ONLY for the pinned stub, and skips unpinned `_medium.jpg`!
+    let ts = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 100)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ts.fetched.len(), 2);
+    assert!(stub_small_thumb_present(thumbs.path(), &cid_unpinned));
+    assert!(stub_small_thumb_present(thumbs.path(), &cid_pinned));
+    assert!(
+        !stub_thumb_path(thumbs.path(), &cid_unpinned, ThumbSize::Medium).exists(),
+        "unpinned medium thumb not downloaded into an already-full budget"
+    );
+    assert!(
+        stub_thumb_path(thumbs.path(), &cid_pinned, ThumbSize::Medium).exists(),
+        "pinned medium thumb bypasses full budget"
+    );
+
+    // 2. Likewise `pump_stub_previews_budgeted` fetches ONLY the pinned `.pxy.dng`
+    // and refuses to churn the unpinned `.pxy.dng` at a full budget.
+    let ps = pump_stub_previews_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), 100)),
+        12,
+        now_unix,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ps.fetched, vec![rel("2026/pinned.NEF")]);
+    assert!(stub_preview_present(previews.path(), &cid_pinned));
+    assert!(!stub_preview_present(previews.path(), &cid_unpinned));
 }

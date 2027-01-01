@@ -357,11 +357,9 @@ pub async fn generate_uncropped_preview(
         let path = loaded_image.path.clone();
         let is_raw = loaded_image.is_raw;
         let settings = load_settings(app_handle.clone()).unwrap_or_default();
-        let target_dim = target_resolution.unwrap_or_else(|| {
-            crate::sync::hooks::effective_preview_resolution(
-                settings.editor_preview_resolution.unwrap_or(1920),
-            )
-        });
+        let target_dim = crate::sync::hooks::effective_preview_resolution(
+            target_resolution.unwrap_or_else(|| settings.editor_preview_resolution.unwrap_or(1920)),
+        );
 
         let mut hasher = DefaultHasher::new();
         crate::sync::hooks::proxy_cache_key_for_image(

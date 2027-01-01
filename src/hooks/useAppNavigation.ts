@@ -14,7 +14,7 @@ import { Invokes } from '../types/invokes';
 import { LibraryViewMode } from '../types/settings';
 import { AlbumItem, ImageFile } from '../types/library';
 import { INITIAL_ADJUSTMENTS } from '../utils/adjustments';
-import { loadImage } from '../utils/backendPayload';
+import { getEditorSessionId, loadImage, nextEditorSessionId } from '../utils/backendPayload';
 import { adjustmentsFromMetadata } from '../utils/developDefaults';
 import { isSameValue } from '../utils/editHistory';
 import { globalImageCache } from '../utils/ImageLRUCache';
@@ -148,37 +148,62 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
   const backToLibrary = useCallback(() => {
     const projectPath = enterLibrary();
-    const { selectedImage } = useEditorStore.getState();
+    const { selectedImage, stashHistory } = useEditorStore.getState();
     const { setLibrary } = useLibraryStore.getState();
     const { setUI } = useUIStore.getState();
+    const lastActivePath = projectPath ?? selectedImage?.path ?? null;
+    const leavingSessionId = getEditorSessionId();
+    const lowMemLeave =
+      useSyncStore.getState().status?.lowMemoryActive === true ||
+      useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
 
-    if (!projectPath && selectedImage?.path && cachedEditStateRef.current) {
+    if (!lowMemLeave && !projectPath && selectedImage?.path && cachedEditStateRef.current) {
       globalImageCache.set(selectedImage.path, cachedEditStateRef.current);
     }
     if (transformWrapperRef.current) {
       transformWrapperRef.current.resetTransform(0);
     }
-    useEditorStore.getState().setEditor({
-      zoom: 1,
-      showOriginal: false,
-      previewOverride: null,
-    });
 
     debouncedSave.flush();
-    // §3.7: hint the sync engine to admit the editor-held sidecar now; under
-    // Low-RAM mode `leaveEditor` also drops resident CPU/GPU editor buffers.
-    const lowMemLeave =
-      useSyncStore.getState().status?.lowMemoryActive === true ||
-      useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
-    if (lowMemLeave) {
-      globalImageCache.clear();
-    }
-    if (selectedImage?.path) {
-      invoke(Invokes.SyncFlushPath, { path: selectedImage.path, leaveEditor: true }).catch(() => {});
-    }
     debouncedSetHistory.flush();
 
-    const lastActivePath = projectPath ?? selectedImage?.path ?? null;
+    if (lowMemLeave) {
+      globalImageCache.clear();
+      cachedEditStateRef.current = null;
+      selectedImagePathRef.current = null;
+      stashHistory();
+      useEditorStore.getState().setEditor({
+        selectedImage: null,
+        finalPreviewUrl: null,
+        uncroppedAdjustedPreviewUrl: null,
+        originalPreview: null,
+        interactivePatch: null,
+        histogram: null,
+        waveform: null,
+        wgpuPhase: 'hidden',
+        zoom: 1,
+        showOriginal: false,
+        previewOverride: null,
+      });
+    } else {
+      useEditorStore.getState().setEditor({
+        zoom: 1,
+        showOriginal: false,
+        previewOverride: null,
+      });
+    }
+
+    // §3.7: hint the sync engine to admit the editor-held sidecar now; under
+    // Low-RAM mode `leaveEditor` also drops resident CPU/GPU editor buffers,
+    // guarded by `editorSessionId` so a fast reopen is never cleared.
+    if (selectedImage?.path) {
+      invoke(Invokes.SyncFlushPath, {
+        path: selectedImage.path,
+        leaveEditor: true,
+        editorSessionId: leavingSessionId,
+      }).catch(() => {});
+    }
+
     const isStillVisible =
       lastActivePath !== null &&
       computeSortedLibrary(useLibraryStore.getState(), useSettingsStore.getState()).some(
@@ -213,6 +238,8 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
       }
 
       if (selectedImage?.path === path) return;
+
+      const sessionId = nextEditorSessionId();
 
       debouncedSave.flush();
       // §3.7: flush hint for the image we are switching away from.
@@ -293,7 +320,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         isBackendReadyRef.current = false;
         currentResRef.current = Infinity;
 
-        loadImage(path)
+        loadImage(path, sessionId)
           .then((_result: any) => {
             if (selectedImagePathRef.current !== path) return;
             isBackendReadyRef.current = true;
@@ -443,6 +470,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         });
 
         if (!preserveEditor && !projectPath && selectedImage) {
+          const leavingSessionId = getEditorSessionId();
           debouncedSave.flush();
           // §3.7: flush hint before tearing down the editor for this image.
           const lowMemLeave =
@@ -450,12 +478,27 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
             useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
           if (lowMemLeave) {
             globalImageCache.clear();
+            cachedEditStateRef.current = null;
           }
+          selectedImagePathRef.current = null;
           if (selectedImage.path) {
-            invoke(Invokes.SyncFlushPath, { path: selectedImage.path, leaveEditor: true }).catch(() => {});
+            invoke(Invokes.SyncFlushPath, {
+              path: selectedImage.path,
+              leaveEditor: true,
+              editorSessionId: leavingSessionId,
+            }).catch(() => {});
           }
           stashHistory();
-          setEditor({ selectedImage: null, finalPreviewUrl: null, uncroppedAdjustedPreviewUrl: null, histogram: null });
+          setEditor({
+            selectedImage: null,
+            finalPreviewUrl: null,
+            uncroppedAdjustedPreviewUrl: null,
+            originalPreview: null,
+            interactivePatch: null,
+            histogram: null,
+            waveform: null,
+            wgpuPhase: 'hidden',
+          });
           setEditor({ adjustments: INITIAL_ADJUSTMENTS });
           resetHistory(INITIAL_ADJUSTMENTS, null);
         }

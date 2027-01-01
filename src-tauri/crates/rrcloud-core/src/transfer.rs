@@ -228,7 +228,7 @@ use md5::{Digest as _, Md5};
 use crate::clock::VersionVector;
 use crate::journal::{JournalEntry, Kind, Op, JOURNAL_VERSION};
 use crate::keys::{library_key, preview_key, sidecar_key, thumb_key, RelKey, ThumbSize};
-use crate::proxy::{read_software_tag, PROXY_FILE_SUFFIX, PROXY_SOFTWARE_TAG};
+use crate::proxy::PROXY_FILE_SUFFIX;
 use crate::publisher::{enqueue_entry_in, PublisherError};
 use crate::s3::{
     ByteRange, CompletedPart, ListMultipartUploadsRequest, ListPartsRequest, PartBody,
@@ -2270,9 +2270,15 @@ pub fn stub_content_id(record: &ItemRecord) -> Option<ContentId> {
         .or_else(|| record.blake3.as_ref().map(ContentId::from_blake3))
 }
 
+/// `true` when the `_small` grid thumbnail for `content_id` is present in
+/// `thumbs_dir`.
+pub fn stub_small_thumb_present(thumbs_dir: &Path, content_id: &ContentId) -> bool {
+    stub_thumb_path(thumbs_dir, content_id, ThumbSize::Small).is_file()
+}
+
 /// `true` when both thumbs for `content_id` are present in `thumbs_dir`.
 pub fn stub_thumbs_present(thumbs_dir: &Path, content_id: &ContentId) -> bool {
-    stub_thumb_path(thumbs_dir, content_id, ThumbSize::Small).is_file()
+    stub_small_thumb_present(thumbs_dir, content_id)
         && stub_thumb_path(thumbs_dir, content_id, ThumbSize::Medium).is_file()
 }
 
@@ -2329,7 +2335,35 @@ pub async fn fetch_stub_thumbs_with(
     content_id: &ContentId,
     retry_after: std::time::Duration,
 ) -> Result<ThumbFetch, TransferError> {
-    if stub_thumbs_present(thumbs_dir, content_id) {
+    fetch_stub_thumbs_selected(
+        s3,
+        bucket,
+        thumbs_dir,
+        content_id,
+        true,
+        retry_after,
+        &mut None,
+    )
+    .await
+}
+
+/// Fetches `_small.jpg` (always, when missing) and optionally `_medium.jpg`
+/// (`include_medium`, subject to `medium_budget_remaining` when `Some`) for
+/// `content_id` into `thumbs_dir`.
+async fn fetch_stub_thumbs_selected(
+    s3: &impl S3Api,
+    bucket: &str,
+    thumbs_dir: &Path,
+    content_id: &ContentId,
+    include_medium: bool,
+    retry_after: std::time::Duration,
+    medium_budget_remaining: &mut Option<u64>,
+) -> Result<ThumbFetch, TransferError> {
+    let want_small = !stub_small_thumb_present(thumbs_dir, content_id);
+    let want_medium = include_medium
+        && !stub_thumb_path(thumbs_dir, content_id, ThumbSize::Medium).is_file()
+        && medium_budget_remaining.is_none_or(|rem| rem > 0);
+    if !want_small && !want_medium {
         return Ok(ThumbFetch::Present);
     }
     let marker = stub_thumb_missing_marker(thumbs_dir, content_id);
@@ -2339,15 +2373,37 @@ pub async fn fetch_stub_thumbs_with(
     std::fs::create_dir_all(thumbs_dir).map_err(|e| io_err(thumbs_dir, e))?;
 
     let mut fetched_any = false;
-    for size in [ThumbSize::Small, ThumbSize::Medium] {
+    let sizes: &[ThumbSize] = if include_medium {
+        &[ThumbSize::Small, ThumbSize::Medium]
+    } else {
+        &[ThumbSize::Small]
+    };
+    for &size in sizes {
         let dest = stub_thumb_path(thumbs_dir, content_id, size);
         if dest.is_file() {
             continue;
+        }
+        if size == ThumbSize::Medium {
+            if let Some(rem) = *medium_budget_remaining {
+                if rem == 0 {
+                    continue;
+                }
+            }
         }
         let key = thumb_key(content_id, size);
         match s3.get_object(bucket, &key, None).await {
             Ok(output) => {
                 let bytes = output.body.collect_capped(MAX_STUB_THUMB_BYTES).await?;
+                if size == ThumbSize::Medium {
+                    if let Some(rem) = medium_budget_remaining.as_mut() {
+                        let len = bytes.len() as u64;
+                        if len > *rem {
+                            *rem = 0;
+                            continue;
+                        }
+                        *rem -= len;
+                    }
+                }
                 write_atomic(&dest, &bytes)?;
                 fetched_any = true;
             }
@@ -2368,12 +2424,67 @@ pub async fn fetch_stub_thumbs_with(
     })
 }
 
-/// Writes `bytes` to `dest` through a sibling temp file + rename, so a
-/// reader never sees a partial thumb.
+/// Fetches only the `_small.jpg` grid thumbnail for `content_id` into
+/// `thumbs_dir` (independent of `preview_budget_gb` so grid browsing never
+/// re-fetches evicted `_medium.jpg` thumbs).
+pub async fn fetch_stub_small_thumb(
+    s3: &impl S3Api,
+    bucket: &str,
+    thumbs_dir: &Path,
+    content_id: &ContentId,
+) -> Result<ThumbFetch, TransferError> {
+    fetch_stub_thumbs_selected(
+        s3,
+        bucket,
+        thumbs_dir,
+        content_id,
+        false,
+        STUB_THUMB_RETRY_AFTER,
+        &mut None,
+    )
+    .await
+}
+
+/// Writes `bytes` to `dest` through an exclusively created sibling temp file +
+/// rename, so concurrent readers and concurrent writers for the same `dest`
+/// never collide on a shared temporary path or observe a partial write.
 fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), TransferError> {
-    let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| io_err(&tmp, e))?;
-    std::fs::rename(&tmp, dest).map_err(|e| io_err(dest, e))?;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out".to_owned());
+    let pid = std::process::id();
+
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".rr.tmp-{name}-{pid}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_err(&candidate, e)),
+        }
+    };
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_err(&tmp, e));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_err(dest, e));
+    }
     Ok(())
 }
 
@@ -2406,9 +2517,121 @@ pub async fn pump_stub_thumbs(
     cancel: &CancelFlag,
     max_fetches: usize,
 ) -> Result<StubThumbSummary, TransferError> {
+    pump_stub_thumbs_budgeted(db, s3, bucket, thumbs_dir, None, cancel, max_fetches).await
+}
+
+/// Budget-aware [`pump_stub_thumbs`]:
+/// 1. Prioritizes missing `_small.jpg` grid thumbnails first (never gated by
+///    `preview_budget_gb`, so the library grid stays browsable even at a full
+///    or zero preview budget).
+/// 2. Uses any remaining `max_fetches` slots for missing `_medium.jpg`
+///    thumbnails, ordered pinned-first then newest-first, admitting unpinned
+///    `_medium.jpg` fetches only while `(previews_dir, budget_bytes)` has
+///    headroom so eviction-trimmed medium thumbs are never re-downloaded in a
+///    loop.
+pub async fn pump_stub_thumbs_budgeted(
+    db: &SyncDb,
+    s3: &impl S3Api,
+    bucket: &str,
+    thumbs_dir: &Path,
+    preview_budget: Option<(&Path, u64)>,
+    cancel: &CancelFlag,
+    max_fetches: usize,
+) -> Result<StubThumbSummary, TransferError> {
     let mut summary = StubThumbSummary::default();
-    let mut fetches = 0usize;
+    if cancel.is_cancelled() {
+        summary.cancelled = true;
+        return Ok(summary);
+    }
+    if max_fetches == 0 {
+        return Ok(summary);
+    }
+
+    let mut remaining_budget: Option<u64> = match preview_budget {
+        Some((previews_dir, budget_bytes)) => {
+            let used = preview_store_usage_bytes(previews_dir, thumbs_dir).unwrap_or(0);
+            Some(budget_bytes.saturating_sub(used))
+        }
+        None => None,
+    };
+
+    let mut missing_small: Vec<(bool, i64, RelKey, ContentId)> = Vec::new();
+    let mut missing_medium_only: Vec<(bool, i64, RelKey, ContentId)> = Vec::new();
+
     for (rk, record) in db.items_in_state(ItemState::Stub)? {
+        if record.deleted || record.kind != Kind::Original {
+            continue;
+        }
+        let Some(cid) = stub_content_id(&record) else {
+            continue;
+        };
+        if marker_is_fresh(
+            &stub_thumb_missing_marker(thumbs_dir, &cid),
+            STUB_THUMB_RETRY_AFTER,
+        ) {
+            continue;
+        }
+        let mtime_unix = record.mtime_unix_ns.div_euclid(1_000_000_000);
+        let has_small = stub_small_thumb_present(thumbs_dir, &cid);
+        let has_medium = stub_thumb_path(thumbs_dir, &cid, ThumbSize::Medium).is_file()
+            || preview_budget.is_some_and(|(previews_dir, _)| {
+                stub_thumb_path(previews_dir, &cid, ThumbSize::Medium).is_file()
+            });
+        if !has_small {
+            missing_small.push((record.pinned, mtime_unix, rk, cid));
+        } else if !has_medium {
+            missing_medium_only.push((record.pinned, mtime_unix, rk, cid));
+        }
+    }
+
+    let sort_priority = |list: &mut Vec<(bool, i64, RelKey, ContentId)>| {
+        list.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+    };
+    sort_priority(&mut missing_small);
+    sort_priority(&mut missing_medium_only);
+
+    let mut fetches = 0usize;
+    let mut fetched_set: std::collections::HashSet<RelKey> = std::collections::HashSet::new();
+
+    // Pass 1: fetch `_small.jpg` for every stub lacking its grid tile first,
+    // so missing `_medium.jpg` thumbs never starve grid tiles.
+    for (pinned, mtime_unix, rk, cid) in missing_small {
+        if cancel.is_cancelled() {
+            summary.cancelled = true;
+            return Ok(summary);
+        }
+        if fetches >= max_fetches {
+            break;
+        }
+        fetches += 1;
+        match fetch_stub_small_thumb(s3, bucket, thumbs_dir, &cid).await {
+            Ok(ThumbFetch::Fetched) => {
+                if fetched_set.insert(rk.clone()) {
+                    summary.fetched.push(rk.clone());
+                }
+                missing_medium_only.push((pinned, mtime_unix, rk, cid));
+            }
+            Ok(ThumbFetch::NotPublished) => summary.not_published += 1,
+            Ok(ThumbFetch::Present | ThumbFetch::Throttled) => {}
+            Err(e) => {
+                log::warn!("stub thumbs (small): {rk}: {e}");
+                summary.failed.push((rk, e));
+            }
+        }
+    }
+
+    if fetches >= max_fetches {
+        return Ok(summary);
+    }
+
+    // Pass 2: fill `_medium.jpg` with remaining slots, keeping the pinned
+    // exception and stopping unpinned medium fetches once budget is full.
+    sort_priority(&mut missing_medium_only);
+    for (pinned, _, rk, cid) in missing_medium_only {
         if cancel.is_cancelled() {
             summary.cancelled = true;
             break;
@@ -2416,31 +2639,49 @@ pub async fn pump_stub_thumbs(
         if fetches >= max_fetches {
             break;
         }
-        if record.deleted || record.kind != Kind::Original {
-            continue;
-        }
-        let Some(cid) = stub_content_id(&record) else {
-            continue;
-        };
-        if stub_thumbs_present(thumbs_dir, &cid)
-            || marker_is_fresh(
-                &stub_thumb_missing_marker(thumbs_dir, &cid),
-                STUB_THUMB_RETRY_AFTER,
-            )
-        {
+        if !pinned && remaining_budget == Some(0) {
             continue;
         }
         fetches += 1;
-        match fetch_stub_thumbs(s3, bucket, thumbs_dir, &cid).await {
-            Ok(ThumbFetch::Fetched) => summary.fetched.push(rk),
+        let res = if pinned {
+            let mut unlimited = None;
+            fetch_stub_thumbs_selected(
+                s3,
+                bucket,
+                thumbs_dir,
+                &cid,
+                true,
+                STUB_THUMB_RETRY_AFTER,
+                &mut unlimited,
+            )
+            .await
+        } else {
+            fetch_stub_thumbs_selected(
+                s3,
+                bucket,
+                thumbs_dir,
+                &cid,
+                true,
+                STUB_THUMB_RETRY_AFTER,
+                &mut remaining_budget,
+            )
+            .await
+        };
+        match res {
+            Ok(ThumbFetch::Fetched) => {
+                if fetched_set.insert(rk.clone()) {
+                    summary.fetched.push(rk);
+                }
+            }
             Ok(ThumbFetch::NotPublished) => summary.not_published += 1,
             Ok(ThumbFetch::Present | ThumbFetch::Throttled) => {}
             Err(e) => {
-                log::warn!("stub thumbs: {rk}: {e}");
+                log::warn!("stub thumbs (medium): {rk}: {e}");
                 summary.failed.push((rk, e));
             }
         }
     }
+
     Ok(summary)
 }
 
@@ -2526,8 +2767,7 @@ pub async fn fetch_stub_preview_with(
     match s3.get_object(bucket, &key, None).await {
         Ok(output) => {
             let bytes = output.body.collect_capped(MAX_STUB_PREVIEW_BYTES).await?;
-            if bytes.is_empty() || read_software_tag(&bytes).as_deref() != Some(PROXY_SOFTWARE_TAG)
-            {
+            if crate::proxy::validate_proxy_dng(&bytes).is_err() {
                 return Err(TransferError::PreviewInvalid {
                     content_id: content_id.clone(),
                 });
@@ -2574,10 +2814,53 @@ pub async fn pump_stub_previews(
     cancel: &CancelFlag,
     max_fetches: usize,
 ) -> Result<StubPreviewSummary, TransferError> {
+    pump_stub_previews_budgeted(
+        db,
+        s3,
+        bucket,
+        previews_dir,
+        None,
+        prefetch_months,
+        now_unix,
+        cancel,
+        max_fetches,
+    )
+    .await
+}
+
+/// Budget-aware [`pump_stub_previews`]: when `preview_budget`
+/// (`Some((thumbs_dir, budget_bytes))`) is supplied, `pinned` stubs always
+/// prefetch regardless of budget, while unpinned recency prefetches are only
+/// admitted while the resident preview+medium store has remaining budget
+/// headroom — preventing a full budget from downloading and immediately
+/// evicting unpinned proxies every cycle.
+#[allow(clippy::too_many_arguments)]
+pub async fn pump_stub_previews_budgeted(
+    db: &SyncDb,
+    s3: &impl S3Api,
+    bucket: &str,
+    previews_dir: &Path,
+    preview_budget: Option<(&Path, u64)>,
+    prefetch_months: u32,
+    now_unix: i64,
+    cancel: &CancelFlag,
+    max_fetches: usize,
+) -> Result<StubPreviewSummary, TransferError> {
     let mut summary = StubPreviewSummary::default();
+    if cancel.is_cancelled() {
+        summary.cancelled = true;
+        return Ok(summary);
+    }
     if max_fetches == 0 {
         return Ok(summary);
     }
+    let mut remaining_budget: Option<u64> = match preview_budget {
+        Some((thumbs_dir, budget_bytes)) => {
+            let used = preview_store_usage_bytes(previews_dir, thumbs_dir).unwrap_or(0);
+            Some(budget_bytes.saturating_sub(used))
+        }
+        None => None,
+    };
     let cutoff_unix =
         now_unix.saturating_sub((prefetch_months as i64).saturating_mul(PREFETCH_MONTH_SECS));
 
@@ -2595,6 +2878,9 @@ pub async fn pump_stub_previews(
         let mtime_unix = record.mtime_unix_ns.div_euclid(1_000_000_000);
         let eligible = record.pinned || (prefetch_months > 0 && mtime_unix >= cutoff_unix);
         if !eligible {
+            continue;
+        }
+        if !record.pinned && remaining_budget == Some(0) {
             continue;
         }
         let Some(cid) = stub_content_id(&record) else {
@@ -2618,46 +2904,115 @@ pub async fn pump_stub_previews(
             .then_with(|| a.2.cmp(&b.2))
     });
 
-    for (_, _, rk, cid) in candidates.into_iter().take(max_fetches) {
+    let mut fetches = 0usize;
+    for (pinned, _, rk, cid) in candidates {
+        if fetches >= max_fetches {
+            break;
+        }
         if cancel.is_cancelled() {
             summary.cancelled = true;
             break;
         }
-        match fetch_stub_preview(s3, bucket, previews_dir, &cid).await {
-            Ok(PreviewFetch::Fetched) => summary.fetched.push(rk),
-            Ok(PreviewFetch::NotPublished) => summary.not_published += 1,
-            Ok(PreviewFetch::Present | PreviewFetch::Throttled) => {}
-            Err(e) => {
-                log::warn!("stub previews: {rk}: {e}");
-                summary.failed.push((rk, e));
+        if !pinned && remaining_budget == Some(0) {
+            continue;
+        }
+        fetches += 1;
+        if pinned || remaining_budget.is_none() {
+            match fetch_stub_preview(s3, bucket, previews_dir, &cid).await {
+                Ok(PreviewFetch::Fetched) => {
+                    if let Some(rem) = remaining_budget.as_mut() {
+                        let len = std::fs::metadata(stub_preview_path(previews_dir, &cid))
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        *rem = rem.saturating_sub(len);
+                    }
+                    summary.fetched.push(rk);
+                }
+                Ok(PreviewFetch::NotPublished) => summary.not_published += 1,
+                Ok(PreviewFetch::Present | PreviewFetch::Throttled) => {}
+                Err(e) => {
+                    log::warn!("stub previews: {rk}: {e}");
+                    summary.failed.push((rk, e));
+                }
+            }
+        } else {
+            // Unpinned background prefetch with finite remaining budget:
+            // inspect downloaded byte size before installing so an item larger
+            // than the remaining headroom never pushes an already-resident
+            // newer item out of the cache.
+            let marker = stub_preview_missing_marker(previews_dir, &cid);
+            if stub_preview_present(previews_dir, &cid)
+                || marker_is_fresh(&marker, STUB_THUMB_RETRY_AFTER)
+            {
+                continue;
+            }
+            std::fs::create_dir_all(previews_dir).map_err(|e| io_err(previews_dir, e))?;
+            let key = preview_key(&cid);
+            match s3.get_object(bucket, &key, None).await {
+                Ok(output) => {
+                    let bytes = match output.body.collect_capped(MAX_STUB_PREVIEW_BYTES).await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let err = TransferError::from(e);
+                            log::warn!("stub previews: {rk}: {err}");
+                            summary.failed.push((rk, err));
+                            continue;
+                        }
+                    };
+                    if crate::proxy::validate_proxy_dng(&bytes).is_err() {
+                        let err = TransferError::PreviewInvalid {
+                            content_id: cid.clone(),
+                        };
+                        log::warn!("stub previews: {rk}: {err}");
+                        summary.failed.push((rk, err));
+                        continue;
+                    }
+                    let len = bytes.len() as u64;
+                    if let Some(rem) = remaining_budget.as_mut() {
+                        if len > *rem {
+                            *rem = 0;
+                            continue;
+                        }
+                        *rem -= len;
+                    }
+                    let dest = stub_preview_path(previews_dir, &cid);
+                    if let Err(e) = write_atomic(&dest, &bytes) {
+                        log::warn!("stub previews: {rk}: {e}");
+                        summary.failed.push((rk, e));
+                        continue;
+                    }
+                    let _ = std::fs::remove_file(&marker);
+                    summary.fetched.push(rk);
+                }
+                Err(e) if e.is_no_such_key() => {
+                    let _ = std::fs::write(&marker, b"");
+                    let _ = crate::mtime::set_mtime(&marker, std::time::SystemTime::now());
+                    summary.not_published += 1;
+                }
+                Err(e) => {
+                    let err = TransferError::from(e);
+                    log::warn!("stub previews: {rk}: {err}");
+                    summary.failed.push((rk, err));
+                }
             }
         }
     }
     Ok(summary)
 }
 
-/// Enforces the §3.5 / §4.3 `preview_budget_gb` LRU cap over durable smart
-/// previews (`previews_dir/*.pxy.dng`) and medium thumbnails
-/// (`thumbs_dir/*_medium.jpg`). Small thumbnails (`*_small.jpg`) are
-/// deliberately excluded so the whole-library grid stays browsable (§3.5).
-/// Files whose `<content_id>` is in `protected` (e.g. pinned items or the
-/// preview currently being opened) are counted toward the resident total but
-/// never evicted. Returns the number of bytes reclaimed.
-pub fn evict_preview_store(
+struct PreviewStoreFile {
+    path: PathBuf,
+    stem: String,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+fn collect_preview_store_files(
     previews_dir: &Path,
     thumbs_dir: &Path,
-    budget_bytes: u64,
-    protected: &std::collections::HashSet<ContentId>,
-) -> std::io::Result<u64> {
-    struct Entry {
-        path: PathBuf,
-        len: u64,
-        modified: std::time::SystemTime,
-        evictable: bool,
-    }
-
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut collect = |dir: &Path, suffix: &str| -> std::io::Result<()> {
+) -> std::io::Result<Vec<PreviewStoreFile>> {
+    let mut entries: Vec<PreviewStoreFile> = Vec::new();
+    let mut collect = |dir: &Path, suffixes: &[&str]| -> std::io::Result<()> {
         let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2669,7 +3024,11 @@ pub fn evict_preview_store(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Some(stem) = name.strip_suffix(suffix) else {
+            let Some(stem) = suffixes
+                .iter()
+                .find_map(|sfx| name.strip_suffix(sfx))
+                .map(str::to_owned)
+            else {
                 continue;
             };
             let Ok(meta) = item.metadata() else {
@@ -2678,26 +3037,57 @@ pub fn evict_preview_store(
             if !meta.is_file() {
                 continue;
             }
-            let is_protected = protected.iter().any(|cid| cid.as_str() == stem);
-            entries.push(Entry {
+            entries.push(PreviewStoreFile {
                 path,
+                stem,
                 len: meta.len(),
                 modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                evictable: !is_protected,
             });
         }
         Ok(())
     };
 
-    collect(previews_dir, PROXY_FILE_SUFFIX)?;
-    collect(thumbs_dir, "_medium.jpg")?;
+    collect(previews_dir, &[PROXY_FILE_SUFFIX, "_medium.jpg"])?;
+    if thumbs_dir != previews_dir {
+        collect(thumbs_dir, &["_medium.jpg"])?;
+    }
+    Ok(entries)
+}
+
+/// Total resident bytes currently counted against `preview_budget_gb`:
+/// `previews_dir/*.pxy.dng`, `previews_dir/*_medium.jpg`, and
+/// `thumbs_dir/*_medium.jpg` (`*_small.jpg` grid thumbnails are excluded).
+pub fn preview_store_usage_bytes(previews_dir: &Path, thumbs_dir: &Path) -> std::io::Result<u64> {
+    Ok(collect_preview_store_files(previews_dir, thumbs_dir)?
+        .iter()
+        .map(|e| e.len)
+        .sum())
+}
+
+/// Enforces the §3.5 / §4.3 `preview_budget_gb` LRU cap over durable smart
+/// previews (`previews_dir/*.pxy.dng`) and medium thumbnails
+/// (`previews_dir/*_medium.jpg` and `thumbs_dir/*_medium.jpg`). Small
+/// thumbnails (`*_small.jpg`) are deliberately excluded so the whole-library
+/// grid stays browsable (§3.5). Files whose `<content_id>` is in `protected`
+/// (e.g. pinned items or the preview currently being opened) are counted
+/// toward the resident total but never evicted. Returns the number of bytes
+/// reclaimed.
+pub fn evict_preview_store(
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    budget_bytes: u64,
+    protected: &std::collections::HashSet<ContentId>,
+) -> std::io::Result<u64> {
+    let mut entries = collect_preview_store_files(previews_dir, thumbs_dir)?;
 
     let mut total: u64 = entries.iter().map(|e| e.len).sum();
     if total <= budget_bytes {
         return Ok(0);
     }
 
-    entries.retain(|e| e.evictable);
+    let protected_ids: std::collections::HashSet<&str> =
+        protected.iter().map(ContentId::as_str).collect();
+    entries.retain(|e| !protected_ids.contains(e.stem.as_str()));
     entries.sort_by(|a, b| {
         a.modified
             .cmp(&b.modified)
