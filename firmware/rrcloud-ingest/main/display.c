@@ -325,14 +325,15 @@ static bool rpi_present(int y1, int y2)
         rpi_swap_gen = __atomic_load_n(&rpi_frame_gen, __ATOMIC_ACQUIRE);
         rpi_swap_pending = true;
     }
-    int64_t t0 = esp_timer_get_time(), deadline = t0 + 100000;
+    int64_t deadline = esp_timer_get_time() + 100000;
     while (!rpi_swap_ready()) {
-        int64_t rem_us = deadline - esp_timer_get_time();
+        int64_t w0 = esp_timer_get_time(), rem_us = deadline - w0;
         if (rem_us <= 0) break;
         TickType_t ticks = pdMS_TO_TICKS((rem_us + 999) / 1000);
-        if (xSemaphoreTake(vsync_sem, ticks ? ticks : 1) != pdTRUE) break;
+        BaseType_t ok = xSemaphoreTake(vsync_sem, ticks ? ticks : 1);
+        rpi_vsync_wait_us += esp_timer_get_time() - w0;
+        if (ok != pdTRUE) break;
     }
-    rpi_vsync_wait_us += esp_timer_get_time() - t0;
     return rpi_swap_ready();
 }
 
@@ -763,6 +764,7 @@ static void lvgl_task(void *arg)
         int64_t dt = esp_timer_get_time() - t0;
 #if CONFIG_RRC_DISPLAY_RPI_DSI
         dt -= rpi_vsync_wait_us - blocked0;
+        if (dt < 0) dt = 0;
 #endif
         lv_lock();
         ui_load.busy_us += dt; ui_load.calls++;
