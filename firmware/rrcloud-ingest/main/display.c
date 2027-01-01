@@ -271,40 +271,69 @@ static esp_lcd_rpi_dsi_config_t rpi_cfg;
 static uint8_t *rpi_fbs[2];
 static uint8_t *rpi_fb;       /* the back buffer: the one to draw into */
 static int rpi_dirty_y1 = INT32_MAX, rpi_dirty_y2 = -1;   /* native rows drawn since the last swap */
+static DRAM_ATTR uint32_t rpi_frame_gen;   /* bumped by rpi_on_refresh_done after each DMA restart */
+static uint32_t rpi_swap_gen;              /* rpi_frame_gen when the pending swap was requested */
+static bool rpi_swap_pending, rpi_flush_dropped;
 static int64_t rpi_vsync_wait_us;   /* time rpi_present() spent blocked, for display_ui_load() */
 
 static bool IRAM_ATTR rpi_on_refresh_done(esp_lcd_panel_handle_t p, esp_lcd_dpi_panel_event_data_t *ed, void *ctx)
 {
     (void)p; (void)ed; (void)ctx;
+    __atomic_add_fetch(&rpi_frame_gen, 1, __ATOMIC_SEQ_CST);
     BaseType_t woken = pdFALSE;
     xSemaphoreGiveFromISR(vsync_sem, &woken);
     return woken == pdTRUE;
 }
 
-/* Show the back buffer, of which native rows y1..y2 changed, and make the buffer that
- * was showing the new back buffer with the same rows brought up to date. Called under
- * the LVGL lock. The driver switches buffers when the frame it is sending ends, so the
- * wait is one frame, two when the request lands on a boundary; the timeout only matters
- * if the stream has stopped. */
-static void rpi_present(int y1, int y2)
+/* Complete an in-flight swap once two frame-done callbacks have fired after cur_fb_index
+ * was updated. The driver's ISR reads cur_fb_index and restarts DMA before invoking
+ * rpi_on_refresh_done, so the first callback after the request may still have restarted
+ * DMA on the old buffer; the second is guaranteed to be scanning shown and to have
+ * released next. Until then neither buffer is safe for the CPU to write. */
+static bool rpi_swap_ready(void)
 {
-    if (!panel || !rpi_fb || y2 < y1) return;
+    if (!rpi_swap_pending) return true;
+    if ((uint32_t)(__atomic_load_n(&rpi_frame_gen, __ATOMIC_ACQUIRE) - rpi_swap_gen) < 2) return false;
     const size_t row = BOARD_LCD_H_RES * RPI_BPP;
     uint8_t *shown = rpi_fb, *next = rpi_fb == rpi_fbs[0] ? rpi_fbs[1] : rpi_fbs[0];
-    esp_lcd_panel_draw_bitmap(panel, 0, y1, BOARD_LCD_H_RES, y2 + 1, shown + (size_t)y1 * row);   /* writes the rows back from the cache and switches */
-    int64_t t0 = esp_timer_get_time();
-    xSemaphoreTake(vsync_sem, 0);   /* a boundary before the switch was requested does not count */
-    xSemaphoreTake(vsync_sem, pdMS_TO_TICKS(50));
-    /* The driver's interrupt reads which buffer to send next before it reports the
-     * boundary, and runs on the other core: a boundary reported right after the request
-     * may have restarted on the old buffer. Wait for the next one then. */
-    if (esp_timer_get_time() - t0 < 1000) xSemaphoreTake(vsync_sem, pdMS_TO_TICKS(50));
-    rpi_vsync_wait_us += esp_timer_get_time() - t0;
-    memcpy(next + (size_t)y1 * row, shown + (size_t)y1 * row, (size_t)(y2 - y1 + 1) * row);
-    /* now, because a later swap only writes back the rows drawn for it */
-    esp_cache_msync(next + (size_t)y1 * row, (size_t)(y2 - y1 + 1) * row, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    if (rpi_dirty_y2 >= rpi_dirty_y1) {
+        size_t off = (size_t)rpi_dirty_y1 * row, len = (size_t)(rpi_dirty_y2 - rpi_dirty_y1 + 1) * row;
+        memcpy(next + off, shown + off, len);
+        /* now, because a later swap only writes back the rows drawn for it */
+        esp_cache_msync(next + off, len, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    }
     rpi_fb = next;
     rpi_dirty_y1 = INT32_MAX; rpi_dirty_y2 = -1;
+    rpi_swap_pending = false;
+    return true;
+}
+
+/* Show the back buffer, of which native rows y1..y2 changed, and make the buffer that
+ * was showing the new back buffer with the same rows brought up to date. Called under
+ * the LVGL lock. On timeout (only if the stream has stopped), rpi_swap_pending stays set
+ * so subsequent draws and copies hold off rather than writing a potentially live buffer. */
+static bool rpi_present(int y1, int y2)
+{
+    if (!panel || !rpi_fb) return false;
+    if (!rpi_swap_pending) {
+        if (y2 < y1) return true;
+        const size_t row = BOARD_LCD_H_RES * RPI_BPP;
+        rpi_dirty_y1 = y1; rpi_dirty_y2 = y2;
+        xSemaphoreTake(vsync_sem, 0);
+        if (esp_lcd_panel_draw_bitmap(panel, 0, y1, BOARD_LCD_H_RES, y2 + 1, rpi_fb + (size_t)y1 * row) != ESP_OK) return false;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        rpi_swap_gen = __atomic_load_n(&rpi_frame_gen, __ATOMIC_ACQUIRE);
+        rpi_swap_pending = true;
+    }
+    int64_t t0 = esp_timer_get_time(), deadline = t0 + 100000;
+    while (!rpi_swap_ready()) {
+        int64_t rem_us = deadline - esp_timer_get_time();
+        if (rem_us <= 0) break;
+        TickType_t ticks = pdMS_TO_TICKS((rem_us + 999) / 1000);
+        if (xSemaphoreTake(vsync_sem, ticks ? ticks : 1) != pdTRUE) break;
+    }
+    rpi_vsync_wait_us += esp_timer_get_time() - t0;
+    return rpi_swap_ready();
 }
 
 static int rpi_last_bl_raw = -1;
@@ -345,6 +374,7 @@ static esp_err_t rpi_panel_up(void)
     }
     rpi_fb = rpi_fbs[1];   /* the driver starts on the first */
     rpi_dirty_y1 = INT32_MAX; rpi_dirty_y2 = -1;
+    rpi_swap_pending = false; rpi_flush_dropped = false;
     return ESP_OK;
 }
 
@@ -413,6 +443,7 @@ void display_dsi_test_pattern(bool on)
     if (!rpi_fb) { lv_unlock(); return; }
     pattern_hold = on;
     if (!on) { lv_obj_invalidate(lv_screen_active()); lv_unlock(); return; }
+    if (!rpi_swap_ready() && !rpi_present(0, -1)) { lv_unlock(); return; }
     memset(rpi_fb, 0, BOARD_LCD_H_RES * BOARD_LCD_V_RES * RPI_BPP);
     for (int y = 0; y < BOARD_LCD_V_RES; y++) {
         uint8_t *row = rpi_fb + (size_t)y * BOARD_LCD_H_RES * RPI_BPP;
@@ -496,6 +527,8 @@ esp_err_t display_dsi_retime(const display_dsi_timing_t *t)
     touch = NULL;
     panel = NULL;
     rpi_fb = NULL;
+    rpi_swap_pending = false;
+    rpi_flush_dropped = false;
     esp_lcd_rpi_dsi_stop(rpi);
     rpi = NULL;
     esp_err_t e = rpi_panel_up();
@@ -516,6 +549,7 @@ esp_err_t display_dsi_retime(const display_dsi_timing_t *t)
 static void flush_rotated_cb(lv_display_t *d, const lv_area_t *area, uint8_t *px)
 {
     if (pattern_hold || !rpi_fb) { lv_display_flush_ready(d); return; }   /* held pattern, or a re-time that failed */
+    if (!rpi_swap_ready()) { rpi_flush_dropped = true; lv_display_flush_ready(d); return; }
     lv_area_t a = *area;
     int32_t w = lv_area_get_width(&a), h = lv_area_get_height(&a);
     lv_color_format_t cf = lv_display_get_color_format(d);
@@ -717,6 +751,12 @@ static void lvgl_task(void *arg)
     for (;;) {
         int64_t t0 = esp_timer_get_time();
 #if CONFIG_RRC_DISPLAY_RPI_DSI
+        lv_lock();
+        if (rpi_swap_ready() && rpi_flush_dropped) {
+            rpi_flush_dropped = false;
+            if (disp && lv_display_get_screen_active(disp)) lv_obj_invalidate(lv_display_get_screen_active(disp));
+        }
+        lv_unlock();
         int64_t blocked0 = rpi_vsync_wait_us;
 #endif
         uint32_t wait = lv_timer_handler();

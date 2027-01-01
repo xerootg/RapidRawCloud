@@ -463,9 +463,11 @@ static void update_statusbar(void)
  * seconds), and a black screen that ignores touches must not last that long. */
 #define WAKE_STATUS_WAIT_MS 1000
 static bool shield_released, wake_pending;
+static uintptr_t wake_gen;
 static lv_timer_t *wake_timer;
 
 static void shield_drop_if_ready(void);
+static void poll_status(void);
 
 static void wake_timeout_cb(lv_timer_t *t)
 {
@@ -477,6 +479,7 @@ static void wake_timeout_cb(lv_timer_t *t)
 
 static void wake_wait_start(void)
 {
+    wake_gen++;
     wake_pending = true;
     if (wake_timer) lv_timer_delete(wake_timer);
     wake_timer = lv_timer_create(wake_timeout_cb, WAKE_STATUS_WAIT_MS, NULL);
@@ -497,8 +500,13 @@ static void shield_drop_if_ready(void)
 
 static void status_loaded(int status, const cJSON *json, void *ud)
 {
-    (void)ud;
     status_inflight = false;
+    /* A fetch issued before sleep (or an earlier wake) carries pre-wake state: do not
+     * let it drop the wake shield or overwrite status, and kick off a post-wake fetch. */
+    if ((uintptr_t)ud != wake_gen) {
+        poll_status();
+        return;
+    }
     if (status == 200 && json) {
         cJSON_Delete(status_doc);
         status_doc = cJSON_Duplicate(json, true);
@@ -510,12 +518,19 @@ static void status_loaded(int status, const cJSON *json, void *ud)
     shield_drop_if_ready();
 }
 
+static void poll_status(void)
+{
+    if (asleep || status_inflight) return;
+    status_inflight = true;
+    ui_req_global("GET", "/api/status", NULL, status_loaded, (void *)wake_gen);
+}
+
 static void poll_cb(lv_timer_t *t)
 {
     static uint32_t polls;
     (void)t;
     if (asleep) return;
-    if (!status_inflight) { status_inflight = true; ui_req_global("GET", "/api/status", NULL, status_loaded, NULL); }
+    poll_status();
     /* The web page and the BLE app change settings too: re-read the config every
      * 15 s (an in-memory JSON encode on the dock) so the screen never shows stale values. */
     if (!config_doc || ++polls % 15 == 0) ui_config_reload();
@@ -719,6 +734,7 @@ static void go_sleep(void)
         if (ui_editor_is_open()) ui_editor_done(NULL);
         ui_nav_rebuild();
     }
+    wake_gen++;
     shield_released = false;
     wake_wait_stop();
     if (!shield) {
