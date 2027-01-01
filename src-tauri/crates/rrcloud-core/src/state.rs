@@ -2711,6 +2711,22 @@ impl StateTxn<'_> {
         read_item(&items, relkey)
     }
 
+    /// [`SyncDb::iter_items`] within this transaction (sees the
+    /// transaction's own uncommitted writes).
+    pub fn iter_items(&self) -> Result<Vec<(RelKey, ItemRecord)>, StateError> {
+        let items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in items.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            let raw = key.value();
+            out.push((
+                from_stored_str_at(raw, raw)?,
+                from_json_at(raw, value.value())?,
+            ));
+        }
+        Ok(out)
+    }
+
     /// [`SyncDb::has_applied`] within this transaction — the §2.2 apply
     /// loop's dedup check, inside the same commit as the apply itself.
     pub fn has_applied(&self, device: &DeviceId, seq: u64) -> Result<bool, StateError> {

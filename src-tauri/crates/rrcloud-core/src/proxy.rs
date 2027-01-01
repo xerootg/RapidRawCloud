@@ -798,6 +798,34 @@ pub fn read_as_shot_exposure(dng_bytes: &[u8]) -> Option<AsShotExposure> {
     }
 }
 
+/// A tiny LinearRaw proxy written by the real DNG writer, built the way
+/// `generate_proxy_with` builds one (no corpus needed). Exposed for
+/// cross-crate integration tests (`src-tauri/tests/`).
+#[doc(hidden)]
+pub fn synthetic_proxy_dng(as_shot_exposure: &AsShotExposure) -> Vec<u8> {
+    let (w, h) = (8usize, 6usize);
+    let pix = PixU16::new_with(vec![1000u16; w * h * 3], w * 3, h);
+    let mut raw = RawImage::new(
+        rawler::decoders::Camera::default(),
+        pix,
+        3,
+        [1.0, 1.0, 1.0, f32::NAN],
+        RawPhotometricInterpretation::LinearRaw,
+        Some(BlackLevel::new(&[0u32, 0, 0], 1, 1, 3)),
+        Some(WhiteLevel(vec![PROXY_WHITE_LEVEL as u32; 3])),
+        false,
+    );
+    raw.bps = 16;
+    write_proxy_dng(
+        &raw,
+        &rawler::decoders::RawMetadata::default(),
+        Orientation::Normal,
+        None,
+        as_shot_exposure,
+    )
+    .expect("write synthetic proxy")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,32 +856,6 @@ mod tests {
         let nominal = PROXY_WHITE_LEVEL as f32 / u16::MAX as f32;
         assert!((nominal - 0.5).abs() < 0.01, "nominal white ≈ 0.5");
         assert_eq!(PROXY_BLACK_LEVEL, 0);
-    }
-
-    /// A tiny LinearRaw proxy written by the real DNG writer, built the way
-    /// `generate_proxy_with` builds one (no corpus needed).
-    fn synthetic_proxy_dng(as_shot_exposure: &AsShotExposure) -> Vec<u8> {
-        let (w, h) = (8usize, 6usize);
-        let pix = PixU16::new_with(vec![1000u16; w * h * 3], w * 3, h);
-        let mut raw = RawImage::new(
-            rawler::decoders::Camera::default(),
-            pix,
-            3,
-            [1.0, 1.0, 1.0, f32::NAN],
-            RawPhotometricInterpretation::LinearRaw,
-            Some(BlackLevel::new(&[0u32, 0, 0], 1, 1, 3)),
-            Some(WhiteLevel(vec![PROXY_WHITE_LEVEL as u32; 3])),
-            false,
-        );
-        raw.bps = 16;
-        write_proxy_dng(
-            &raw,
-            &rawler::decoders::RawMetadata::default(),
-            Orientation::Normal,
-            None,
-            as_shot_exposure,
-        )
-        .expect("write synthetic proxy")
     }
 
     /// §4.4: the original's as-shot exposure survives the DNG writer and is

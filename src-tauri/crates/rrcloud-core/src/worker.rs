@@ -1535,6 +1535,8 @@ async fn backfill_known_previews(
         put_preview.key = preview_key(&content_id);
         put_preview.blake3 = Some(preview_hash);
         put_preview.size = Some(preview_len);
+        put_preview.w = Some(orig_w);
+        put_preview.h = Some(orig_h);
         let mut put_thumb_small = tmpl.clone();
         put_thumb_small.kind = Kind::Thumb;
         put_thumb_small.key = thumb_key(&content_id, ThumbSize::Small);

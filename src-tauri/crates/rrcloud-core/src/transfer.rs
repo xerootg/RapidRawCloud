@@ -227,7 +227,8 @@ use md5::{Digest as _, Md5};
 
 use crate::clock::VersionVector;
 use crate::journal::{JournalEntry, Kind, Op, JOURNAL_VERSION};
-use crate::keys::{library_key, sidecar_key, thumb_key, RelKey, ThumbSize};
+use crate::keys::{library_key, preview_key, sidecar_key, thumb_key, RelKey, ThumbSize};
+use crate::proxy::{read_software_tag, PROXY_FILE_SUFFIX, PROXY_SOFTWARE_TAG};
 use crate::publisher::{enqueue_entry_in, PublisherError};
 use crate::s3::{
     ByteRange, CompletedPart, ListMultipartUploadsRequest, ListPartsRequest, PartBody,
@@ -446,6 +447,15 @@ pub enum TransferError {
     /// [`MIN_PART_SIZE`]).
     #[error("invalid transfer config: {0}")]
     InvalidConfig(String),
+
+    /// A fetched smart preview failed format validation (§4.2 `Software =
+    /// RapidRawCloud/pxy1` tag check): the object was not installed into the
+    /// durable preview store.
+    #[error("smart preview for content {content_id} is not a valid RapidRawCloud proxy DNG")]
+    PreviewInvalid {
+        /// The content identity requested.
+        content_id: ContentId,
+    },
 }
 
 /// What the §2.4 setup probe learned about the backend.
@@ -2432,6 +2442,285 @@ pub async fn pump_stub_thumbs(
         }
     }
     Ok(summary)
+}
+
+// ---------------------------------------------------------------------------
+// §4.3 / §4.4 smart-preview (`.pxy.dng`) download, recency prefetch, and
+// `preview_budget_gb` LRU store eviction.
+// ---------------------------------------------------------------------------
+
+/// Cap on one smart-preview `.pxy.dng` object. A 2560 px 16-bit 3-channel
+/// lossless-JPEG DNG is typically 6–15 MiB (and at most ~38 MiB even
+/// uncompressed); 64 MiB bounds a hostile or mislabeled bucket object before
+/// reading it into memory (`tests/download_size_cap.rs` threat model).
+pub const MAX_STUB_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+
+/// Seconds per prefetch "month" in `preview_prefetch_months` (§4.3).
+const PREFETCH_MONTH_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// The local file a stub's fetched smart preview lives at (§4.3):
+/// `<previews_dir>/<content_id>.pxy.dng`.
+pub fn stub_preview_path(previews_dir: &Path, content_id: &ContentId) -> PathBuf {
+    previews_dir.join(format!("{}{PROXY_FILE_SUFFIX}", content_id.as_str()))
+}
+
+/// `true` when the `.pxy.dng` smart preview for `content_id` is present and
+/// non-empty in `previews_dir`.
+pub fn stub_preview_present(previews_dir: &Path, content_id: &ContentId) -> bool {
+    std::fs::metadata(stub_preview_path(previews_dir, content_id))
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Negative-cache marker written when the bucket has no `.pxy.dng` for
+/// `content_id` yet; its mtime is when we last asked.
+fn stub_preview_missing_marker(previews_dir: &Path, content_id: &ContentId) -> PathBuf {
+    previews_dir.join(format!("{}.noproxy", content_id.as_str()))
+}
+
+/// The outcome of one [`fetch_stub_preview`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewFetch {
+    /// The `.pxy.dng` was already present locally (its mtime was bumped for LRU).
+    Present,
+    /// The `.pxy.dng` was downloaded, tag-validated, and atomically installed.
+    Fetched,
+    /// The bucket has no `.pxy.dng` for this content yet. A `.noproxy` marker
+    /// throttles repeat requests.
+    NotPublished,
+    /// A recent `NotPublished` marker is still fresh; the bucket was not asked.
+    Throttled,
+}
+
+/// Fetches `.rrcloud/v1/previews/<content_id>.pxy.dng` into `previews_dir`
+/// (§4.3 on-open fetch and recency prefetch), validating the §4.2
+/// `RapidRawCloud/pxy1` DNG `Software` tag before atomic installation.
+pub async fn fetch_stub_preview(
+    s3: &impl S3Api,
+    bucket: &str,
+    previews_dir: &Path,
+    content_id: &ContentId,
+) -> Result<PreviewFetch, TransferError> {
+    fetch_stub_preview_with(s3, bucket, previews_dir, content_id, STUB_THUMB_RETRY_AFTER).await
+}
+
+/// [`fetch_stub_preview`] with an explicit negative-cache lifetime.
+pub async fn fetch_stub_preview_with(
+    s3: &impl S3Api,
+    bucket: &str,
+    previews_dir: &Path,
+    content_id: &ContentId,
+    retry_after: std::time::Duration,
+) -> Result<PreviewFetch, TransferError> {
+    let dest = stub_preview_path(previews_dir, content_id);
+    if stub_preview_present(previews_dir, content_id) {
+        let _ = crate::mtime::set_mtime(&dest, std::time::SystemTime::now());
+        return Ok(PreviewFetch::Present);
+    }
+    let marker = stub_preview_missing_marker(previews_dir, content_id);
+    if marker_is_fresh(&marker, retry_after) {
+        return Ok(PreviewFetch::Throttled);
+    }
+    std::fs::create_dir_all(previews_dir).map_err(|e| io_err(previews_dir, e))?;
+
+    let key = preview_key(content_id);
+    match s3.get_object(bucket, &key, None).await {
+        Ok(output) => {
+            let bytes = output.body.collect_capped(MAX_STUB_PREVIEW_BYTES).await?;
+            if bytes.is_empty() || read_software_tag(&bytes).as_deref() != Some(PROXY_SOFTWARE_TAG)
+            {
+                return Err(TransferError::PreviewInvalid {
+                    content_id: content_id.clone(),
+                });
+            }
+            write_atomic(&dest, &bytes)?;
+            let _ = std::fs::remove_file(&marker);
+            Ok(PreviewFetch::Fetched)
+        }
+        Err(e) if e.is_no_such_key() => {
+            let _ = std::fs::write(&marker, b"");
+            let _ = crate::mtime::set_mtime(&marker, std::time::SystemTime::now());
+            Ok(PreviewFetch::NotPublished)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What one [`pump_stub_previews`] pass did.
+#[derive(Debug, Default)]
+pub struct StubPreviewSummary {
+    /// Stubs whose `.pxy.dng` smart preview was fetched this pass.
+    pub fetched: Vec<RelKey>,
+    /// Stubs the bucket has no smart preview for yet (marker written).
+    pub not_published: usize,
+    /// Stubs whose fetch failed with a transport/I/O/validation error.
+    pub failed: Vec<(RelKey, TransferError)>,
+    /// `true` when the pass stopped early on the [`CancelFlag`].
+    pub cancelled: bool,
+}
+
+/// Prefetches smart previews (`.pxy.dng`) for `Stub` originals within the
+/// §4.3 recency window (`prefetch_months`, plus any `pinned` stubs regardless
+/// of age), newest first, bounded to `max_fetches` network round-trips per
+/// pass. When `prefetch_months == 0`, only `pinned` stubs are prefetched in
+/// the background (unpinned stubs still fetch on first editor open).
+#[allow(clippy::too_many_arguments)]
+pub async fn pump_stub_previews(
+    db: &SyncDb,
+    s3: &impl S3Api,
+    bucket: &str,
+    previews_dir: &Path,
+    prefetch_months: u32,
+    now_unix: i64,
+    cancel: &CancelFlag,
+    max_fetches: usize,
+) -> Result<StubPreviewSummary, TransferError> {
+    let mut summary = StubPreviewSummary::default();
+    if max_fetches == 0 {
+        return Ok(summary);
+    }
+    let cutoff_unix =
+        now_unix.saturating_sub((prefetch_months as i64).saturating_mul(PREFETCH_MONTH_SECS));
+
+    let mut candidates: Vec<(bool, i64, RelKey, ContentId)> = Vec::new();
+    for (rk, record) in db.items_in_state(ItemState::Stub)? {
+        if record.deleted || record.kind != Kind::Original {
+            continue;
+        }
+        let (Some(w), Some(h)) = (record.w, record.h) else {
+            continue;
+        };
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let mtime_unix = record.mtime_unix_ns.div_euclid(1_000_000_000);
+        let eligible = record.pinned || (prefetch_months > 0 && mtime_unix >= cutoff_unix);
+        if !eligible {
+            continue;
+        }
+        let Some(cid) = stub_content_id(&record) else {
+            continue;
+        };
+        if stub_preview_present(previews_dir, &cid)
+            || marker_is_fresh(
+                &stub_preview_missing_marker(previews_dir, &cid),
+                STUB_THUMB_RETRY_AFTER,
+            )
+        {
+            continue;
+        }
+        candidates.push((record.pinned, mtime_unix, rk, cid));
+    }
+
+    // Pinned items first, then most recent photos first, deterministic relkey tiebreak.
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    for (_, _, rk, cid) in candidates.into_iter().take(max_fetches) {
+        if cancel.is_cancelled() {
+            summary.cancelled = true;
+            break;
+        }
+        match fetch_stub_preview(s3, bucket, previews_dir, &cid).await {
+            Ok(PreviewFetch::Fetched) => summary.fetched.push(rk),
+            Ok(PreviewFetch::NotPublished) => summary.not_published += 1,
+            Ok(PreviewFetch::Present | PreviewFetch::Throttled) => {}
+            Err(e) => {
+                log::warn!("stub previews: {rk}: {e}");
+                summary.failed.push((rk, e));
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Enforces the §3.5 / §4.3 `preview_budget_gb` LRU cap over durable smart
+/// previews (`previews_dir/*.pxy.dng`) and medium thumbnails
+/// (`thumbs_dir/*_medium.jpg`). Small thumbnails (`*_small.jpg`) are
+/// deliberately excluded so the whole-library grid stays browsable (§3.5).
+/// Files whose `<content_id>` is in `protected` (e.g. pinned items or the
+/// preview currently being opened) are counted toward the resident total but
+/// never evicted. Returns the number of bytes reclaimed.
+pub fn evict_preview_store(
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    budget_bytes: u64,
+    protected: &std::collections::HashSet<ContentId>,
+) -> std::io::Result<u64> {
+    struct Entry {
+        path: PathBuf,
+        len: u64,
+        modified: std::time::SystemTime,
+        evictable: bool,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut collect = |dir: &Path, suffix: &str| -> std::io::Result<()> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for item in rd {
+            let item = item?;
+            let path = item.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(suffix) else {
+                continue;
+            };
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let is_protected = protected.iter().any(|cid| cid.as_str() == stem);
+            entries.push(Entry {
+                path,
+                len: meta.len(),
+                modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                evictable: !is_protected,
+            });
+        }
+        Ok(())
+    };
+
+    collect(previews_dir, PROXY_FILE_SUFFIX)?;
+    collect(thumbs_dir, "_medium.jpg")?;
+
+    let mut total: u64 = entries.iter().map(|e| e.len).sum();
+    if total <= budget_bytes {
+        return Ok(0);
+    }
+
+    entries.retain(|e| e.evictable);
+    entries.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut reclaimed = 0u64;
+    for entry in entries {
+        if total <= budget_bytes {
+            break;
+        }
+        match std::fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total = total.saturating_sub(entry.len);
+                reclaimed = reclaimed.saturating_add(entry.len);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                total = total.saturating_sub(entry.len);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(reclaimed)
 }
 
 /// The §3.5 temp file a download streams into: `.rr.part-<name>` next to

@@ -991,12 +991,17 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
             return Ok(());
         }
         let class = classify_key(&entry.key);
+        if entry.op == Op::Put && entry.kind == Kind::Preview {
+            if let KeyClass::Preview { content_id } = &class {
+                return self.apply_preview_put(txn, entry, content_id);
+            }
+        }
         let (kind, image) = match &class {
             KeyClass::Original { relkey } => (Kind::Original, relkey.clone()),
             KeyClass::Sidecar { relkey, .. } => (Kind::Sidecar, relkey.clone()),
             KeyClass::Xmp { relkey } => (Kind::Xmp, relkey.clone()),
-            // preview/thumb/thumbpack/albums/presets keys (download policy
-            // is P2), control-plane keys and foreign/unclassifiable keys:
+            // thumb/thumbpack/albums/presets keys, Del on preview,
+            // control-plane keys and foreign/unclassifiable keys:
             // recorded as applied with no state effects.
             _ => return Ok(()),
         };
@@ -1016,6 +1021,94 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
     }
 
     // -- put ----------------------------------------------------------------
+
+    /// §4.3/§4.4 smart-preview backfill metadata: when a preview writer (the
+    /// §6 headless worker or an importing client) publishes a `Kind::Preview`
+    /// `put` carrying the measured `(w, h)` of the original's `content_id`,
+    /// fill in missing `(w, h, content_id)` on any live `Kind::Original`
+    /// record whose bytes match `content_id` (and has no uncommitted upload
+    /// intent in flight). Producers that upload raw bytes without decoding
+    /// them (the ESP32-P4 dock, Android DCIM watch) publish originals with
+    /// `w: None, h: None`; adopting the worker's measured dimensions here
+    /// unlocks §4.4 proxy edit mode without hydrating the full RAW.
+    fn apply_preview_put(
+        &mut self,
+        txn: &StateTxn<'_>,
+        entry: &JournalEntry,
+        content_id: &ContentId,
+    ) -> Result<(), EngineError> {
+        let (Some(w), Some(h)) = (entry.w, entry.h) else {
+            return Ok(());
+        };
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        if let Some(entry_cid) = &entry.content_id {
+            if entry_cid != content_id {
+                return Ok(());
+            }
+        }
+        for (rk, record) in txn.iter_items()? {
+            if record.deleted || record.kind != Kind::Original || record.admitted_vv.is_some() {
+                continue;
+            }
+            let matches_cid = record
+                .content_id
+                .as_ref()
+                .cloned()
+                .or_else(|| record.blake3.as_ref().map(ContentId::from_blake3))
+                .as_ref()
+                == Some(content_id);
+            if !matches_cid {
+                continue;
+            }
+            if record.w.is_none() || record.h.is_none() || record.content_id.is_none() {
+                txn.update_item(&rk, record.state, |r| {
+                    if r.w.is_none() {
+                        r.w = Some(w);
+                    }
+                    if r.h.is_none() {
+                        r.h = Some(h);
+                    }
+                    if r.content_id.is_none() {
+                        r.content_id = Some(content_id.clone());
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills missing `(w, h, content_id)` on a committed `Kind::Original`
+    /// record from a content-equal, equal-vv re-advertisement (such as the
+    /// §6 worker's manifest row for a dock/phone upload whose original `put`
+    /// carried `w: None, h: None`).
+    fn backfill_original_facts(
+        &self,
+        txn: &StateTxn<'_>,
+        entry: &JournalEntry,
+        item: &RelKey,
+        local: &ItemRecord,
+    ) -> Result<(), EngineError> {
+        let fill_w = local.w.is_none() && entry.w.is_some_and(|w| w > 0);
+        let fill_h = local.h.is_none() && entry.h.is_some_and(|h| h > 0);
+        let fill_cid = local.content_id.is_none() && entry.content_id.is_some();
+        if !fill_w && !fill_h && !fill_cid {
+            return Ok(());
+        }
+        txn.update_item(item, local.state, |r| {
+            if r.w.is_none() && entry.w.is_some_and(|w| w > 0) {
+                r.w = entry.w;
+            }
+            if r.h.is_none() && entry.h.is_some_and(|h| h > 0) {
+                r.h = entry.h;
+            }
+            if r.content_id.is_none() && entry.content_id.is_some() {
+                r.content_id = entry.content_id.clone();
+            }
+        })?;
+        Ok(())
+    }
 
     /// The §2.6 unified apply rule for one `put` (module docs).
     fn apply_put(
@@ -1108,6 +1201,12 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
             .clone()
             .unwrap_or_else(|| local.vv.clone());
         if compare(&entry.vv, &head_vv) == VvOrder::Equal {
+            if kind == Kind::Original
+                && local.admitted_vv.is_none()
+                && self.content_equal(entry, kind, item, &local)
+            {
+                self.backfill_original_facts(txn, entry, item, &local)?;
+            }
             return Ok(()); // the identical version: nothing moves
         }
         if self.content_equal(entry, kind, item, &local) {
@@ -1360,6 +1459,20 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
                 // Integrity facts described the superseded blake3.
                 r.verified_remote = false;
                 r.attested = false;
+            } else if local.kind == Kind::Original && local.admitted_vv.is_none() {
+                // Content-equal convergence (e.g. a worker manifest row or
+                // twin adoption carrying measured `w`/`h` for a dock/phone
+                // upload that published `w: None, h: None`): fill missing
+                // provenance facts without touching integrity flags.
+                if r.w.is_none() && entry.w.is_some_and(|w| w > 0) {
+                    r.w = entry.w;
+                }
+                if r.h.is_none() && entry.h.is_some_and(|h| h > 0) {
+                    r.h = entry.h;
+                }
+                if r.content_id.is_none() && entry.content_id.is_some() {
+                    r.content_id = entry.content_id.clone();
+                }
             }
             if let Some(secs) = earlier_mtime {
                 r.mtime_unix_ns = secs.saturating_mul(1_000_000_000);
