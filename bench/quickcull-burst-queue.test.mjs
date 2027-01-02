@@ -1,0 +1,305 @@
+// Tests for Quick Cull's pure burst logic. No test runner is installed in this repo, so this runs on Node's own
+// (Node 22.18+ / 24+ strips the TypeScript types on import):
+//
+//   node --test bench/quickcull-burst-queue.test.mjs
+//
+// Not part of CI. It lives in bench/ rather than beside the code because knip.json lists bench/*.mjs as entry
+// points; under src/ knip reports it as an unused file.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  MAX_BURST_FRAMES,
+  MAX_OVERRIDES,
+  SOLO,
+  adoptLateGroups,
+  buildItems,
+  dissolve,
+  entryFrame,
+  focusCursor,
+  mergeItems,
+  newestFirst,
+  nextUndecidedFrame,
+  parseOverrides,
+  recordDecision,
+  recordLeave,
+  recordRegroup,
+  splitAt,
+  takeOut,
+  undoLastStep,
+} from '../src/components/quickcull/burstQueue.ts';
+import { rescaleView } from '../src/components/quickcull/viewport.ts';
+
+// Timeline helper: names newest first; a trailing "!" marks a photo that was already decided at open.
+const tl = (...names) => names.map((n) => ({ path: n.replace('!', ''), undecided: !n.endsWith('!') }));
+const single = (path) => ({ kind: 'single', path });
+const burst = (paths, verified = true, manual = false) => ({ kind: 'burst', paths, verified, manual });
+const session = (timeline, autoGroups = [], overrides = {}) => ({
+  timeline,
+  autoGroups,
+  overrides,
+  items: buildItems(timeline, autoGroups, overrides),
+  index: 0,
+  frame: 0,
+  undo: [],
+  kept: 0,
+  archived: 0,
+  verdicts: {},
+});
+const apply = (s, patch) => ({ ...s, ...patch });
+const UNRATED = { rating: 0, flag: null };
+
+test('newestFirst: newest first, same-second frames in reverse shooting order, number-aware', () => {
+  const files = [
+    { path: '/a/DSC_9.NEF', modified: 100 },
+    { path: '/a/DSC_10.NEF', modified: 100 },
+    { path: '/a/DSC_8.NEF', modified: 100 },
+    { path: '/a/OLD.NEF', modified: 50 },
+    { path: '/a/NEW.NEF', modified: 200 },
+  ];
+  assert.deepEqual(
+    [...files].sort(newestFirst).map((f) => f.path),
+    ['/a/NEW.NEF', '/a/DSC_10.NEF', '/a/DSC_9.NEF', '/a/DSC_8.NEF', '/a/OLD.NEF'],
+  );
+});
+
+test('buildItems: without bursts the queue is the undecided photos in timeline order', () => {
+  assert.deepEqual(buildItems(tl('e', 'd!', 'c', 'b!', 'a'), [], {}), [single('e'), single('c'), single('a')]);
+});
+
+test('buildItems: a burst sits at its first undecided frame and holds all frames, oldest first', () => {
+  const items = buildItems(tl('f', 'e!', 'd', 'c', 'b!', 'a'), [{ paths: ['b', 'c', 'd', 'e'], verified: false }], {});
+  assert.deepEqual(items, [single('f'), burst(['b', 'c', 'd', 'e'], false), single('a')]);
+});
+
+test('buildItems: a fully decided burst is not queued; frames missing from the library are dropped', () => {
+  assert.deepEqual(buildItems(tl('c', 'b!', 'a!'), [{ paths: ['a', 'b'], verified: true }], {}), [single('c')]);
+  // Only one frame of the burst is in this view: it is a single photo.
+  assert.deepEqual(buildItems(tl('b', 'a'), [{ paths: ['zz', 'a'], verified: true }], {}), [single('b'), single('a')]);
+});
+
+test('buildItems: the backend frame order wins inside a detected burst', () => {
+  // Timeline (newest first) would give a, b, c oldest-first; the backend says b is the oldest.
+  const items = buildItems(tl('c', 'b', 'a'), [{ paths: ['b', 'a', 'c'], verified: true }], {});
+  assert.deepEqual(items, [burst(['b', 'a', 'c'])]);
+});
+
+test('buildItems: a path listed in two detected bursts belongs to the first only', () => {
+  const items = buildItems(
+    tl('d', 'c', 'b', 'a'),
+    [
+      { paths: ['a', 'b'], verified: true },
+      { paths: ['b', 'c', 'd'], verified: true },
+    ],
+    {},
+  );
+  assert.deepEqual(items, [burst(['c', 'd']), burst(['a', 'b'])]);
+});
+
+test('overrides: take a photo out, and the rest stays a burst', () => {
+  const auto = [{ paths: ['a', 'b', 'c'], verified: true }];
+  const o = takeOut({}, 'b');
+  assert.deepEqual(o, { b: SOLO });
+  assert.deepEqual(buildItems(tl('c', 'b', 'a'), auto, o), [burst(['a', 'c']), single('b')]);
+});
+
+test('overrides: split here makes the shown frame and the later ones their own group', () => {
+  const auto = [{ paths: ['a', 'b', 'c', 'd'], verified: false }];
+  const paths = ['a', 'b', 'c', 'd'];
+  const o = splitAt({}, paths, 2);
+  assert.deepEqual(buildItems(tl('d', 'c', 'b', 'a'), auto, o), [
+    burst(['c', 'd'], true, true),
+    burst(['a', 'b'], false),
+  ]);
+  // Splitting off the last frame alone makes it a single photo; splitting at the first frame is a no-op.
+  assert.deepEqual(buildItems(tl('d', 'c', 'b', 'a'), auto, splitAt({}, paths, 3)), [
+    single('d'),
+    burst(['a', 'b', 'c'], false),
+  ]);
+  const same = {};
+  assert.equal(splitAt(same, paths, 0), same);
+  // Splitting after the first frame leaves that one alone as a single photo.
+  assert.deepEqual(buildItems(tl('d', 'c', 'b', 'a'), auto, splitAt({}, paths, 1)), [
+    burst(['b', 'c', 'd'], true, true),
+    single('a'),
+  ]);
+});
+
+test('overrides: not a burst shows every undecided frame as a single photo', () => {
+  const auto = [{ paths: ['a', 'b', 'c'], verified: true }];
+  assert.deepEqual(buildItems(tl('c', 'b!', 'a'), auto, dissolve({}, ['a', 'b', 'c'])), [single('c'), single('a')]);
+});
+
+test('overrides: group two single photos, then add a whole burst, then split twice', () => {
+  const timeline = tl('e', 'd', 'c', 'b', 'a');
+  const auto = [{ paths: ['a', 'b'], verified: true }];
+  let o = mergeItems({}, ['e'], ['d']);
+  assert.deepEqual(buildItems(timeline, auto, o), [burst(['d', 'e'], true, true), single('c'), burst(['a', 'b'])]);
+  o = mergeItems(o, ['d', 'e'], ['c']);
+  o = mergeItems(o, ['c', 'd', 'e'], ['a', 'b']);
+  assert.deepEqual(buildItems(timeline, auto, o), [burst(['a', 'b', 'c', 'd', 'e'], true, true)]);
+  // Group numbers stay distinct, so a second split does not glue parts back together.
+  o = splitAt(o, ['a', 'b', 'c', 'd', 'e'], 3);
+  o = splitAt(o, ['a', 'b', 'c'], 1);
+  assert.deepEqual(buildItems(timeline, auto, o), [
+    burst(['d', 'e'], true, true),
+    burst(['b', 'c'], true, true),
+    single('a'),
+  ]);
+});
+
+test('overrides: a burst cannot be grown past the frame cap', () => {
+  const many = Array.from({ length: MAX_BURST_FRAMES }, (_, i) => `p${i}`);
+  const o = {};
+  assert.equal(mergeItems(o, many, ['one-more']), o);
+  assert.notEqual(mergeItems(o, many.slice(1), ['one-more']), o);
+});
+
+test('overrides: marks for photos outside this library view are kept but change nothing here', () => {
+  const o = mergeItems({ '/other/x': SOLO, '/other/y': 7, '/other/z': 7 }, ['a'], ['b']);
+  assert.equal(o['/other/y'], 7);
+  assert.equal(o.a, 8);
+  assert.deepEqual(buildItems(tl('b', 'a'), [], o), [burst(['a', 'b'], true, true)]);
+});
+
+test('parseOverrides: corrupt or foreign data reads as no corrections; size is bounded', () => {
+  for (const bad of [undefined, null, 'x', 5, [], [1, 2]]) assert.deepEqual(parseOverrides(bad), {});
+  assert.deepEqual(parseOverrides({ a: 0, b: 3, c: -1, d: 1.5, e: '2', f: null, g: {}, '': 1 }), { a: 0, b: 3 });
+  const big = Object.fromEntries(Array.from({ length: MAX_OVERRIDES + 10 }, (_, i) => [`/p/${i}`, 0]));
+  const parsed = parseOverrides(big);
+  assert.equal(Object.keys(parsed).length, MAX_OVERRIDES);
+  // The oldest marks go first.
+  assert.equal(Object.hasOwn(parsed, '/p/0'), false);
+  assert.equal(Object.hasOwn(parsed, `/p/${MAX_OVERRIDES + 9}`), true);
+});
+
+test('frames: a burst opens on its first undecided frame; archive moves to the next undecided, wrapping', () => {
+  const open = new Set(['b', 'd']);
+  const undecided = (p) => open.has(p);
+  assert.equal(entryFrame(burst(['a', 'b', 'c', 'd']), undecided), 1);
+  assert.equal(entryFrame(burst(['a', 'c']), undecided), 0);
+  assert.equal(entryFrame(single('a'), undecided), 0);
+  assert.equal(entryFrame(undefined, undecided), 0);
+  assert.equal(nextUndecidedFrame(['a', 'b', 'c', 'd'], 1, undecided), 3);
+  assert.equal(nextUndecidedFrame(['a', 'b', 'c', 'd'], 3, undecided), 1);
+  assert.equal(nextUndecidedFrame(['a', 'c'], 1, undecided), 1);
+});
+
+test('focusCursor: lands on the earliest card holding any of the members', () => {
+  const items = [single('x'), single('c'), burst(['a', 'b']), single('y')];
+  assert.deepEqual(focusCursor(items, ['a', 'b', 'c'], 'b', { index: 1, frame: 2 }), { index: 1, frame: 0 });
+  assert.deepEqual(focusCursor(items, ['a', 'b'], 'b', { index: 1, frame: 0 }), { index: 2, frame: 1 });
+  assert.deepEqual(focusCursor(items, ['a', 'b'], null, { index: 1, frame: 5 }), { index: 2, frame: 1 });
+  assert.deepEqual(focusCursor(items, ['gone'], null, { index: 9, frame: 3 }), { index: 4, frame: 0 });
+});
+
+test('focusCursor: steps over already-decided single photos on the way to the preferred card, never undecided ones', () => {
+  // "Not a burst" on f1..f4 while showing f2; the queue is newest first.
+  const items = [single('f4'), single('f3'), single('f2'), single('f1')];
+  const all = ['f1', 'f2', 'f3', 'f4'];
+  const at = { index: 0, frame: 1 };
+  // f4 and f3 were decided a moment ago: land on the photo that was on screen.
+  assert.deepEqual(
+    focusCursor(items, all, 'f2', at, (p) => p === 'f2' || p === 'f1'),
+    { index: 2, frame: 0 },
+  );
+  // f3 still needs a decision: stop there rather than skip it.
+  assert.deepEqual(
+    focusCursor(items, all, 'f2', at, (p) => p !== 'f4'),
+    { index: 1, frame: 0 },
+  );
+  // "Take this photo out" of the newest frame: decided -> the rest of the burst; undecided -> the photo itself.
+  const taken = [single('f4'), burst(['f1', 'f2', 'f3'])];
+  assert.deepEqual(
+    focusCursor(taken, all, 'f3', at, () => false),
+    { index: 1, frame: 2 },
+  );
+  assert.deepEqual(
+    focusCursor(taken, all, 'f3', at, () => true),
+    { index: 0, frame: 0 },
+  );
+});
+
+test('adoptLateGroups: a late detection answer regroups only the cards ahead of the cursor', () => {
+  const timeline = tl('g', 'f', 'e', 'd', 'c', 'b', 'a');
+  const late = [
+    { paths: ['e', 'f', 'g'], verified: true },
+    { paths: ['a', 'b', 'c'], verified: false },
+  ];
+  // On the second card (f): g and f have been shown as single photos and stay that way.
+  const s = { ...session(timeline), index: 1 };
+  const patch = adoptLateGroups(s, late);
+  assert.deepEqual(patch.items, [single('g'), single('f'), single('e'), single('d'), burst(['a', 'b', 'c'], false)]);
+  assert.deepEqual(patch.autoGroups, [{ paths: ['a', 'b', 'c'], verified: false }]);
+  // Later regroups and undos rebuild from the adopted groups and get the same cards.
+  assert.deepEqual(buildItems(timeline, patch.autoGroups, {}), patch.items);
+  // At the very start everything ahead regroups, except the card on screen.
+  assert.deepEqual(adoptLateGroups(session(timeline), late).items, [
+    single('g'),
+    burst(['e', 'f']),
+    single('d'),
+    burst(['a', 'b', 'c'], false),
+  ]);
+  // Nothing to adopt: past the end, no groups, or groups already there.
+  assert.deepEqual(adoptLateGroups({ ...session(timeline), index: 7 }, late), {});
+  assert.deepEqual(adoptLateGroups(s, []), {});
+  assert.deepEqual(adoptLateGroups(session(timeline, late), late), {});
+});
+
+test('undo: decisions, re-decisions, leaving and regrouping all unwind on one stack', () => {
+  const auto = [{ paths: ['a', 'b', 'c'], verified: true }];
+  let s = session(tl('d', 'c', 'b', 'a'), auto);
+  assert.deepEqual(s.items, [single('d'), burst(['a', 'b', 'c'])]);
+  const history = [s];
+  const step = (patch) => history.push((s = apply(s, patch)));
+
+  step(recordDecision(s, 'd', 'keep', UNRATED, { index: 1, frame: 0 })); // single photo: keep, move on
+  step(recordDecision(s, 'a', 'keep', UNRATED, { index: 1, frame: 0 })); // burst: keep stays on the frame
+  step(recordDecision(s, 'a', 'archive', { rating: 3, flag: null }, { index: 1, frame: 1 })); // re-decide it
+  assert.deepEqual([s.kept, s.archived], [1, 1]);
+  step(recordRegroup(s, takeOut(s.overrides, 'b'), ['a', 'b', 'c'], 'c')); // take the shown frame out
+  assert.deepEqual(s.items, [single('d'), burst(['a', 'c']), single('b')]);
+  assert.deepEqual([s.index, s.frame], [1, 1]);
+  step(recordLeave(s, { index: 2, frame: 0 })); // Next
+  step(recordDecision(s, 'b', 'archive', UNRATED, { index: 3, frame: 0 }));
+  assert.deepEqual([s.kept, s.archived, s.index], [1, 2, 3]);
+
+  const kinds = [];
+  const befores = [];
+  while (s.undo.length) {
+    const { patch, step: undone } = undoLastStep(s);
+    kinds.push(undone.kind);
+    if (undone.kind === 'decide') befores.push(undone.before.rating);
+    s = apply(s, patch);
+    history.pop();
+    // Each undo restores the whole session exactly as it was before that step.
+    assert.deepEqual(s, history.at(-1));
+  }
+  assert.deepEqual(kinds, ['decide', 'leave', 'regroup', 'decide', 'decide', 'decide']);
+  // The exact prior rating comes back with each decision, including the re-decided frame's kept rating.
+  assert.deepEqual(befores, [0, 3, 0, 0]);
+  assert.equal(undoLastStep(s), null);
+});
+
+test('regroup: group with next keeps the photo on screen; add next lands on the photo that came in', () => {
+  let s = session(tl('c', 'b', 'a'));
+  s = apply(s, recordRegroup(s, mergeItems(s.overrides, ['c'], ['b']), ['c', 'b'], 'c'));
+  assert.deepEqual(s.items, [burst(['b', 'c'], true, true), single('a')]);
+  assert.deepEqual([s.index, s.frame], [0, 1]);
+  s = apply(s, recordRegroup(s, mergeItems(s.overrides, ['b', 'c'], ['a']), ['b', 'c', 'a'], 'a'));
+  assert.deepEqual(s.items, [burst(['a', 'b', 'c'], true, true)]);
+  assert.deepEqual([s.index, s.frame], [0, 0]);
+});
+
+test('rescaleView: the same spot of the picture stays centred when the fitted size changes', () => {
+  const stage = { w: 400, h: 400 };
+  const from = { w: 400, h: 200 };
+  const to = { w: 300, h: 200 };
+  const v = rescaleView({ s: 4, tx: -200, ty: 100 }, from, to, stage);
+  assert.equal(v.s, 4);
+  // Picture point under the stage centre, as a fraction of the picture, before and after.
+  const spot = (view, fit) => [0.5 - view.tx / (fit.w * view.s), 0.5 - view.ty / (fit.h * view.s)];
+  assert.deepEqual(spot(v, to), spot({ s: 4, tx: -200, ty: 100 }, from));
+  // Same fit: unchanged. Unknown previous fit: only clamped.
+  assert.deepEqual(rescaleView({ s: 2, tx: 10, ty: 0 }, from, from, stage), { s: 2, tx: 10, ty: 0 });
+  assert.deepEqual(rescaleView({ s: 1, tx: 50, ty: 50 }, { w: 0, h: 0 }, to, stage), { s: 1, tx: 0, ty: 0 });
+});

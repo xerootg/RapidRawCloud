@@ -41,6 +41,16 @@ export const zoomAt = (v: View, s2: number, p: { x: number; y: number }, fit: Si
 };
 
 /**
+ * Carry a view over to an image that fits the stage at a different size (the next frame of a burst, or a sharper
+ * source of the same photo): the same spot of the picture stays at the stage centre at the same zoom. The pan is
+ * stored in stage pixels, so it scales with the fitted size; the zoom is already relative to the fit.
+ */
+export const rescaleView = (v: View, from: Size, to: Size, stage: Size): View =>
+  from.w > 0 && from.h > 0
+    ? clampView({ s: v.s, tx: (v.tx * to.w) / from.w, ty: (v.ty * to.h) / from.h }, to, stage)
+    : clampView(v, to, stage);
+
+/**
  * The scale at which one source pixel is one device pixel ("100%"), never below 2.5× so a 1280 px thumbnail still
  * gives a useful close look.
  */

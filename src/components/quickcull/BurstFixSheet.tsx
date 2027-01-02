@@ -1,0 +1,117 @@
+import { ReactNode, useEffect, useRef } from 'react';
+import { ImageMinus, ImagePlus, Images, Scissors, X } from 'lucide-react';
+
+/**
+ * "Fix group": the bottom sheet for correcting a burst by hand. Four plain-language rows, each saying what it does.
+ * Nothing here touches a photo: every row only changes how cards are grouped, and Undo reverses it.
+ */
+
+interface Props {
+  /** Shown frame, 1-based, and the number of frames in the burst. */
+  frameNumber: number;
+  frameCount: number;
+  canAdd: boolean;
+  onSplit: () => void;
+  onTakeOut: () => void;
+  onDissolve: () => void;
+  onAdd: () => void;
+  onClose: () => void;
+}
+
+const Row = ({
+  icon,
+  title,
+  detail,
+  onClick,
+  disabled,
+}: {
+  icon: ReactNode;
+  title: string;
+  detail: string;
+  onClick: () => void;
+  disabled?: boolean;
+}) => (
+  <button
+    type="button"
+    className="w-full min-h-[60px] flex items-center gap-3 px-4 py-2 rounded-xl bg-white/10 text-left disabled:opacity-40"
+    onClick={onClick}
+    disabled={disabled}
+  >
+    <span className="shrink-0 text-white/80">{icon}</span>
+    <span className="min-w-0">
+      <span className="block text-base font-medium">{title}</span>
+      <span className="block text-xs text-white/60">{detail}</span>
+    </span>
+  </button>
+);
+
+export default function BurstFixSheet({
+  frameNumber,
+  frameCount,
+  canAdd,
+  onSplit,
+  onTakeOut,
+  onDissolve,
+  onAdd,
+  onClose,
+}: Props) {
+  const first = frameNumber <= 1;
+  // Opened from the keyboard (G) it must be usable from the keyboard: start focus inside the sheet.
+  const rows = useRef<HTMLDivElement>(null);
+  useEffect(() => rows.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus(), []);
+  return (
+    <div className="absolute inset-0 z-10 flex flex-col justify-end" role="dialog" aria-label="Fix group">
+      <button type="button" className="flex-1 bg-black/60" onClick={onClose} aria-label="Close" />
+      <div
+        ref={rows}
+        className="bg-neutral-900 rounded-t-2xl px-3 pt-3 flex flex-col gap-2"
+        style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
+      >
+        <div className="flex items-center justify-between pl-1">
+          <p className="text-sm text-white/70">
+            Fix group · frame {frameNumber} / {frameCount}
+          </p>
+          <button
+            type="button"
+            className="min-h-11 px-3 flex items-center gap-1.5 rounded-lg bg-white/10 text-sm"
+            onClick={onClose}
+          >
+            <X size={18} />
+            Cancel
+          </button>
+        </div>
+        <Row
+          icon={<Scissors size={22} />}
+          title="Split here"
+          detail={
+            first
+              ? 'Go to the photo where the new group should start first.'
+              : 'This photo and the ones after it become their own group.'
+          }
+          onClick={onSplit}
+          disabled={first}
+        />
+        <Row
+          icon={<ImageMinus size={22} />}
+          title="Take this photo out"
+          detail="It becomes a single photo."
+          onClick={onTakeOut}
+        />
+        <Row
+          icon={<Images size={22} />}
+          title="Not a burst"
+          detail="Show all of these as single photos."
+          onClick={onDissolve}
+        />
+        <Row
+          icon={<ImagePlus size={22} />}
+          title="Add next photo"
+          detail={canAdd ? 'Pull the next photo in the queue into this group.' : 'There is no next photo to add.'}
+          onClick={onAdd}
+          disabled={!canAdd}
+        />
+        <p className="px-1 text-xs text-white/50">Your photos are not changed. Undo reverses any of these.</p>
+      </div>
+    </div>
+  );
+}

@@ -1,9 +1,9 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Eye, EyeOff, Layers } from 'lucide-react';
 import { useLibraryStore } from '../../store/useLibraryStore';
-import { useQuickCullStore } from '../../store/useQuickCullStore';
 import { FlagStatus } from '../../types/library';
-import { undecidedQueue } from './QuickCullOverlay';
+import { isUndecided } from '../../types/quickCull';
+import { openQuickCull } from './openQuickCull';
 
 /**
  * Library-header entry point for Quick Cull: shows how many images in the current view are still undecided and opens
@@ -15,22 +15,32 @@ export default function QuickCullButton() {
   const imageRatings = useLibraryStore((s) => s.imageRatings);
   const flagStatus = useLibraryStore((s) => s.filterCriteria.flagStatus);
   const setFilterCriteria = useLibraryStore((s) => s.setFilterCriteria);
-  const open = useQuickCullStore((s) => s.open);
+  // Opening waits briefly for burst detection; the button is inert meanwhile so a second tap cannot open twice.
+  const [opening, setOpening] = useState(false);
 
-  const queue = useMemo(() => undecidedQueue(imageList, imageRatings), [imageList, imageRatings]);
+  const count = useMemo(
+    () => imageList.filter((i) => isUndecided(imageRatings[i.path] || 0, i.flag ?? null)).length,
+    [imageList, imageRatings],
+  );
   const hidingArchived = flagStatus === FlagStatus.ExcludeRejected;
+
+  const open = () => {
+    setOpening(true);
+    void openQuickCull().finally(() => setOpening(false));
+  };
 
   return (
     <div className="flex items-center rounded-md bg-surface border border-border-color/30 text-xs select-none">
       <button
         className="flex items-center gap-1.5 px-2 py-1 hover:bg-bg-primary rounded-l-md disabled:opacity-50"
-        onClick={() => open(queue)}
-        disabled={queue.length === 0}
+        onClick={open}
+        disabled={count === 0 || opening}
+        aria-busy={opening}
         title="Quick Cull: swipe right to keep, left to archive"
       >
         <Layers size={14} />
         <span className="text-text-secondary">Cull</span>
-        {queue.length > 0 && <span className="text-text-primary font-medium tabular-nums">{queue.length}</span>}
+        {count > 0 && <span className="text-text-primary font-medium tabular-nums">{count}</span>}
       </button>
       <button
         className="px-1.5 py-1 border-l border-border-color/30 hover:bg-bg-primary rounded-r-md text-text-secondary"

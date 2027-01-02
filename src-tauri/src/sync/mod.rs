@@ -31,6 +31,7 @@ pub mod android_jni;
 pub mod commands;
 pub mod credentials;
 pub mod cull;
+pub mod cull_burst;
 pub mod diagnostics;
 pub mod events;
 pub mod headless_gpu;

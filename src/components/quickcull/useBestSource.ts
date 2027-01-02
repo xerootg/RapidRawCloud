@@ -12,10 +12,12 @@ import { PreviewLevel, QuickCullInvokes } from '../../types/quickCull';
  *    JPEG is small, upstream's full render.
  *
  * Decoded previews are cached as blob URLs in a small LRU shared across the session so flipping between pinned
- * images in focus-compare is instant.
+ * images in focus-compare, or back and forth between the frames of a burst, is instant: a cached preview is returned
+ * on the very first render for a path, without a round trip through the thumbnail.
  */
 
-const LRU_MAX = 10;
+// Room for a burst's shown frame, its neighbours and the two preloaded ahead, with slack for flipping back.
+const LRU_MAX = 16;
 const cache = new Map<string, { url: string; w: number; h: number }>();
 const inflight = new Map<string, Promise<{ url: string; w: number; h: number } | null>>();
 
@@ -88,6 +90,19 @@ async function fetchLevel(path: string, level: PreviewLevel | 'render') {
   return p;
 }
 
+/** Best already-decoded source for `path`, read without touching the LRU order (safe during render). */
+const peek = (path: string) => {
+  for (const [level, kind] of [
+    ['render', 'render'],
+    ['full', 'full'],
+    ['local', 'preview'],
+  ] as const) {
+    const hit = cache.get(cacheKey(path, level));
+    if (hit) return { path, kind: kind as SourceKind, ...hit };
+  }
+  return null;
+};
+
 /** Warm the local preview of upcoming images without rendering them. */
 export const preloadLocal = (paths: string[]) => paths.forEach((p) => void fetchLevel(p, 'local'));
 
@@ -121,7 +136,7 @@ export function useBestSource(path: string | null, requested: 'local' | 'full' |
     };
   }, [path, requested]);
 
-  const current = best && best.path === path ? best : null;
+  const current = best && best.path === path ? best : path ? peek(path) : null;
   const settled = path !== null && settledPath === path;
   return { thumb, best: current, loading, settled };
 }
