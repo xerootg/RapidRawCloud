@@ -1213,6 +1213,9 @@ pub fn get_or_decode_pristine(
         if let Some(hit) = cached() {
             return Ok(hit);
         }
+        if is_editor_load {
+            crate::sync::hooks::check_editor_decode_headroom(source_path)?;
+        }
 
         let (image, exif) =
             decode_pristine(source_path, &path_str, settings, cancel_token.clone())?;
@@ -1337,6 +1340,7 @@ pub async fn load_image(
     if crate::sync::hooks::is_stub(&source_path)
         || crate::sync::hooks::is_empty_placeholder(&source_path)
     {
+        crate::sync::hooks::check_editor_stub_headroom(&source_path)?;
         crate::sync::hooks::ensure_local(&source_path, "load_image").map_err(|e| e.to_string())?;
     }
 

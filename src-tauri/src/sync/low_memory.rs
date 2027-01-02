@@ -415,6 +415,9 @@ pub fn apply_profile(app: &tauri::AppHandle, settings: &AppSettings) {
             .memory_budget
             .set_fraction_of_total_ram(memory_budget_fraction(0.6));
 
+        if active {
+            state.image_preloader.cancel_preloads(false);
+        }
         let desired_cap = if active {
             LOW_MEM_IMAGE_CACHE_CAPACITY
         } else {
@@ -776,11 +779,20 @@ pub fn cache_pristine(
     cancel_token: &Option<(Arc<AtomicUsize>, usize)>,
     is_editor_load: bool,
 ) -> (Arc<DynamicImage>, HashMap<String, String>) {
+    if !is_active() {
+        return crate::decode::image_loader::cache_pristine(
+            state,
+            path_str,
+            fingerprint,
+            image,
+            exif,
+        );
+    }
     let image = Arc::new(image);
     if let Some(fingerprint) = fingerprint {
         insert_decoded_unless_cancelled(
             &state.decoded_image_cache,
-            is_active(),
+            true,
             cancel_token,
             is_editor_load,
             path_str,
@@ -807,6 +819,7 @@ fn clear_editor_buffers_locked(state: &AppState) -> Option<Weak<DynamicImage>> {
     state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
     TEARDOWN_GENERATION.store(teardown_generation, Ordering::SeqCst);
     OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
+    state.image_preloader.cancel_preloads(true);
     let closed = state
         .original_image
         .lock()
@@ -1436,6 +1449,25 @@ mod tests {
             HashMap::new(),
         ));
         assert!(cached(&cache));
+
+        // A running neighbor preload carries `cancel_token = Some((cancel, 0))`
+        // with `is_editor_load = false`; setting `cancel = 1` before clearing
+        // the cache prevents a finishing preload from putting its buffer back.
+        cache.lock().unwrap().clear();
+        let preload_cancel = Arc::new(AtomicUsize::new(0));
+        let preload_tok = Some((Arc::clone(&preload_cancel), 0));
+        preload_cancel.store(1, Ordering::SeqCst);
+        assert!(!insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &preload_tok,
+            false,
+            "neighbor.raw".to_string(),
+            fingerprint.clone(),
+            image(),
+            HashMap::new(),
+        ));
+        assert!(!cache.lock().unwrap().contains("neighbor.raw", &fingerprint));
     }
 
     #[test]

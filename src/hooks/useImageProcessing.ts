@@ -117,11 +117,14 @@ export function useImageProcessing(
       )
         return;
 
+      const targetPath = image.path;
+      const sessionId = currentEditorSessionId(targetPath);
       const originalAdjustments = getOriginalAdjustments(currentAdjustments);
       const { useWgpuRenderer, hdrDisplay, gainMapMode, displayColorMode, displayIccProfile, wideGamutPreview } =
         useSettingsStore.getState().appSettings ?? {};
       const key = JSON.stringify([
-        image.path,
+        targetPath,
+        sessionId,
         targetRes,
         useWgpuRenderer,
         hdrDisplay,
@@ -134,8 +137,6 @@ export function useImageProcessing(
       ]);
       if (key === originalRequestKeyRef.current) return;
       originalRequestKeyRef.current = key;
-      const targetPath = image.path;
-      const sessionId = currentEditorSessionId(targetPath);
 
       const { payload, markSent } = prepareAdjustmentsPayload(originalAdjustments);
       try {

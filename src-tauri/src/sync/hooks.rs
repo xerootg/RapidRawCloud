@@ -1172,6 +1172,46 @@ pub(crate) fn imp_probe_header_pixels(path: &Path) -> Option<u64> {
     imp::probe_header_pixel_count(path)
 }
 
+#[cfg(feature = "sync")]
+#[doc(hidden)]
+pub fn set_available_memory_override_for_tests(bytes: Option<u64>) {
+    imp::set_available_memory_override(bytes);
+}
+
+/// Checks before hydrating a cloud stub in `load_image` (after any smart
+/// preview attempt missed or failed) whether the stub's known journal
+/// dimensions would exceed available system memory to develop as a full RAW,
+/// returning a retryable error instead of downloading and OOM-terminating.
+/// Always `Ok(())` when `sync` is off.
+pub fn check_editor_stub_headroom(path: &Path) -> Result<(), String> {
+    #[cfg(feature = "sync")]
+    {
+        imp::check_editor_stub_headroom(path)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Checks before developing an uncached RAW in the editor (`get_or_decode_pristine`
+/// when `is_editor_load` is `true`, after any smart preview attempt missed or
+/// failed) whether its estimated GPU RAW develop peak fits in available system
+/// memory, returning a retryable error when it does not. Always `Ok(())` when
+/// `sync` is off.
+pub fn check_editor_decode_headroom(path: &Path) -> Result<(), String> {
+    #[cfg(feature = "sync")]
+    {
+        imp::check_editor_decode_headroom(path)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 pub fn preload_fits(path: &Path) -> bool {
     #[cfg(feature = "sync")]
     {
@@ -1195,6 +1235,36 @@ mod imp {
     /// Measured on a Pixel 10a (Mali-G715, Vulkan): a 6048x4032 NEF took
     /// RSS from 756 MB to 2016 MB, about 52 bytes per pixel; rounded up.
     const GPU_DEVELOP_BYTES_PER_PIXEL: u64 = 56;
+
+    static AVAILABLE_MEMORY_OVERRIDE_BYTES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(u64::MAX);
+
+    pub(crate) fn set_available_memory_override(bytes: Option<u64>) {
+        AVAILABLE_MEMORY_OVERRIDE_BYTES.store(
+            bytes.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    fn available_memory_bytes() -> Option<u64> {
+        let ovr = AVAILABLE_MEMORY_OVERRIDE_BYTES.load(std::sync::atomic::Ordering::SeqCst);
+        if ovr != u64::MAX {
+            return Some(ovr);
+        }
+        let mut sys = sysinfo::System::new().ok()?;
+        sys.refresh_memory();
+        Some(sys.available_memory())
+    }
+
+    fn format_headroom_error(path: &Path, pixels: u64, available_bytes: u64) -> String {
+        let needed_mb = pixels.saturating_mul(GPU_DEVELOP_BYTES_PER_PIXEL) / (1024 * 1024);
+        let avail_mb = available_bytes / (1024 * 1024);
+        let mp = (pixels as f64) / 1_000_000.0;
+        format!(
+            "Not enough available memory to develop full RAW '{}' ({mp:.1} MP needs ~{needed_mb} MB, {avail_mb} MB available). Wait for its smart preview or free memory and try again.",
+            path.display()
+        )
+    }
 
     /// Pure budget rule behind [`preload_fits`]: a background develop may
     /// start only when its measured peak fits in the memory the OS reports
@@ -1248,24 +1318,19 @@ mod imp {
         // rawler asserts on some malformed headers even in a dry run; a
         // panic here would take the single preloader thread with it (the
         // real decode runs under upstream's own `catch_unwind`).
-        let probed =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| header_pixel_count(path)));
-        let Some(pixels) = probed.unwrap_or(None) else {
+        let Some(pixels) = probe_header_pixel_count(path) else {
             return true;
         };
-        // sysinfo 0.40: `System::new` is fallible on unsupported platforms;
-        // without a reading the preload is simply allowed (upstream behaviour).
-        let Ok(mut sys) = sysinfo::System::new() else {
+        let Some(available) = available_memory_bytes() else {
             return true;
         };
-        sys.refresh_memory();
-        let fits = develop_fits(pixels, sys.available_memory());
+        let fits = develop_fits(pixels, available);
         if !fits {
             log::info!(
                 "preload: skipping '{}' ({} MP) — would not fit in {} MB available",
                 path.display(),
                 pixels / 1_000_000,
-                sys.available_memory() / (1024 * 1024)
+                available / (1024 * 1024)
             );
         }
         fits
@@ -1402,16 +1467,51 @@ mod imp {
         {
             return false;
         }
-        let probed =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| header_pixel_count(path)));
-        let Some(pixels) = probed.unwrap_or(None) else {
+        let Some(pixels) = probe_header_pixel_count(path) else {
             return false;
         };
-        let Ok(mut sys) = sysinfo::System::new() else {
+        let Some(available) = available_memory_bytes() else {
             return false;
         };
-        sys.refresh_memory();
-        !develop_fits(pixels, sys.available_memory())
+        !develop_fits(pixels, available)
+    }
+
+    pub fn check_editor_stub_headroom(path: &Path) -> Result<(), String> {
+        if !crate::decode::formats::is_raw_file(path) {
+            return Ok(());
+        }
+        let Some(mgr) = global_manager() else {
+            return Ok(());
+        };
+        let Some((w, h)) = mgr.stub_recorded_dimensions(path) else {
+            return Ok(());
+        };
+        let Some(available) = available_memory_bytes() else {
+            return Ok(());
+        };
+        let pixels = (w as u64).saturating_mul(h as u64);
+        if !develop_fits(pixels, available) {
+            return Err(format_headroom_error(path, pixels, available));
+        }
+        Ok(())
+    }
+
+    pub fn check_editor_decode_headroom(path: &Path) -> Result<(), String> {
+        if !crate::decode::formats::is_raw_file(path)
+            || crate::library::file_ops::is_cloud_placeholder(path)
+        {
+            return Ok(());
+        }
+        let Some(pixels) = probe_header_pixel_count(path) else {
+            return Ok(());
+        };
+        let Some(available) = available_memory_bytes() else {
+            return Ok(());
+        };
+        if !develop_fits(pixels, available) {
+            return Err(format_headroom_error(path, pixels, available));
+        }
+        Ok(())
     }
 
     pub fn editor_proxy_handle(

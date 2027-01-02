@@ -1507,10 +1507,12 @@ impl SyncManager {
                 Ok(ThumbFetch::Fetched | ThumbFetch::Present) => {
                     cfg.link_stub_thumbs_into_cache(image_path, cache_thumbnails_dir)
                 }
-                Ok(ThumbFetch::NotPublished | ThumbFetch::Throttled) => None,
+                Ok(ThumbFetch::NotPublished | ThumbFetch::Throttled) => {
+                    cfg.link_stub_thumbs_into_cache(image_path, cache_thumbnails_dir)
+                }
                 Err(e) => {
                     log::debug!("stub thumbs: {}: {e}", image_path.display());
-                    None
+                    cfg.link_stub_thumbs_into_cache(image_path, cache_thumbnails_dir)
                 }
             }
         }
@@ -1535,6 +1537,16 @@ impl SyncManager {
             let _ = image_path;
             None
         }
+    }
+
+    /// Recorded `(width, height)` for a live `Stub` original when present in
+    /// `SyncDb`, so `load_image` can check full-RAW RAM headroom before
+    /// hydrating a stub whose smart preview is missing or undecodable.
+    #[cfg(feature = "sync")]
+    pub(crate) fn stub_recorded_dimensions(&self, image_path: &Path) -> Option<(u32, u32)> {
+        self.configured()
+            .ok()
+            .and_then(|cfg| cfg.stub_recorded_dimensions(image_path))
     }
 
     // ---- §3.8 control surface (U8 command layer) --------------------------
@@ -1748,11 +1760,11 @@ mod imp {
         BackendProfile, CANCEL_POLL_INTERVAL, CancelFlag, ExpectedDownload, PreviewFetch,
         PreviewLeaseSet, ThumbFetch, TransferConfig, TransferError, admit_local_proxy,
         bucket_key_for, download_item, enforce_preview_store_budget_with_leases,
-        fetch_stub_preview_cancellable, fetch_stub_small_thumb, fetch_stub_thumbs,
-        local_target_path, preview_budget_remaining, preview_store_usage_bytes, probe_backend,
-        pump_downloads, pump_stub_previews_budgeted_with_leases, pump_stub_thumbs_budgeted,
-        pump_uploads, repair_stub_state_drift, stored_backend_profile, stub_preview_path,
-        stub_preview_present, stub_small_thumb_present, stub_thumb_path,
+        fetch_stub_medium_thumb, fetch_stub_preview_cancellable, fetch_stub_small_thumb,
+        fetch_stub_thumbs, local_target_path, preview_budget_remaining, preview_store_usage_bytes,
+        probe_backend, pump_downloads, pump_stub_previews_budgeted_with_leases,
+        pump_stub_thumbs_budgeted, pump_uploads, repair_stub_state_drift, stored_backend_profile,
+        stub_preview_path, stub_preview_present, stub_small_thumb_present, stub_thumb_path,
     };
 
     use super::{
@@ -3460,22 +3472,15 @@ mod imp {
         /// and mask coordinates against it, while export (which reads `path`)
         /// renders the replacement.
         ///
-        /// Fast path, one `stat`: the §2.5 pre-check facts — the length equals
-        /// `record.size` and the mtime equals `record.mtime_unix_ns` exactly,
-        /// to the nanosecond. A download stamps the file with the record's
-        /// whole-second journal mtime at zero nanoseconds, so the file the
-        /// engine wrote matches exactly; comparing at whole seconds instead
-        /// would also accept a same-size replacement written later in that
-        /// second and open the old photo's preview for it (PR 68 review). A
-        /// filesystem that cannot store the stamp exactly just takes the hash
-        /// below. A different length is a
-        /// different file. An equal length under a different mtime is not
-        /// proof either way — the §2.2 earliest-mtime rule lowers a `Synced`
+        /// A different length rejects in one `stat`. Every same-size file is
+        /// verified by a streamed blake3 hash against the record's content hash
+        /// (never buffered into a `Vec`, so this is safe in Low-RAM mode):
+        /// `cp -p` or an archive restore can replace a resident RAW with a
+        /// different same-size file while preserving its exact nanosecond
+        /// timestamp, and the §2.2 earliest-mtime rule can lower a `Synced`
         /// record's mtime without re-stamping the user's file
-        /// (`rrcloud_core::mtime::restamp_local_file`), and a copy tool can
-        /// reset a file's mtime — so that case alone is settled by hashing
-        /// the file (streamed, never buffered: this runs in Low-RAM mode)
-        /// against the record's blake3. An unreadable file does not match.
+        /// (`rrcloud_core::mtime::restamp_local_file`). An unreadable file does
+        /// not match.
         fn resident_matches_record(
             path: &Path,
             record: &ItemRecord,
@@ -3486,14 +3491,6 @@ mod imp {
             };
             if !meta.is_file() || meta.len() != record.size {
                 return false;
-            }
-            let file_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64);
-            if file_ns == Some(record.mtime_unix_ns) {
-                return true;
             }
             // The journal `blake3` is the hash of the published bytes; the
             // content id is the same value for an original (§1.2) and stands
@@ -4452,6 +4449,15 @@ mod imp {
             tracked_content_id(&record)
         }
 
+        pub(crate) fn stub_recorded_dimensions(&self, image_path: &Path) -> Option<(u32, u32)> {
+            let rk = relkey(image_path, &self.sync_root).ok()?;
+            let record = self.db.get_item(&rk).ok().flatten()?;
+            if record.deleted || record.state != ItemState::Stub || record.kind != Kind::Original {
+                return None;
+            }
+            record.w.zip(record.h).filter(|&(w, h)| w > 0 && h > 0)
+        }
+
         /// Links the durable `_small` (and, when resident, `_medium`) thumbs of
         /// the stub at `image_path` into the webview cache (§3.5). Small grid
         /// thumbnails seed independently of `_medium.jpg` so a full or zero
@@ -4601,7 +4607,7 @@ mod imp {
             let cid_dl = cid.clone();
             match run_blocking(async move {
                 let s3 = S3Client::new(s3_config).map_err(se)?;
-                fetch_stub_thumbs(&s3, &bucket, &store_dl, &cid_dl)
+                fetch_stub_medium_thumb(&s3, &bucket, &store_dl, &cid_dl)
                     .await
                     .map_err(se)
             }) {

@@ -39,12 +39,12 @@ const DEFAULT_SYNC: SyncSettings = {
 export default function SyncSettingsSection() {
   const appSettings = useSettingsStore((s) => s.appSettings);
   const setAppSettings = useSettingsStore((s) => s.setAppSettings);
-  const handleSettingsChange = useSettingsStore((s) => s.handleSettingsChange);
   const status = useSyncStore((s) => s.status);
   const { refreshStatus, configure, setCredentials } = useSyncActions();
 
   const [form, setForm] = useState<SyncSettings>(appSettings?.sync ?? DEFAULT_SYNC);
   const [lowMemError, setLowMemError] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
   const [accessKey, setAccessKey] = useState('');
   const [secretKey, setSecretKey] = useState('');
   const [savingCreds, setSavingCreds] = useState(false);
@@ -55,6 +55,45 @@ export default function SyncSettingsSection() {
   const [pairState, setPairState] = useState<'idle' | 'waiting' | 'applying' | 'done' | 'error'>('idle');
   const [pairMessage, setPairMessage] = useState('');
   const ignoreSyncRef = useRef<SyncSettings | null>(null);
+  const formRef = useRef<SyncSettings>(form);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSavesRef = useRef(0);
+
+  const updateForm = (updater: SyncSettings | ((prev: SyncSettings) => SyncSettings)) => {
+    setForm((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      formRef.current = next;
+      return next;
+    });
+  };
+
+  const enqueueSave = (work: () => Promise<void>) => {
+    pendingSavesRef.current += 1;
+    setSavingSettings(true);
+    const run = saveQueueRef.current.then(work, work);
+    saveQueueRef.current = run.finally(() => {
+      pendingSavesRef.current -= 1;
+      if (pendingSavesRef.current === 0) {
+        setSavingSettings(false);
+      }
+    });
+    return run;
+  };
+
+  const persistSyncSettings = async (nextSync: SyncSettings) => {
+    const latest = useSettingsStore.getState().appSettings;
+    if (!latest) return;
+    if (latest.theme && latest.theme !== useSettingsStore.getState().theme) {
+      useSettingsStore.getState().setTheme(latest.theme);
+    }
+    const nextSettings = { ...latest, sync: nextSync };
+    const { searchCriteria: _searchCriteria, ...settingsToSave } = nextSettings as typeof nextSettings & {
+      searchCriteria?: unknown;
+    };
+    await invoke(Invokes.SaveSettings, { settings: settingsToSave });
+    ignoreSyncRef.current = nextSync;
+    setAppSettings(nextSettings);
+  };
 
   useEffect(() => {
     void refreshStatus();
@@ -71,10 +110,14 @@ export default function SyncSettingsSection() {
         const applied = await invoke<SyncSettings>(Invokes.SyncPairComplete, {
           callbackUrl: event.payload,
         });
-        setForm(applied);
-        if (appSettings) {
-          await handleSettingsChange({ ...appSettings, sync: applied });
-        }
+        await enqueueSave(async () => {
+          const nextSync = {
+            ...applied,
+            lowMemoryMode: applied.lowMemoryMode ?? formRef.current.lowMemoryMode,
+          };
+          updateForm(nextSync);
+          await persistSyncSettings(nextSync);
+        });
         setPairState('done');
         setPairMessage('Paired! Cloud sync is configured.');
         await refreshStatus();
@@ -86,7 +129,7 @@ export default function SyncSettingsSection() {
     return () => {
       void un.then((f) => f());
     };
-  }, [appSettings, handleSettingsChange, refreshStatus]);
+  }, [refreshStatus, setAppSettings]);
 
   const beginPair = async () => {
     setPairState('waiting');
@@ -106,19 +149,25 @@ export default function SyncSettingsSection() {
         ignoreSyncRef.current = null;
         return;
       }
-      setForm(appSettings.sync);
+      updateForm(appSettings.sync);
     }
   }, [appSettings?.sync]);
 
-  const patch = (next: Partial<SyncSettings>) => setForm((f) => ({ ...f, ...next }));
+  const patch = (next: Partial<SyncSettings>) => updateForm((f) => ({ ...f, ...next }));
 
-  const persist = async () => {
-    if (appSettings) {
-      await handleSettingsChange({ ...appSettings, sync: form });
-    }
-    await configure(form);
-    await refreshStatus();
-  };
+  const persist = () =>
+    enqueueSave(async () => {
+      setLowMemError('');
+      const snapshot = formRef.current;
+      try {
+        await persistSyncSettings(snapshot);
+      } catch (err) {
+        setLowMemError(String(err));
+        return;
+      }
+      await configure(snapshot);
+      await refreshStatus();
+    });
 
   const saveCreds = async () => {
     setSavingCreds(true);
@@ -149,7 +198,7 @@ export default function SyncSettingsSection() {
   const addWatched = (name: string) => {
     const n = name.trim();
     if (!n) return;
-    setForm((f) =>
+    updateForm((f) =>
       f.watchedMediaBuckets.includes(n) ? f : { ...f, watchedMediaBuckets: [...f.watchedMediaBuckets, n] },
     );
     setPickerOpen(false);
@@ -157,7 +206,7 @@ export default function SyncSettingsSection() {
   };
 
   const removeWatched = (name: string) => {
-    setForm((f) => ({
+    updateForm((f) => ({
       ...f,
       watchedMediaBuckets: f.watchedMediaBuckets.filter((b) => b !== name),
     }));
@@ -170,27 +219,24 @@ export default function SyncSettingsSection() {
     : 'Auto (Off on this device)';
   const lowMemSelectValue = form.lowMemoryMode === true ? 'on' : form.lowMemoryMode === false ? 'off' : 'auto';
 
-  const onLowMemoryChange = async (raw: string) => {
+  const onLowMemoryChange = (raw: string) => {
     const lowMemoryMode = raw === 'on' ? true : raw === 'off' ? false : null;
     setLowMemError('');
-    if (!appSettings) {
-      setForm((f) => ({ ...f, lowMemoryMode }));
-      return;
-    }
-    const nextSavedSync: SyncSettings = { ...(appSettings.sync ?? DEFAULT_SYNC), lowMemoryMode };
-    const nextSettings = { ...appSettings, sync: nextSavedSync };
-    const { searchCriteria: _searchCriteria, ...settingsToSave } = nextSettings as typeof nextSettings & {
-      searchCriteria?: unknown;
-    };
-    try {
-      await invoke(Invokes.SaveSettings, { settings: settingsToSave });
-      ignoreSyncRef.current = nextSavedSync;
-      setAppSettings(nextSettings);
-      setForm((f) => ({ ...f, lowMemoryMode }));
-      await refreshStatus();
-    } catch (err) {
-      setLowMemError(String(err));
-    }
+    return enqueueSave(async () => {
+      const latest = useSettingsStore.getState().appSettings;
+      if (!latest) {
+        updateForm((f) => ({ ...f, lowMemoryMode }));
+        return;
+      }
+      const nextSavedSync: SyncSettings = { ...(latest.sync ?? DEFAULT_SYNC), lowMemoryMode };
+      try {
+        await persistSyncSettings(nextSavedSync);
+        updateForm((f) => ({ ...f, lowMemoryMode }));
+        await refreshStatus();
+      } catch (err) {
+        setLowMemError(String(err));
+      }
+    });
   };
 
   return (
@@ -201,8 +247,9 @@ export default function SyncSettingsSection() {
           <select
             aria-label="Low-memory / Chromebook mode"
             value={lowMemSelectValue}
+            disabled={savingSettings}
             onChange={(e) => void onLowMemoryChange(e.target.value)}
-            className="px-2 py-1 rounded-md bg-bg-primary border border-border-color/40 text-text-primary text-sm"
+            className="px-2 py-1 rounded-md bg-bg-primary border border-border-color/40 text-text-primary text-sm disabled:opacity-50"
           >
             <option value="auto">{autoDetectedLabel}</option>
             <option value="on">On</option>
@@ -353,7 +400,11 @@ export default function SyncSettingsSection() {
             onChange={(e) => patch({ workerBackfill: e.target.checked })}
           />
         </label>
-        <button className="self-start px-3 py-1.5 rounded-md bg-accent text-button-text" onClick={() => void persist()}>
+        <button
+          className="self-start px-3 py-1.5 rounded-md bg-accent text-button-text disabled:opacity-50"
+          disabled={savingSettings}
+          onClick={() => void persist()}
+        >
           Save & reconfigure
         </button>
       </section>

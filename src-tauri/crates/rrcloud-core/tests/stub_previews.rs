@@ -2454,3 +2454,120 @@ async fn invalidate_cached_stub_preview_throttles_confirmed_invalid_only() {
         PreviewFetch::Throttled
     );
 }
+
+#[tokio::test]
+async fn oversized_or_missing_medium_thumb_never_throttles_small_grid_tile() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("per-size-nothumb");
+    let s3 = h::CountingS3::new(g.client());
+    let (_tmp, _db_path, db) = open_db(&dev(DEV_B));
+    let thumbs = tempfile::tempdir().unwrap();
+    let opts = PutObjectOptions::default();
+
+    // Case 1: `_medium.jpg` is missing (`NoSuchKey`), while `_small.jpg` is published.
+    let (b3_missing_med, cid_missing_med) = cid_of(b"small-only-photo");
+    let mut rec1 = h::item_record(
+        Kind::Original,
+        ItemState::Stub,
+        20_000_000,
+        1_700_000_000i64 * 1_000_000_000,
+        db.device_id(),
+    );
+    rec1.blake3 = Some(b3_missing_med);
+    rec1.content_id = Some(cid_missing_med.clone());
+    assert!(db.insert_item(&rel("2026/small-only.NEF"), &rec1).unwrap());
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid_missing_med, ThumbSize::Small),
+        Bytes::from_static(b"valid-small-1"),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        rrcloud_core::transfer::fetch_stub_medium_thumb(
+            &s3,
+            &bucket,
+            thumbs.path(),
+            &cid_missing_med
+        )
+        .await
+        .unwrap(),
+        rrcloud_core::transfer::ThumbFetch::NotPublished
+    );
+    assert_eq!(
+        rrcloud_core::transfer::fetch_stub_small_thumb(
+            &s3,
+            &bucket,
+            thumbs.path(),
+            &cid_missing_med
+        )
+        .await
+        .unwrap(),
+        rrcloud_core::transfer::ThumbFetch::Fetched,
+        "a fresh _medium.nothumb marker must not block on-demand small grid tile download"
+    );
+    assert!(stub_small_thumb_present(thumbs.path(), &cid_missing_med));
+
+    // Case 2: `_medium.jpg` exceeds MAX_STUB_THUMB_BYTES, while `_small.jpg` is published
+    // and not yet cached; both on-demand small fetch and the prefetch pump still fetch `_small.jpg`.
+    let (b3_oversized_med, cid_oversized_med) = cid_of(b"oversized-medium-photo");
+    let mut rec2 = h::item_record(
+        Kind::Original,
+        ItemState::Stub,
+        20_000_000,
+        1_700_000_100i64 * 1_000_000_000,
+        db.device_id(),
+    );
+    rec2.blake3 = Some(b3_oversized_med);
+    rec2.content_id = Some(cid_oversized_med.clone());
+    assert!(db
+        .insert_item(&rel("2026/oversized-med.NEF"), &rec2)
+        .unwrap());
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid_oversized_med, ThumbSize::Small),
+        Bytes::from_static(b"valid-small-2"),
+        &opts,
+    )
+    .await
+    .unwrap();
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid_oversized_med, ThumbSize::Medium),
+        Bytes::from(vec![0xFF; rrcloud_core::transfer::MAX_STUB_THUMB_BYTES + 1]),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    assert!(rrcloud_core::transfer::fetch_stub_medium_thumb(
+        &s3,
+        &bucket,
+        thumbs.path(),
+        &cid_oversized_med
+    )
+    .await
+    .is_err());
+    let summary = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        None,
+        None,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.fetched, vec![rel("2026/oversized-med.NEF")]);
+    assert!(
+        summary.failed.is_empty(),
+        "throttled oversized medium must not be refetched"
+    );
+    assert!(stub_small_thumb_present(thumbs.path(), &cid_oversized_med));
+}

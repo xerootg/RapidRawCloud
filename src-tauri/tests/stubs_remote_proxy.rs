@@ -460,6 +460,20 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
             .is_none(),
         "a same-size replacement 100 ms into the recorded second is hashed, not trusted"
     );
+    // Even an exact nanosecond mtime match (`cp -p` / restore of a different
+    // same-size file) must go through the streamed blake3 check rather than
+    // trusting the timestamp alone (PR 68 review).
+    set_mtime(
+        &local_nef,
+        std::time::UNIX_EPOCH + std::time::Duration::new(1_760_000_010, 0),
+    )
+    .expect("stamp replacement with exact recorded nanosecond mtime");
+    assert!(
+        sync::hooks::editor_proxy_handle(&local_nef, live_load())
+            .await
+            .is_none(),
+        "a same-size replacement preserving the exact recorded mtime is still caught by streamed blake3"
+    );
     std::fs::write(&local_nef, &replaced[..replaced.len() - 1]).expect("shorter overwrite");
     assert!(
         sync::hooks::editor_proxy_handle(&local_nef, live_load())
@@ -761,5 +775,20 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
         !proxy_a.exists(),
         "once the ProxyHandle drops, the 0-GB budget evicts the unpinned preview"
     );
+
+    // 4. When no smart preview is available (evicted above and none in S3) and
+    // full RAW develop peak exceeds available RAM, the editor headroom guard
+    // rejects full decode with a retryable error instead of OOM-terminating.
+    sync::hooks::set_available_memory_override_for_tests(Some(1024));
+    let err = sync::hooks::check_editor_decode_headroom(&original)
+        .expect_err("tight available RAM must block full RAW develop fallback");
+    assert!(
+        err.contains("Not enough available memory"),
+        "unexpected error: {err}"
+    );
+    sync::hooks::set_available_memory_override_for_tests(Some(512 << 20));
+    sync::hooks::check_editor_decode_headroom(&original)
+        .expect("once RAM frees up, the retryable headroom check succeeds");
+    sync::hooks::set_available_memory_override_for_tests(None);
     sync::low_memory::set_active(false);
 }

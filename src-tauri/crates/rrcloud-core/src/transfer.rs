@@ -2304,10 +2304,21 @@ pub fn stub_thumbs_present(thumbs_dir: &Path, content_id: &ContentId) -> bool {
         && stub_thumb_path(thumbs_dir, content_id, ThumbSize::Medium).is_file()
 }
 
-/// The negative-cache marker written when the bucket has no thumbs for
-/// `content_id` yet; its mtime is when we last asked.
-fn stub_thumb_missing_marker(thumbs_dir: &Path, content_id: &ContentId) -> PathBuf {
-    thumbs_dir.join(format!("{}.nothumb", content_id.as_str()))
+/// The per-size negative-cache marker written when the bucket has no
+/// `size` thumb for `content_id` yet (or the stored object exceeds
+/// [`MAX_STUB_THUMB_BYTES`]); its mtime is when we last asked. Keyed by
+/// [`ThumbSize`] so a missing or oversized `_medium.jpg` never throttles
+/// `_small.jpg` grid tile downloads (and vice versa).
+pub fn stub_thumb_missing_marker(
+    thumbs_dir: &Path,
+    content_id: &ContentId,
+    size: ThumbSize,
+) -> PathBuf {
+    let suffix = match size {
+        ThumbSize::Small => "small",
+        ThumbSize::Medium => "medium",
+    };
+    thumbs_dir.join(format!("{}_{suffix}.nothumb", content_id.as_str()))
 }
 
 /// The size hint for a `.pxy.dng` smart preview that is NOT resident in
@@ -2456,14 +2467,24 @@ async fn fetch_stub_thumbs_selected(
     if !want_small && !want_medium {
         return Ok(ThumbFetch::Present);
     }
-    let marker = stub_thumb_missing_marker(thumbs_dir, content_id);
-    if marker_is_fresh(&marker, retry_after) {
+    let do_small = want_small
+        && !marker_is_fresh(
+            &stub_thumb_missing_marker(thumbs_dir, content_id, ThumbSize::Small),
+            retry_after,
+        );
+    let do_medium = want_medium
+        && !marker_is_fresh(
+            &stub_thumb_missing_marker(thumbs_dir, content_id, ThumbSize::Medium),
+            retry_after,
+        );
+    if !do_small && !do_medium {
         return Ok(ThumbFetch::Throttled);
     }
     std::fs::create_dir_all(thumbs_dir).map_err(|e| io_err(thumbs_dir, e))?;
 
     let mut fetched_any = false;
-    let sizes: &[ThumbSize] = match (include_small, include_medium) {
+    let mut saw_not_published = false;
+    let sizes: &[ThumbSize] = match (do_small, do_medium) {
         (true, true) => &[ThumbSize::Small, ThumbSize::Medium],
         (true, false) => &[ThumbSize::Small],
         (false, true) => &[ThumbSize::Medium],
@@ -2481,6 +2502,7 @@ async fn fetch_stub_thumbs_selected(
                 }
             }
         }
+        let marker = stub_thumb_missing_marker(thumbs_dir, content_id, size);
         let key = thumb_key(content_id, size);
         match s3.get_object(bucket, &key, None).await {
             Ok(output) => {
@@ -2494,9 +2516,9 @@ async fn fetch_stub_thumbs_selected(
                 let declared = output.content_length;
                 // An object over the lane's cap is rejected on its declared
                 // size, before any of it is buffered, and remembered behind
-                // the `.nothumb` marker: the bucket would hand back the same
-                // oversized object on every pass, each time taking one of the
-                // pump's request slots from a thumb that can be installed.
+                // this tier's `.nothumb` marker: the bucket would hand back the
+                // same oversized object on every pass, each time taking one of
+                // the pump's request slots from a thumb that can be installed.
                 if declared > MAX_STUB_THUMB_BYTES as u64 {
                     touch_marker(&marker);
                     return Err(S3Error::BodyCapExceeded {
@@ -2531,30 +2553,34 @@ async fn fetch_stub_thumbs_selected(
                     }
                 }
                 write_atomic(&dest, &bytes)?;
+                let _ = std::fs::remove_file(&marker);
                 if size == ThumbSize::Medium {
                     let _ = std::fs::remove_file(medium_size_hint_path(thumbs_dir, content_id));
                 }
                 fetched_any = true;
             }
             Err(e) if e.is_no_such_key() => {
-                // Remember the miss; keep whatever did land.
+                // Remember the miss for this tier only; keep trying any other
+                // requested tier and keep whatever already landed.
                 touch_marker(&marker);
-                return Ok(ThumbFetch::NotPublished);
+                saw_not_published = true;
             }
             Err(e) => return Err(e.into()),
         }
     }
-    let _ = std::fs::remove_file(&marker);
     Ok(if fetched_any {
         ThumbFetch::Fetched
+    } else if saw_not_published {
+        ThumbFetch::NotPublished
     } else {
         ThumbFetch::Present
     })
 }
 
 /// Fetches only the `_small.jpg` grid thumbnail for `content_id` into
-/// `thumbs_dir` (independent of `preview_budget_gb` so grid browsing never
-/// re-fetches evicted `_medium.jpg` thumbs).
+/// `thumbs_dir` (independent of `preview_budget_gb` and `_medium.nothumb` so
+/// grid browsing never re-fetches evicted `_medium.jpg` thumbs or stalls on a
+/// missing/oversized medium tile).
 pub async fn fetch_stub_small_thumb(
     s3: &impl S3Api,
     bucket: &str,
@@ -2568,6 +2594,28 @@ pub async fn fetch_stub_small_thumb(
         content_id,
         true,
         false,
+        STUB_THUMB_RETRY_AFTER,
+        &mut None,
+    )
+    .await
+}
+
+/// Fetches only the `_medium.jpg` thumbnail for `content_id` into `thumbs_dir`,
+/// consulting and updating only its own `_medium.nothumb` marker so a missing
+/// or oversized medium thumb never throttles `_small.jpg` grid tiles.
+pub async fn fetch_stub_medium_thumb(
+    s3: &impl S3Api,
+    bucket: &str,
+    thumbs_dir: &Path,
+    content_id: &ContentId,
+) -> Result<ThumbFetch, TransferError> {
+    fetch_stub_thumbs_selected(
+        s3,
+        bucket,
+        thumbs_dir,
+        content_id,
+        false,
+        true,
         STUB_THUMB_RETRY_AFTER,
         &mut None,
     )
@@ -2755,12 +2803,6 @@ pub async fn pump_stub_thumbs_budgeted(
         let Some(cid) = stub_content_id(&record) else {
             continue;
         };
-        if marker_is_fresh(
-            &stub_thumb_missing_marker(thumbs_dir, &cid),
-            STUB_THUMB_RETRY_AFTER,
-        ) {
-            continue;
-        }
         let mtime_unix = record.mtime_unix_ns.div_euclid(1_000_000_000);
         let has_small = stub_small_thumb_present(thumbs_dir, &cid)
             || preview_budget
@@ -2769,17 +2811,32 @@ pub async fn pump_stub_thumbs_budgeted(
             || preview_budget.is_some_and(|(previews_dir, _)| {
                 stub_thumb_path(previews_dir, &cid, ThumbSize::Medium).is_file()
             });
+        let small_throttled = !has_small
+            && marker_is_fresh(
+                &stub_thumb_missing_marker(thumbs_dir, &cid, ThumbSize::Small),
+                STUB_THUMB_RETRY_AFTER,
+            );
+        let medium_throttled = !has_medium
+            && marker_is_fresh(
+                &stub_thumb_missing_marker(thumbs_dir, &cid, ThumbSize::Medium),
+                STUB_THUMB_RETRY_AFTER,
+            );
         let in_window = medium_recency.is_none_or(|(months, now_unix)| {
             within_prefetch_window(record.pinned, mtime_unix, months, now_unix)
         });
+        let wants_small = !has_small && !small_throttled;
+        let wants_medium = !has_medium && !medium_throttled && in_window;
+        if !wants_small && !wants_medium {
+            continue;
+        }
         let candidate = ThumbCandidate {
             pinned: record.pinned,
             mtime_unix,
             relkey: rk,
             content_id: cid,
-            wants_medium: !has_medium && in_window,
+            wants_medium,
         };
-        if !has_small {
+        if wants_small {
             missing_small.push(candidate);
         } else if candidate.wants_medium {
             missing_medium_only.push(candidate);
