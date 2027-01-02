@@ -211,6 +211,7 @@ export enum Invokes {
   SyncRestore = 'sync_restore',
   SyncResolveConflict = 'sync_resolve_conflict',
   SyncFlushPath = 'sync_flush_path',
+  SyncNextEditorEpoch = 'sync_next_editor_epoch',
   SyncRetireDevice = 'sync_retire_device',
   SyncVerifyLibrary = 'sync_verify_library',
   // Camera dock over Bluetooth LE (tauri-plugin-rrcloud; Android only).

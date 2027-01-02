@@ -789,6 +789,33 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
     sync::hooks::set_available_memory_override_for_tests(Some(512 << 20));
     sync::hooks::check_editor_decode_headroom(&original)
         .expect("once RAM frees up, the retryable headroom check succeeds");
+
+    // 5. Evicting a resident original whose `.pxy.dng` is a legacy file lacking
+    // an as-shot record under tight MemoryBudget / Low-RAM mode must skip
+    // `refresh_stale_proxy` (preserving the existing preview bytes) and still
+    // evict the original to a 0-byte stub, where `check_editor_stub_headroom`
+    // rejects full-RAW fallback before hydration when RAM is tight.
+    let legacy_proxy = b"legacy-proxy-without-as-shot-record";
+    std::fs::write(&proxy_a, legacy_proxy).expect("seed legacy proxy");
+    mgr.set_memory_budget_limit(Some(64));
+    mgr.run_evictor_with_budget(0)
+        .await
+        .expect("evict original under tight MemoryBudget");
+    assert_eq!(
+        std::fs::metadata(&original).expect("evicted stub").len(),
+        0,
+        "original must still evict to a 0-byte stub when stale refresh is deferred"
+    );
+    assert_eq!(
+        std::fs::read(&proxy_a).expect("legacy proxy preserved"),
+        legacy_proxy,
+        "refresh_stale_proxy must honor RAM admission and keep the existing preview"
+    );
+    sync::hooks::set_available_memory_override_for_tests(Some(1024));
+    assert!(
+        sync::hooks::check_editor_stub_headroom(&original).is_err(),
+        "placeholder headroom check must reject over-RAM stub before hydration"
+    );
     sync::hooks::set_available_memory_override_for_tests(None);
     sync::low_memory::set_active(false);
 }

@@ -885,6 +885,47 @@ pub fn validate_proxy_dng(dng_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
     }
 }
 
+/// Validates both the [`validate_proxy_dng`] header bounds and full pixel
+/// decompression/develop of `dng_bytes` within [`PROXY_LONG_EDGE`]. Used by
+/// worker reconciliation before recording an existing legacy `.pxy.dng` as
+/// healthy so corrupt strip payloads trigger regeneration from the verified
+/// original instead of poisoning future cycles.
+pub fn validate_proxy_dng_decodable(dng_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
+    let header_dims = validate_proxy_dng(dng_bytes)?;
+    let decoded = std::panic::catch_unwind(|| -> Result<(u32, u32), ProxyError> {
+        let source = RawSource::new_from_slice(dng_bytes);
+        let decoder =
+            rawler::get_decoder(&source).map_err(|e| ProxyError::Decode(e.to_string()))?;
+        let raw = decoder
+            .raw_image(&source, &RawDecodeParams::default(), false)
+            .map_err(|e| ProxyError::Decode(e.to_string()))?;
+        let dims = (raw.width as u32, raw.height as u32);
+        if dims != header_dims {
+            return Err(ProxyError::Decode(format!(
+                "decoded proxy dims {}x{} disagree with header {}x{}",
+                dims.0, dims.1, header_dims.0, header_dims.1
+            )));
+        }
+        let developed = RawDevelop::default()
+            .develop_image(raw)
+            .map_err(|e| ProxyError::Develop(e.to_string()))?;
+        let dev_dim = developed.dim();
+        let (dw, dh) = (dev_dim.w as u32, dev_dim.h as u32);
+        if dw == 0 || dh == 0 || dw.max(dh) > PROXY_LONG_EDGE {
+            return Err(ProxyError::Develop(format!(
+                "developed proxy dims {dw}x{dh} exceed {PROXY_LONG_EDGE}px limit"
+            )));
+        }
+        Ok((dw, dh))
+    });
+    match decoded {
+        Ok(res) => res,
+        Err(_) => Err(ProxyError::Decode(
+            "rawler panicked decoding proxy DNG pixels".into(),
+        )),
+    }
+}
+
 /// Measures the original displayed `(orig_width, orig_height)` using the exact
 /// §2.2 / §4.2 step 1–3 develop + orientation provenance as
 /// [`generate_proxy_with`], without downscaling or encoding `.pxy.dng` / JPEG

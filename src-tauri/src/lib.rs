@@ -915,6 +915,8 @@ pub fn run() {
             #[cfg(feature = "sync")]
             sync::commands::sync_flush_path,
             #[cfg(feature = "sync")]
+            sync::commands::sync_next_editor_epoch,
+            #[cfg(feature = "sync")]
             sync::commands::sync_retire_device,
             #[cfg(feature = "sync")]
             sync::commands::sync_verify_library,

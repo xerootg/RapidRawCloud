@@ -1314,15 +1314,20 @@ pub async fn load_image(
             Err(crate::sync::proxy_load::ProxyLoadError::Cancelled) => {
                 return Err("Load cancelled".to_string());
             }
-            Err(err) => {
-                let confirmed_invalid =
-                    matches!(err, crate::sync::proxy_load::ProxyLoadError::InvalidData(_));
+            Err(crate::sync::proxy_load::ProxyLoadError::InvalidData(err)) => {
                 log::warn!(
-                    "Smart preview read/decode failed for '{}' ({}); invalidating cached proxy and loading original",
+                    "Smart preview validation/decode failed for '{}' ({}); invalidating cached proxy and loading original",
                     source_path_str,
                     err
                 );
-                crate::sync::hooks::invalidate_proxy_handle_with(&handle, confirmed_invalid);
+                crate::sync::hooks::invalidate_proxy_handle_with(&handle, true);
+            }
+            Err(crate::sync::proxy_load::ProxyLoadError::ReadIo(err)) => {
+                log::warn!(
+                    "Smart preview transient read failed for '{}' ({}); keeping cached proxy and loading original",
+                    source_path_str,
+                    err
+                );
             }
         }
         if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
@@ -1337,10 +1342,10 @@ pub async fn load_image(
     // without a smart preview is hydrated in place and the load proceeds on
     // the real bytes; a non-stub placeholder (macOS iCloud) keeps upstream's
     // error in `decode_pristine`.
+    crate::sync::hooks::check_editor_stub_headroom(&source_path)?;
     if crate::sync::hooks::is_stub(&source_path)
         || crate::sync::hooks::is_empty_placeholder(&source_path)
     {
-        crate::sync::hooks::check_editor_stub_headroom(&source_path)?;
         crate::sync::hooks::ensure_local(&source_path, "load_image").map_err(|e| e.to_string())?;
     }
 

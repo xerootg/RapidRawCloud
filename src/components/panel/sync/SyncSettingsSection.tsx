@@ -104,27 +104,27 @@ export default function SyncSettingsSection() {
   // and applies the whole sync config + credentials.
   useEffect(() => {
     const un = listen<string>('rrcloud-pair-callback', async (event) => {
-      setPairState('applying');
-      setPairMessage('Finishing sign-in…');
-      try {
-        const applied = await invoke<SyncSettings>(Invokes.SyncPairComplete, {
-          callbackUrl: event.payload,
-        });
-        await enqueueSave(async () => {
-          const nextSync = {
-            ...applied,
-            lowMemoryMode: applied.lowMemoryMode ?? formRef.current.lowMemoryMode,
-          };
-          updateForm(nextSync);
-          await persistSyncSettings(nextSync);
-        });
-        setPairState('done');
-        setPairMessage('Paired! Cloud sync is configured.');
-        await refreshStatus();
-      } catch (err) {
-        setPairState('error');
-        setPairMessage(String(err));
-      }
+      await enqueueSave(async () => {
+        setPairState('applying');
+        setPairMessage('Finishing sign-in…');
+        try {
+          const applied = await invoke<SyncSettings>(Invokes.SyncPairComplete, {
+            callbackUrl: event.payload,
+          });
+          updateForm(applied);
+          const latest = useSettingsStore.getState().appSettings;
+          if (latest) {
+            ignoreSyncRef.current = applied;
+            setAppSettings({ ...latest, sync: applied });
+          }
+          setPairState('done');
+          setPairMessage('Paired! Cloud sync is configured.');
+          await refreshStatus();
+        } catch (err) {
+          setPairState('error');
+          setPairMessage(String(err));
+        }
+      });
     });
     return () => {
       void un.then((f) => f());

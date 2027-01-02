@@ -1478,7 +1478,7 @@ async fn backfill_known_previews(
                     .collect_capped(crate::transfer::MAX_STUB_PREVIEW_BYTES)
                     .await
                 {
-                    Ok(b) => match crate::proxy::validate_proxy_dng(&b) {
+                    Ok(b) => match crate::proxy::validate_proxy_dng_decodable(&b) {
                         Ok(_) => ExistingPreviewCheck::Valid(b),
                         Err(e) => {
                             log::warn!(

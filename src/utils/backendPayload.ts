@@ -86,8 +86,34 @@ interface EditorSession {
   path: string;
 }
 
+const SESSION_EPOCH_STRIDE = 1_048_576;
+
 let lastEditorSessionId = 0;
 let openSession: EditorSession | null = null;
+let resolvedEditorEpoch: number | null = null;
+let editorEpochRequest: Promise<number> | null = null;
+
+const ensureEditorEpoch = (): Promise<number> => {
+  if (resolvedEditorEpoch !== null) return Promise.resolve(resolvedEditorEpoch);
+  if (!editorEpochRequest) {
+    editorEpochRequest = invoke<number>(Invokes.SyncNextEditorEpoch)
+      .catch(() => 0)
+      .then((ep) => {
+        resolvedEditorEpoch = ep;
+        return ep;
+      });
+  }
+  return editorEpochRequest;
+};
+
+if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+  void ensureEditorEpoch();
+}
+
+const wireEditorSessionId = async (localSessionId: number): Promise<number> => {
+  const epoch = resolvedEditorEpoch ?? (await ensureEditorEpoch());
+  return epoch * SESSION_EPOCH_STRIDE + localSessionId;
+};
 
 export const openEditorSession = (path: string): number => {
   lastEditorSessionId += 1;
@@ -121,9 +147,19 @@ export const livePreviewUrls = (): Array<string | null | undefined> => {
   return [finalPreviewUrl, uncroppedAdjustedPreviewUrl, originalPreview?.url, interactivePatch?.url];
 };
 
+export const flushEditorPath = (path: string, leavingSessionId?: number) => {
+  if (leavingSessionId !== undefined) {
+    void wireEditorSessionId(leavingSessionId).then((editorSessionId) => {
+      invoke(Invokes.SyncFlushPath, { path, leaveEditor: true, editorSessionId }).catch(() => {});
+    });
+  } else {
+    invoke(Invokes.SyncFlushPath, { path }).catch(() => {});
+  }
+};
+
 export const leaveEditorSession = (path: string, previewUrls: Array<string | null | undefined>) => {
   previewUrls.forEach(releasePreviewUrl);
-  invoke(Invokes.SyncFlushPath, { path, leaveEditor: true, editorSessionId: closeEditorSession() }).catch(() => {});
+  flushEditorPath(path, closeEditorSession());
 };
 
 export const leaveEditorAfter = (path: string | null | undefined, close: () => void) => {
@@ -145,8 +181,23 @@ export const leaveEditorToLibrary = () => {
   if (useEditorStore.getState().selectedImage) editorLeave?.();
 };
 
-export const loadImage = <T>(path: string, sessionId: number) =>
-  resettingPatchCache<T>(Invokes.LoadImage, { path, sessionId });
+export const loadImage = async <T>(path: string, sessionId: number) =>
+  resettingPatchCache<T>(Invokes.LoadImage, {
+    path,
+    sessionId: await wireEditorSessionId(sessionId),
+  });
+
+export const videoSeek = async <T>(request: Record<string, unknown>, sessionId: number) =>
+  invoke<T>(Invokes.VideoSeek, {
+    ...request,
+    sessionId: await wireEditorSessionId(sessionId),
+  });
+
+export const videoInstallFrame = async <T>(sessionId: number, request: Record<string, unknown>) =>
+  invoke<T>(Invokes.VideoInstallFrame, {
+    sessionId: await wireEditorSessionId(sessionId),
+    request,
+  });
 
 export const clearSessionCaches = () => resettingPatchCache<void>('clear_session_caches');
 

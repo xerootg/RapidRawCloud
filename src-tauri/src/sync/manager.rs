@@ -1761,10 +1761,11 @@ mod imp {
         PreviewLeaseSet, ThumbFetch, TransferConfig, TransferError, admit_local_proxy,
         bucket_key_for, download_item, enforce_preview_store_budget_with_leases,
         fetch_stub_medium_thumb, fetch_stub_preview_cancellable, fetch_stub_small_thumb,
-        fetch_stub_thumbs, local_target_path, preview_budget_remaining, preview_store_usage_bytes,
-        probe_backend, pump_downloads, pump_stub_previews_budgeted_with_leases,
-        pump_stub_thumbs_budgeted, pump_uploads, repair_stub_state_drift, stored_backend_profile,
-        stub_preview_path, stub_preview_present, stub_small_thumb_present, stub_thumb_path,
+        fetch_stub_thumbs, install_cached_stub_preview, local_target_path,
+        preview_budget_remaining, preview_store_usage_bytes, probe_backend, pump_downloads,
+        pump_stub_previews_budgeted_with_leases, pump_stub_thumbs_budgeted, pump_uploads,
+        repair_stub_state_drift, stored_backend_profile, stub_preview_path, stub_preview_present,
+        stub_small_thumb_present, stub_thumb_path,
     };
 
     use super::{
@@ -3569,6 +3570,9 @@ mod imp {
         /// into [`Self::refresh_stale_proxy`]: act only on an existing proxy
         /// whose as-shot record is missing or stale, and replace it in place.
         fn store_proxy(&self, image_path: &Path, refresh_stale: bool) -> Result<(), SyncError> {
+            if refresh_stale && crate::sync::low_memory::is_active() {
+                return Ok(());
+            }
             let rk = relkey(image_path, &self.sync_root).map_err(se)?;
             let Some(record) = self.db.get_item(&rk).map_err(se)? else {
                 return Ok(());
@@ -3585,6 +3589,7 @@ mod imp {
                 content_id.as_str(),
                 rrcloud_core::proxy::PROXY_FILE_SUFFIX
             ));
+            let mut _refresh_mem_reservation = None;
             if dng_path.is_file() {
                 // Already generated — nothing to do, unless this is a refresh
                 // and the proxy's as-shot record is missing, or is the
@@ -3592,26 +3597,35 @@ mod imp {
                 // (`rrcloud_core::as_shot::record_is_stale`). Only a DNG
                 // original can carry a `BaselineExposure` tag, so only those
                 // are re-read here.
+                if !refresh_stale {
+                    return Ok(());
+                }
+                let Ok(proxy_bytes) = std::fs::read(&dng_path) else {
+                    return Ok(());
+                };
+                let existing_exposure = rrcloud_core::proxy::read_as_shot_exposure(&proxy_bytes);
                 let is_dng = image_path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
-                let stale = refresh_stale
-                    && std::fs::read(&dng_path).is_ok_and(|b| {
-                        rrcloud_core::as_shot::record_is_stale(
-                            rrcloud_core::proxy::read_as_shot_exposure(&b),
-                            || {
-                                is_dng
-                                    .then(|| std::fs::read(image_path).ok())
-                                    .flatten()
-                                    .and_then(|o| {
-                                        rrcloud_core::as_shot::AsShotExposure::from_original_bytes(
-                                            &o,
-                                        )
-                                    })
-                            },
-                        )
-                    });
-                if !stale {
+                if !is_dng && !rrcloud_core::as_shot::record_is_stale(existing_exposure, || None) {
+                    return Ok(());
+                }
+                // Apply Low-RAM, available-RAM, and MemoryBudget admission
+                // checks BEFORE reading or decoding the full original RAW: if
+                // it cannot run right now, keep the existing `.pxy.dng` and let
+                // eviction proceed cleanly.
+                let Some(res) = self.try_reserve_proxy_generation_ram(image_path, &record, None)
+                else {
+                    return Ok(());
+                };
+                _refresh_mem_reservation = res;
+                if is_dng
+                    && !rrcloud_core::as_shot::record_is_stale(existing_exposure, || {
+                        std::fs::read(image_path).ok().and_then(|o| {
+                            rrcloud_core::as_shot::AsShotExposure::from_original_bytes(&o)
+                        })
+                    })
+                {
                     return Ok(());
                 }
             } else if refresh_stale {
@@ -3647,7 +3661,7 @@ mod imp {
                 }
             };
             std::fs::create_dir_all(&dir).map_err(se)?;
-            write_atomic(&dng_path, &out.dng)?;
+            install_cached_stub_preview(&dir, &content_id, &out.dng).map_err(se)?;
             write_atomic(
                 &dir.join(format!("{}_small.jpg", content_id.as_str())),
                 &out.small_jpeg,
@@ -3690,6 +3704,48 @@ mod imp {
             )
         }
 
+        fn try_reserve_proxy_generation_ram(
+            &self,
+            path: &Path,
+            record: &ItemRecord,
+            sys: Option<&mut sysinfo::System>,
+        ) -> Option<Option<crate::app::memory_budget::MemoryReservation>> {
+            if crate::sync::low_memory::is_active() {
+                return None;
+            }
+            let estimated_ram = Self::estimate_proxy_backfill_bytes(path, record)?;
+            if let Some(avail) = crate::sync::hooks::imp_available_memory_with(sys)
+                && estimated_ram > avail
+            {
+                log::debug!(
+                    "proxy generation {}: skipping ({} MiB est > {} MiB available)",
+                    path.display(),
+                    estimated_ram >> 20,
+                    avail >> 20
+                );
+                return None;
+            }
+            let mem_budget = self
+                .memory_budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match mem_budget {
+                Some(mb) => match mb.try_reserve_exact(estimated_ram) {
+                    Some(res) => Some(Some(res)),
+                    None => {
+                        log::debug!(
+                            "proxy generation {}: deferring ({} MiB exceeds current MemoryBudget headroom)",
+                            path.display(),
+                            estimated_ram >> 20
+                        );
+                        None
+                    }
+                },
+                None => Some(None),
+            }
+        }
+
         /// §4.3 opportunistic generation pass: build smart previews for up to
         /// `budget` `Synced` originals that do not yet have one. Runs after the
         /// upload lane drains (so only fully-backed-up originals are
@@ -3723,11 +3779,6 @@ mod imp {
                     return;
                 }
             };
-            let mem_budget = self
-                .memory_budget
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
             let mut sys = sysinfo::System::new().ok();
             let previews_dir = self.preview_store_dir();
             let thumbs_dir = self.thumb_store_dir();
@@ -3760,35 +3811,10 @@ mod imp {
                     continue;
                 }
                 let path = local_target_path(&self.sync_root, &rk, record.kind);
-                let Some(estimated_ram) = Self::estimate_proxy_backfill_bytes(&path, &record)
+                let Some(_mem_reservation) =
+                    self.try_reserve_proxy_generation_ram(&path, &record, sys.as_mut())
                 else {
                     continue;
-                };
-                if let Some(sys) = sys.as_mut() {
-                    sys.refresh_memory();
-                    if estimated_ram > sys.available_memory() {
-                        log::debug!(
-                            "proxy backfill {}: skipping ({} MiB est > {} MiB available)",
-                            path.display(),
-                            estimated_ram >> 20,
-                            sys.available_memory() >> 20
-                        );
-                        continue;
-                    }
-                }
-                let _mem_reservation = match mem_budget.as_ref() {
-                    Some(mb) => match mb.try_reserve_exact(estimated_ram) {
-                        Some(res) => Some(res),
-                        None => {
-                            log::debug!(
-                                "proxy backfill {}: deferring ({} MiB exceeds current MemoryBudget headroom)",
-                                path.display(),
-                                estimated_ram >> 20
-                            );
-                            continue;
-                        }
-                    },
-                    None => None,
                 };
                 match self.generate_and_store_proxy(&path) {
                     Ok(()) => {
@@ -4452,7 +4478,10 @@ mod imp {
         pub(crate) fn stub_recorded_dimensions(&self, image_path: &Path) -> Option<(u32, u32)> {
             let rk = relkey(image_path, &self.sync_root).ok()?;
             let record = self.db.get_item(&rk).ok().flatten()?;
-            if record.deleted || record.state != ItemState::Stub || record.kind != Kind::Original {
+            if record.deleted
+                || !Self::placeholder_state(record.state)
+                || record.kind != Kind::Original
+            {
                 return None;
             }
             record.w.zip(record.h).filter(|&(w, h)| w > 0 && h > 0)

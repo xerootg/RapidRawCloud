@@ -153,8 +153,10 @@ export function useImageProcessing(
         markSent();
 
         const liveEditor = useEditorStore.getState();
+        if (key !== originalRequestKeyRef.current) {
+          return;
+        }
         if (
-          key !== originalRequestKeyRef.current ||
           !buffer ||
           buffer.byteLength === 0 ||
           useUIStore.getState().activeView !== 'editor' ||
@@ -162,6 +164,7 @@ export function useImageProcessing(
           liveEditor.selectedImage?.path !== targetPath ||
           (sessionId !== null && !isEditorSessionOpen(sessionId, targetPath))
         ) {
+          originalRequestKeyRef.current = null;
           return;
         }
 

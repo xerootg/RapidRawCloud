@@ -608,6 +608,11 @@ pub fn notify_local_change(
         }
         ScanIdentity::Content(_, cid) => {
             r.content_id = Some(cid.clone());
+            // Clear dimensions measured for the previous byte identity so
+            // replacing a RAW with a differently-sized file never republishes
+            // or backfills against stale dimensions.
+            r.w = None;
+            r.h = None;
         }
     };
     match record.state {

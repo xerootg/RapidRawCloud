@@ -531,7 +531,11 @@ pub fn invalidate_proxy_handle(handle: &ProxyHandle) {
 pub fn invalidate_proxy_handle_with(handle: &ProxyHandle, confirmed_invalid: bool) {
     #[cfg(feature = "sync")]
     {
-        rrcloud_core::transfer::invalidate_cached_stub_preview(&handle.dng_path, confirmed_invalid);
+        let _ = rrcloud_core::transfer::invalidate_cached_stub_preview_version(
+            &handle.dng_path,
+            handle._open_file.as_deref(),
+            confirmed_invalid,
+        );
     }
     #[cfg(not(feature = "sync"))]
     {
@@ -1173,6 +1177,11 @@ pub(crate) fn imp_probe_header_pixels(path: &Path) -> Option<u64> {
 }
 
 #[cfg(feature = "sync")]
+pub(crate) fn imp_available_memory_with(sys: Option<&mut sysinfo::System>) -> Option<u64> {
+    imp::available_memory_with(sys)
+}
+
+#[cfg(feature = "sync")]
 #[doc(hidden)]
 pub fn set_available_memory_override_for_tests(bytes: Option<u64>) {
     imp::set_available_memory_override(bytes);
@@ -1246,14 +1255,22 @@ mod imp {
         );
     }
 
-    fn available_memory_bytes() -> Option<u64> {
+    pub(crate) fn available_memory_with(sys: Option<&mut sysinfo::System>) -> Option<u64> {
         let ovr = AVAILABLE_MEMORY_OVERRIDE_BYTES.load(std::sync::atomic::Ordering::SeqCst);
         if ovr != u64::MAX {
             return Some(ovr);
         }
-        let mut sys = sysinfo::System::new().ok()?;
-        sys.refresh_memory();
-        Some(sys.available_memory())
+        if let Some(sys) = sys {
+            sys.refresh_memory();
+            return Some(sys.available_memory());
+        }
+        let mut owned = sysinfo::System::new().ok()?;
+        owned.refresh_memory();
+        Some(owned.available_memory())
+    }
+
+    fn available_memory_bytes() -> Option<u64> {
+        available_memory_with(None)
     }
 
     fn format_headroom_error(path: &Path, pixels: u64, available_bytes: u64) -> String {

@@ -444,6 +444,14 @@ pub fn sync_flush_path(
     }
 }
 
+/// Allocates a fresh webview session epoch for `EDITOR_SESSION_GATE` on
+/// frontend boot or reload so restarted local session counters never fall below
+/// a prior webview's high-water mark and pre-reload requests cannot publish.
+#[tauri::command]
+pub fn sync_next_editor_epoch(state: State<'_, AppState>) -> u64 {
+    crate::sync::low_memory::next_editor_session_epoch(&state)
+}
+
 /// Kicks a wholeness reconcile (§3.5) — the settings "Verify library" action.
 #[tauri::command]
 pub async fn sync_verify_library(state: State<'_, AppState>) -> Result<VerifyReport, String> {

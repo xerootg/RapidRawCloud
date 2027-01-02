@@ -16,6 +16,7 @@ import { AlbumItem, ImageFile } from '../types/library';
 import { INITIAL_ADJUSTMENTS } from '../utils/adjustments';
 import {
   closeEditorSession,
+  flushEditorPath,
   isEditorSessionOpen,
   leaveEditorSession,
   livePreviewUrls,
@@ -25,6 +26,7 @@ import {
 } from '../utils/backendPayload';
 import { adjustmentsFromMetadata } from '../utils/developDefaults';
 import { isSameValue } from '../utils/editHistory';
+import { reportImageLoadFailure } from '../utils/imageLoadFailure';
 import { globalImageCache, releasePreviewUrl } from '../utils/ImageLRUCache';
 import { decodeImage } from '../utils/decodeImage';
 import { debouncedSave, debouncedSetHistory } from './useEditorActions';
@@ -53,9 +55,13 @@ let imageSelectGeneration = 0;
 
 const EXIF_CHUNK_SIZE = 250;
 
-const lowMemoryActive = () =>
-  useSyncStore.getState().status?.lowMemoryActive === true ||
-  useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
+const lowMemoryActive = () => {
+  const mode = useSettingsStore.getState().appSettings?.sync?.lowMemoryMode;
+  if (mode === true) return true;
+  if (mode === false) return false;
+  const status = useSyncStore.getState().status;
+  return (status?.lowMemoryAutoDetected ?? status?.lowMemoryActive) === true;
+};
 
 const loadExifForImages = async (
   files: ImageFile[],
@@ -229,16 +235,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     // so the frontend session stays open and only the flush hint is sent.
     const leavingPath = selectedImage?.path ?? projectPath;
     if (leavingPath) {
-      invoke(
-        Invokes.SyncFlushPath,
-        tearingDownOccupant
-          ? {
-              path: leavingPath,
-              leaveEditor: true,
-              editorSessionId: leavingSessionId,
-            }
-          : { path: leavingPath },
-      ).catch(() => {});
+      flushEditorPath(leavingPath, tearingDownOccupant ? leavingSessionId : undefined);
     }
 
     const isStillVisible =
@@ -377,9 +374,22 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
           })
           .catch((err: any) => {
             if (!isEditorSessionOpen(sessionId, path) || selectedImagePathRef.current !== path) return;
-            if (!String(err).includes('cancelled')) console.error('Background load_image failed on cache hit:', err);
-            isBackendReadyRef.current = true;
-            currentResRef.current = 0;
+            if (String(err).toLowerCase().includes('cancelled')) return;
+            console.error('Background load_image failed on cache hit:', err);
+            globalImageCache.delete(path);
+            const urls = livePreviewUrls();
+            closeEditorSession();
+            selectedImagePathRef.current = null;
+            setLibrary({ isViewLoading: false });
+            reportImageLoadFailure(err);
+            setEditor({
+              selectedImage: null,
+              finalPreviewUrl: null,
+              uncroppedAdjustedPreviewUrl: null,
+              originalPreview: null,
+              interactivePatch: null,
+            });
+            urls.forEach(releasePreviewUrl);
           });
 
         invoke(Invokes.LoadMetadata, { path })
@@ -549,11 +559,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
           }
           selectedImagePathRef.current = null;
           if (selectedImage.path) {
-            invoke(Invokes.SyncFlushPath, {
-              path: selectedImage.path,
-              leaveEditor: true,
-              editorSessionId: leavingSessionId,
-            }).catch(() => {});
+            flushEditorPath(selectedImage.path, leavingSessionId);
           }
           stashHistory();
           [...previewUrls, ...livePreviewUrls()].forEach(releasePreviewUrl);
@@ -632,7 +638,9 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         backToLibrary();
         clearThumbnailQueue();
         setLibrary({ libraryScrollTop: 0 });
-        globalImageCache.clear();
+        if (!useEditorStore.getState().selectedImage) {
+          globalImageCache.clear();
+        }
         setUI({ activeView: 'library' });
       }
 

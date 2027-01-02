@@ -2571,3 +2571,219 @@ async fn oversized_or_missing_medium_thumb_never_throttles_small_grid_tile() {
     );
     assert!(stub_small_thumb_present(thumbs.path(), &cid_oversized_med));
 }
+
+#[tokio::test]
+async fn invalidate_cached_stub_preview_version_preserves_concurrent_replacement() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("stub-preview-version-invalidate");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let opts = PutObjectOptions::default();
+
+    let (_, cid) = cid_of(b"versioned-proxy");
+    let bad_bytes = b"corrupt-old-proxy-bytes";
+    let good_bytes = valid_proxy_bytes();
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid),
+        Bytes::from(good_bytes.clone()),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    let path = stub_preview_path(previews.path(), &cid);
+    std::fs::write(&path, bad_bytes).unwrap();
+    let old_open = std::fs::File::open(&path).unwrap();
+
+    // Concurrent refresh replaces `path` atomically with a valid preview while
+    // the decoder still holds `old_open`.
+    rrcloud_core::transfer::install_cached_stub_preview(previews.path(), &cid, &good_bytes)
+        .unwrap();
+
+    assert!(
+        !rrcloud_core::transfer::invalidate_cached_stub_preview_version(
+            &path,
+            Some(&old_open),
+            true,
+        ),
+        "invalidation of old open file must not delete a newer replacement"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), good_bytes);
+    assert_eq!(
+        fetch_stub_preview(&s3, &bucket, previews.path(), &cid)
+            .await
+            .unwrap(),
+        PreviewFetch::Present
+    );
+
+    // When `path` still refers to the open file that failed decoding, it IS
+    // removed and `.noproxy` is recorded.
+    let current_open = std::fs::File::open(&path).unwrap();
+    assert!(
+        rrcloud_core::transfer::invalidate_cached_stub_preview_version(
+            &path,
+            Some(&current_open),
+            true,
+        )
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        fetch_stub_preview(&s3, &bucket, previews.path(), &cid)
+            .await
+            .unwrap(),
+        PreviewFetch::Throttled
+    );
+}
+
+#[tokio::test]
+async fn replacing_local_original_clears_old_dimensions_and_worker_regenerates_strip_corrupt_preview(
+) {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("replace-dims-and-strip-corrupt");
+    let s3 = g.client();
+    let root = tempfile::tempdir().unwrap();
+    let dev_a = dev(DEV_A);
+    let (_tmp_a, _path_a, db_a) = open_db(&dev_a);
+    let worker_state = tempfile::tempdir().unwrap();
+
+    // 1. Replace an original that had recorded dimensions (8256x5504) with new
+    // bytes of different dimensions (64x48 synthetic DNG): `notify_local_change`
+    // must clear `w` and `h` so upload does not republish 8256x5504 under the
+    // new hash.
+    let rk = rel("2026/replaced.dng");
+    let local_path = rrcloud_core::transfer::local_target_path(root.path(), &rk, Kind::Original);
+    std::fs::create_dir_all(local_path.parent().unwrap()).unwrap();
+    let new_raw = synthetic_proxy_dng_with_dims(
+        64,
+        48,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    std::fs::write(&local_path, &new_raw).unwrap();
+
+    let (old_b3, old_cid) = cid_of(b"previous-8256x5504-raw");
+    let mut initial = h::item_record(
+        Kind::Original,
+        ItemState::Synced,
+        123_456,
+        1_750_000_000_000_000_000,
+        db_a.device_id(),
+    );
+    initial.blake3 = Some(old_b3);
+    initial.content_id = Some(old_cid);
+    initial.w = Some(8256);
+    initial.h = Some(5504);
+    assert!(db_a.insert_item(&rk, &initial).unwrap());
+
+    rrcloud_core::engine::notify_local_change(
+        &db_a,
+        &rk,
+        Kind::Original,
+        &rrcloud_core::engine::LocalScan {
+            size: new_raw.len() as u64,
+            mtime_unix_ns: 1_750_000_100_000_000_000,
+            bytes: &new_raw,
+        },
+    )
+    .unwrap();
+    let after_change = db_a.get_item(&rk).unwrap().unwrap();
+    assert_eq!(after_change.state, ItemState::Dirty);
+    assert_eq!(
+        (after_change.w, after_change.h),
+        (None, None),
+        "changing an original's bytes must clear stale dimensions"
+    );
+
+    // Upload the replacement and seed a header-valid, strip-corrupted `.pxy.dng`
+    // in S3 (`validate_proxy_dng` passes, `validate_proxy_dng_decodable` fails).
+    rrcloud_core::engine::admit_pending(&db_a, |_, _| true).unwrap();
+    let cfg = rrcloud_core::transfer::TransferConfig::new(
+        bucket.clone(),
+        root.path().to_path_buf(),
+        rrcloud_core::transfer::BackendProfile {
+            digest_rejection_works: true,
+        },
+    );
+    let up = rrcloud_core::transfer::pump_uploads(&db_a, &s3, &cfg, 1, &CancelFlag::new())
+        .await
+        .unwrap();
+    assert_eq!(up.completed, vec![rk.clone()]);
+    publish_pending(&db_a, &s3, &bucket).await.unwrap();
+    put_device_entry(
+        &db_a,
+        &s3,
+        &bucket,
+        &DeviceProfile {
+            name: "dev-a".into(),
+            platform: "linux".into(),
+            created: 1_750_000_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, new_cid) = cid_of(&new_raw);
+    let mut strip_corrupt_proxy = valid_proxy_bytes();
+    let jpeg_pos = strip_corrupt_proxy
+        .windows(4)
+        .position(|w| w == [0xFF, 0xD8, 0xFF, 0xC3] || w == [0xFF, 0xD8, 0xFF, 0xC4])
+        .expect("lossless JPEG strip header inside proxy DNG");
+    strip_corrupt_proxy[jpeg_pos..jpeg_pos + 16].fill(0x00);
+    assert!(
+        validate_proxy_dng(&strip_corrupt_proxy).is_ok(),
+        "header-only validation still passes when trailing strip bytes are truncated"
+    );
+    assert!(
+        rrcloud_core::proxy::validate_proxy_dng_decodable(&strip_corrupt_proxy).is_err(),
+        "full pixel validation must catch truncated strip data"
+    );
+    s3.put_object(
+        &bucket,
+        &preview_key(&new_cid),
+        Bytes::from(strip_corrupt_proxy),
+        &PutObjectOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // 2. Run the headless worker: it must detect that the existing `.pxy.dng`'s
+    // pixels fail to decode, regenerate a decodable `.pxy.dng` from the
+    // verified 64x48 original, and record `(64, 48)` instead of `(8256, 5504)`.
+    let s3_cfg = g.s3_config();
+    let worker = Worker::open(&WorkerConfig {
+        state_dir: Some(worker_state.path().to_path_buf()),
+        endpoint: s3_cfg.endpoint,
+        bucket: bucket.clone(),
+        region: s3_cfg.region,
+        access_key_id: s3_cfg.access_key_id,
+        secret_access_key: s3_cfg.secret_access_key,
+    })
+    .unwrap();
+    let report = worker::run_cycle(&worker, &CycleOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.previews_backfilled, vec![rk.clone()]);
+    assert_eq!(report.previews_put, 1);
+
+    let out = s3
+        .get_object(&bucket, &preview_key(&new_cid), None)
+        .await
+        .unwrap();
+    let repaired = out
+        .body
+        .collect_capped(MAX_STUB_PREVIEW_BYTES)
+        .await
+        .unwrap();
+    assert!(
+        rrcloud_core::proxy::validate_proxy_dng_decodable(&repaired).is_ok(),
+        "worker must replace strip-corrupt preview with a decodable preview"
+    );
+}

@@ -34,6 +34,8 @@ import {
   livePreviewUrls,
   loadImage,
   openEditorSession,
+  videoInstallFrame,
+  videoSeek,
 } from '../utils/backendPayload';
 import { isSameValue } from '../utils/editHistory';
 import { animateLook, lookTimeOf, recordLookEdit } from '../utils/video/lookAnimation';
@@ -644,14 +646,11 @@ const installRender = async (project: VideoProject, path: string, time: number, 
       key,
       path,
       target,
-      frame: await invoke<InstalledFrame>(Invokes.VideoInstallFrame, {
-        sessionId,
-        request: {
-          revision,
-          time,
-          below,
-          view: { targetResolution: null, contentPath: path, titleKeys, useProxies: false, lookOverrides: {} },
-        },
+      frame: await videoInstallFrame<InstalledFrame>(sessionId, {
+        revision,
+        time,
+        below,
+        view: { targetResolution: null, contentPath: path, titleKeys, useProxies: false, lookOverrides: {} },
       }),
     };
   });
@@ -687,7 +686,7 @@ const installFrame = async (
   } else {
     const frame = info.isStill
       ? await loadImage<InstalledFrame>(path, openEditorSession(path))
-      : await invoke<InstalledFrame>(Invokes.VideoSeek, { ...request, sessionId: editorSessionFor(path) });
+      : await videoSeek<InstalledFrame>(request, editorSessionFor(path));
     installed = { key, path, target, frame };
   }
 };

@@ -807,6 +807,17 @@ pub async fn upload_item_from(
             // head_ts, the pre-field behavior.
             let frozen_ts = r.admitted_ts.take().or(r.head_ts);
             *admitted_snapshot.borrow_mut() = (admitted, frozen_ts);
+            // If the uploaded original's byte identity changed from whatever
+            // `r` previously tracked (e.g. a mid-upload rewrite that bypassed a
+            // fresh `notify_local_change`), drop stale dimensions before
+            // installing the new hash and content_id.
+            if kind == Kind::Original
+                && r.content_id != content_id
+                && r.blake3.as_ref() != Some(&blake3)
+            {
+                r.w = None;
+                r.h = None;
+            }
             r.blake3 = Some(blake3.clone());
             r.size = size;
             if sem.is_some() {
@@ -2622,10 +2633,9 @@ pub async fn fetch_stub_medium_thumb(
     .await
 }
 
-/// Writes `bytes` to `dest` through an exclusively created sibling temp file +
-/// rename, so concurrent readers and concurrent writers for the same `dest`
-/// never collide on a shared temporary path or observe a partial write.
-fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), TransferError> {
+/// Writes `bytes` to an exclusively created sibling temp file next to `dest`
+/// and returns its path, ready to be atomically renamed over `dest`.
+fn write_temp_sibling(dest: &Path, bytes: &[u8]) -> Result<PathBuf, TransferError> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2657,11 +2667,47 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), TransferError> {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(&tmp, e));
     }
-    drop(file);
+    Ok(tmp)
+}
+
+/// Writes `bytes` to `dest` through an exclusively created sibling temp file +
+/// rename, so concurrent readers and concurrent writers for the same `dest`
+/// never collide on a shared temporary path or observe a partial write.
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), TransferError> {
+    let tmp = write_temp_sibling(dest, bytes)?;
     if let Err(e) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(dest, e));
     }
+    Ok(())
+}
+
+/// Coordinates `.pxy.dng` atomic renames and failed-decode invalidations so
+/// [`invalidate_cached_stub_preview_version`] only removes and negative-caches
+/// the exact file version that failed decoding, never a newer replacement
+/// installed concurrently.
+static PREVIEW_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Atomically installs `bytes` at `<previews_dir>/<content_id>.pxy.dng` and
+/// clears its `.noproxy` and `.pxysize` markers under the preview-cache write
+/// lock shared with [`invalidate_cached_stub_preview_version`].
+pub fn install_cached_stub_preview(
+    previews_dir: &Path,
+    content_id: &ContentId,
+    bytes: &[u8],
+) -> Result<(), TransferError> {
+    std::fs::create_dir_all(previews_dir).map_err(|e| io_err(previews_dir, e))?;
+    let dest = stub_preview_path(previews_dir, content_id);
+    let tmp = write_temp_sibling(&dest, bytes)?;
+    let _guard = PREVIEW_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_err(&dest, e));
+    }
+    let _ = std::fs::remove_file(stub_preview_missing_marker(previews_dir, content_id));
+    let _ = std::fs::remove_file(preview_size_hint_path(previews_dir, content_id));
     Ok(())
 }
 
@@ -3125,14 +3171,84 @@ pub async fn fetch_stub_preview_cancellable_with(
     }
 }
 
-/// Removes a cached `.pxy.dng` file at `dng_path` and, when `confirmed_invalid`
-/// is `true` (pixel/strip decode failed on an already-fetched preview), records
-/// its sibling `<content_id>.noproxy` negative-cache marker so neither the next
-/// editor open nor background prefetch re-downloads the broken object for
-/// [`STUB_THUMB_RETRY_AFTER`]. Transient file-read errors pass `false` so the
-/// preview stays immediately retryable.
-pub fn invalidate_cached_stub_preview(dng_path: &Path, confirmed_invalid: bool) {
-    let _ = std::fs::remove_file(dng_path);
+fn same_cached_file_meta(
+    open_file: &std::fs::File,
+    dng_path: &Path,
+    path_meta: &std::fs::Metadata,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = dng_path;
+        let Ok(open_meta) = open_file.metadata() else {
+            return false;
+        };
+        open_meta.dev() == path_meta.dev() && open_meta.ino() == path_meta.ino()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let Ok(open_meta) = open_file.metadata() else {
+            return false;
+        };
+        if !path_meta.is_file() || open_meta.len() != path_meta.len() {
+            return false;
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut offset = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match open_file.seek_read(&mut buf, offset) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    offset += n as u64;
+                }
+                Err(_) => return false,
+            }
+        }
+        let open_b3 = Blake3Hex::from_hash(&hasher.finalize());
+        blake3_of_file(dng_path).is_ok_and(|path_b3| path_b3 == open_b3)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dng_path;
+        open_file.metadata().is_ok_and(|m| {
+            m.len() == path_meta.len() && m.modified().ok() == path_meta.modified().ok()
+        })
+    }
+}
+
+/// Removes a cached `.pxy.dng` file at `dng_path` when it still matches the
+/// open `failed_file` version that failed decoding (`None` matches whatever is
+/// currently at `dng_path`) and, when `confirmed_invalid` is `true`, records
+/// its sibling `<content_id>.noproxy` negative-cache marker under the same lock
+/// as [`install_cached_stub_preview`]. Returns `true` if the target version was
+/// invalidated and `false` if a newer replacement file was preserved.
+pub fn invalidate_cached_stub_preview_version(
+    dng_path: &Path,
+    failed_file: Option<&std::fs::File>,
+    confirmed_invalid: bool,
+) -> bool {
+    let _guard = PREVIEW_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match std::fs::metadata(dng_path) {
+        Ok(path_meta) => {
+            if let Some(open_file) = failed_file {
+                if !same_cached_file_meta(open_file, dng_path, &path_meta) {
+                    return false;
+                }
+            }
+            let _ = std::fs::remove_file(dng_path);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !confirmed_invalid {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
     if confirmed_invalid {
         if let (Some(dir), Some(name)) = (
             dng_path.parent(),
@@ -3143,6 +3259,13 @@ pub fn invalidate_cached_stub_preview(dng_path: &Path, confirmed_invalid: bool) 
             }
         }
     }
+    true
+}
+
+/// Unconditional path-based wrapper around
+/// [`invalidate_cached_stub_preview_version`] (`failed_file = None`).
+pub fn invalidate_cached_stub_preview(dng_path: &Path, confirmed_invalid: bool) {
+    let _ = invalidate_cached_stub_preview_version(dng_path, None, confirmed_invalid);
 }
 
 /// How often a cancellable fetch looks at its [`CancelFlag`] while it waits
@@ -3288,12 +3411,10 @@ async fn fetch_stub_preview_admitted(
         write_size_hint(&preview_size_hint_path(previews_dir, content_id), len);
         return Ok(PreviewAttempt::OverBudget);
     }
-    write_atomic(&dest, &bytes)?;
+    install_cached_stub_preview(previews_dir, content_id, &bytes)?;
     if let Some(rem) = remaining {
         *rem -= len;
     }
-    let _ = std::fs::remove_file(&marker);
-    let _ = std::fs::remove_file(preview_size_hint_path(previews_dir, content_id));
     Ok(PreviewAttempt::Done(PreviewFetch::Fetched))
 }
 

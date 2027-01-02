@@ -102,13 +102,31 @@ static OPEN_IMAGE_PTR: AtomicUsize = AtomicUsize::new(0);
 const STRAGGLER_POLL: Duration = Duration::from_millis(50);
 const STRAGGLER_WAIT_MAX: Duration = Duration::from_secs(30);
 
+/// Session IDs sent by the webview are encoded as
+/// `webview_epoch * SESSION_EPOCH_STRIDE + local_seq`. Each webview boot/reload
+/// negotiates a fresh `webview_epoch` via [`next_editor_session_epoch`], which
+/// raises `closed_through` and `active` to `epoch * SESSION_EPOCH_STRIDE` so
+/// stray requests from a pre-reload webview are rejected while the reloaded
+/// webview's fresh `local_seq = 1..` IDs are admitted immediately.
+pub const SESSION_EPOCH_STRIDE: u64 = 1 << 20;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct EditorSessionGate {
+    epoch: u64,
     active: u64,
     closed_through: u64,
 }
 
 impl EditorSessionGate {
+    fn next_epoch(&mut self) -> u64 {
+        let min_next = (self.active.max(self.closed_through) / SESSION_EPOCH_STRIDE) + 1;
+        self.epoch = self.epoch.saturating_add(1).max(min_next);
+        let floor = self.epoch.saturating_mul(SESSION_EPOCH_STRIDE);
+        self.closed_through = self.closed_through.max(floor);
+        self.active = self.active.max(floor);
+        self.epoch
+    }
+
     fn try_enter(&mut self, session_id: Option<u64>) -> bool {
         if let Some(sid) = session_id {
             if sid <= self.closed_through || sid < self.active {
@@ -152,9 +170,24 @@ impl EditorSessionGate {
 /// 3. an older `load_image` invocation cannot reset what a newer one already
 ///    published.
 static EDITOR_SESSION_GATE: Mutex<EditorSessionGate> = Mutex::new(EditorSessionGate {
+    epoch: 0,
     active: 0,
     closed_through: 0,
 });
+
+/// Allocates a fresh webview session epoch when the frontend boots or reloads,
+/// closing every session ID below `epoch * SESSION_EPOCH_STRIDE` and bumping
+/// `load_image_generation` + `image_load_epoch` so in-flight work from the
+/// previous webview instance cannot publish into the new one.
+pub fn next_editor_session_epoch(state: &AppState) -> u64 {
+    let mut gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let epoch = gate.next_epoch();
+    state.load_image_generation.fetch_add(1, Ordering::SeqCst);
+    state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
+    epoch
+}
 
 #[derive(Clone, Copy, Debug)]
 struct SystemMemoryFacts {
@@ -1480,5 +1513,28 @@ mod tests {
         assert!(!post_teardown_sweep_needed(5, 6, false));
         // An image is published: the editor is live.
         assert!(!post_teardown_sweep_needed(5, 5, true));
+    }
+
+    #[test]
+    fn webview_epoch_advances_floor_and_rejects_pre_reload_sessions() {
+        let mut gate = EditorSessionGate::default();
+        let ep1 = gate.next_epoch();
+        assert_eq!(ep1, 1);
+        let s1 = ep1 * SESSION_EPOCH_STRIDE + 42;
+        assert!(gate.try_enter(Some(s1)));
+        assert!(gate.can_publish(Some(s1)));
+
+        // Simulate webview reload: local JS counter restarts at 1 under `ep2`.
+        let ep2 = gate.next_epoch();
+        assert_eq!(ep2, 2);
+        assert!(
+            !gate.can_publish(Some(s1)) && !gate.try_enter(Some(s1 + 1)),
+            "requests from the pre-reload webview epoch must be rejected"
+        );
+        let reloaded_first = ep2 * SESSION_EPOCH_STRIDE + 1;
+        assert!(
+            gate.try_enter(Some(reloaded_first)) && gate.can_publish(Some(reloaded_first)),
+            "first session after reload must be admitted immediately"
+        );
     }
 }
