@@ -162,10 +162,7 @@ pub fn run() {
     {
         if !is_headless {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-                log::info!(
-                    "New instance launched with args: {:?}. Focusing main window.",
-                    argv
-                );
+                log::info!("New instance launched. Focusing main window.");
                 if let Some(window) = app.get_webview_window("main") {
                     if let Err(e) = window.unminimize() {
                         log::error!("Failed to unminimize window: {}", e);
@@ -692,7 +689,7 @@ pub fn run() {
             uncropped_source_cache: Mutex::new(HashMap::new()),
             thumbnail_source_cache: Mutex::new(HashMap::new()),
             load_image_generation: Arc::new(AtomicUsize::new(0)),
-            image_load_epoch: AtomicUsize::new(0),
+            image_load_epoch: Arc::new(AtomicUsize::new(0)),
             full_warped_cache: Mutex::new(None),
             full_warped_build_lock: Mutex::new(()),
             lazy_mask_source_cache: Mutex::new(None),

@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
 import { adjustmentsFromMetadata, fetchImageDefaults } from '../utils/developDefaults';
-import { clearSessionCaches, editorSessionFor, loadImage } from '../utils/backendPayload';
+import { clearSessionCaches, editorSessionFor, isEditorSessionOpen, loadImage } from '../utils/backendPayload';
 import { toast } from 'react-toastify';
 import { useEditorStore } from '../store/useEditorStore';
 import { useLibraryStore } from '../store/useLibraryStore';
@@ -52,34 +52,42 @@ export function useImageLoader(cachedEditStateRef: React.RefObject<any>) {
 
   useEffect(() => {
     if (selectedImage && !selectedImage.isReady && selectedImage.path) {
+      const targetPath = selectedImage.path;
+      const sessionId = editorSessionFor(targetPath);
       let isEffectActive = true;
+      const isStillCurrent = () =>
+        isEffectActive &&
+        isEditorSessionOpen(sessionId, targetPath) &&
+        useEditorStore.getState().selectedImage?.path === targetPath;
 
       const loadMetadataEarly = async () => {
         try {
           await clearSessionCaches().catch((e) => console.warn('Cache clear failed:', e));
+          if (!isStillCurrent()) return;
 
-          const metadata: any = await invoke(Invokes.LoadMetadata, { path: selectedImage.path });
-          if (!isEffectActive) return;
+          const metadata: any = await invoke(Invokes.LoadMetadata, { path: targetPath });
+          if (!isStillCurrent()) return;
 
           const initialAdjusts = adjustmentsFromMetadata(metadata.adjustments);
 
           setEditor({ adjustments: initialAdjusts });
-          resetHistory(initialAdjusts, selectedImage.path);
+          resetHistory(initialAdjusts, targetPath);
         } catch (err) {
           console.error('Failed to load metadata early:', err);
         }
       };
 
       const loadFullImageData = async () => {
+        if (!isStillCurrent()) return;
         try {
-          const loadImageResult: any = await loadImage(selectedImage.path, editorSessionFor(selectedImage.path));
-          if (!isEffectActive) return;
+          const loadImageResult: any = await loadImage(targetPath, sessionId);
+          if (!isStillCurrent()) return;
 
           const { width, height } = loadImageResult;
           setEditor({ originalSize: { width, height } });
 
           setEditor((state) => {
-            if (state.selectedImage && state.selectedImage.path === selectedImage.path) {
+            if (state.selectedImage && state.selectedImage.path === targetPath) {
               return {
                 selectedImage: {
                   ...state.selectedImage,
@@ -97,13 +105,13 @@ export function useImageLoader(cachedEditStateRef: React.RefObject<any>) {
           });
           notifyEmbeddedPreview(loadImageResult);
         } catch (err) {
-          if (isEffectActive) {
+          if (isStillCurrent()) {
             console.error('Failed to load image:', err);
             reportImageLoadFailure(err);
             setEditor({ selectedImage: null });
           }
         } finally {
-          if (isEffectActive) {
+          if (isEffectActive && useEditorStore.getState().selectedImage?.path === targetPath) {
             setLibrary({ isViewLoading: false });
           }
         }
@@ -111,7 +119,7 @@ export function useImageLoader(cachedEditStateRef: React.RefObject<any>) {
 
       const loadAll = async () => {
         await loadMetadataEarly();
-        if (isEffectActive) {
+        if (isStillCurrent()) {
           await loadFullImageData();
         }
       };

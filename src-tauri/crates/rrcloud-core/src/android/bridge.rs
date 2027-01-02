@@ -49,9 +49,9 @@ mod imp {
     use crate::semhash::ContentId;
     use crate::state::{StateError, SyncDb};
     use crate::transfer::{
-        probe_backend, pump_downloads, pump_stub_thumbs_budgeted, pump_uploads,
-        repair_stub_state_drift, stored_backend_profile, stub_pending_originals_bounded,
-        CancelFlag, TransferConfig,
+        enforce_preview_store_budget, probe_backend, pump_downloads, pump_stub_thumbs_budgeted,
+        pump_uploads, repair_stub_state_drift, stored_backend_profile,
+        stub_pending_originals_bounded, CancelFlag, TransferConfig,
     };
     use crate::worker::mint_worker_device_id;
 
@@ -628,6 +628,24 @@ mod imp {
                 log::warn!("stub thumbs: {e}");
                 first_error.get_or_insert(format!("stub thumb pass failed: {e}"));
             }
+        }
+
+        if stopped() {
+            return first_error.map_or(Ok(()), Err);
+        }
+
+        // Enforce `preview_budget_gb` across the shared durable store so a
+        // budget reduction or a pinned download while the UI is closed does not
+        // leave unpinned medium thumbs / previews over budget until app launch.
+        let no_extra = std::collections::HashSet::new();
+        if let Err(e) = enforce_preview_store_budget(
+            db,
+            &previews_dir,
+            &thumbs_dir,
+            preview_budget_bytes,
+            &no_extra,
+        ) {
+            log::warn!("preview store eviction: {e}");
         }
 
         if stopped() {

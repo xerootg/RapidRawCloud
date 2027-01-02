@@ -7,15 +7,63 @@
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use image::{DynamicImage, GenericImageView};
 
 use crate::app::settings::AppSettings;
 use crate::app::state::AppState;
-use crate::decode::image_loader::{LoadImageResult, load_base_image_from_bytes};
+use crate::decode::image_loader::LoadImageResult;
 use crate::library::file_ops::read_file_mapped;
 use crate::metadata::sidecar::ImageMetadata;
+
+fn proxy_max_long_edge() -> u32 {
+    #[cfg(feature = "sync")]
+    {
+        rrcloud_core::proxy::PROXY_LONG_EDGE
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        2560
+    }
+}
+
+/// Strict smart-preview DNG decoder: develops `bytes` exclusively through
+/// `rawler` (`develop_raw_image`), skipping Apple RAW 9, sidecar EXIF writes
+/// next to the cache file, and `load_base_image_from_bytes`'s embedded-JPEG
+/// preview fallback (which could otherwise decode an unbounded embedded image
+/// if LinearRaw strip decoding failed and report it as a normal proxy).
+fn decode_proxy_dng_strict(
+    bytes: &[u8],
+    settings: &AppSettings,
+    cancel_token: Option<(Arc<AtomicUsize>, usize)>,
+) -> Result<DynamicImage, String> {
+    let highlight_compression = settings.raw_highlight_compression.unwrap_or(2.5);
+    let remove_hot_pixels = settings.remove_hot_pixels.unwrap_or(true);
+    let developed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::decode::raw_processing::develop_raw_image(
+            bytes,
+            false,
+            highlight_compression,
+            0.0,
+            remove_hot_pixels,
+            cancel_token,
+        )
+    }));
+    let (image, _capture) = match developed {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => return Err("Panic while decoding smart preview".to_string()),
+    };
+    let (w, h) = image.dimensions();
+    let max_edge = proxy_max_long_edge();
+    if w == 0 || h == 0 || w.max(h) > max_edge {
+        return Err(format!(
+            "Decoded smart preview dimensions {w}x{h} exceed {max_edge}px limit"
+        ));
+    }
+    Ok(image)
+}
 
 /// `rrcloud_core::proxy::proxy_scale` (§4.4: `proxy_long_edge /
 /// orig_long_edge`, `1.0` for a zero original), reached through the engine
@@ -106,9 +154,11 @@ pub async fn load_image_from_proxy(
 
     let dng_path = handle.dng_path.clone();
     let dng_path_str = dng_path.to_string_lossy().to_string();
+    let read_lease = handle.clone();
 
     let decoded = tokio::task::spawn_blocking(
         move || -> Result<(DynamicImage, f32, HashMap<String, String>, crate::decode::as_shot::AsShot), String> {
+            let _keep_lease_until_read = read_lease;
             if generation_tracker.load(Ordering::SeqCst) != my_generation {
                 return Err("Load cancelled".to_string());
             }
@@ -118,20 +168,14 @@ pub async fn load_image_from_proxy(
                     format!("Failed to read smart preview {}: {}", dng_path.display(), e)
                 })?,
             };
+            drop(_keep_lease_until_read);
             if generation_tracker.load(Ordering::SeqCst) != my_generation {
                 return Err("Load cancelled".to_string());
             }
             #[cfg(feature = "sync")]
             rrcloud_core::proxy::validate_proxy_dng(&bytes)
                 .map_err(|e| format!("Invalid smart preview {}: {e}", dng_path.display()))?;
-            let img = load_base_image_from_bytes(
-                &bytes,
-                &dng_path_str,
-                false,
-                &decode_settings,
-                cancel_token.clone(),
-            )
-            .map_err(|e| e.to_string())?;
+            let img = decode_proxy_dng_strict(&bytes, &decode_settings, cancel_token.clone())?;
             // §4.4: proxy_scale = proxy_long_edge / orig_long_edge, with the
             // proxy long edge read off the decoded base. Both share the
             // §4.2-step-3 develop provenance, so this cannot misplace masks.
@@ -198,7 +242,8 @@ pub async fn load_image_from_proxy(
 
 #[cfg(test)]
 mod tests {
-    use super::{decoded_proxy_scale, proxy_reported_dimensions};
+    use super::{decode_proxy_dng_strict, decoded_proxy_scale, proxy_reported_dimensions};
+    use crate::app::settings::AppSettings;
 
     /// The registered scale follows the decoded proxy, so a valid preview
     /// smaller than the nominal 2560px long edge still maps original-space
@@ -233,5 +278,28 @@ mod tests {
             proxy_reported_dimensions((6000, 4000), (1280, 853)),
             (6000, 4000)
         );
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn strict_proxy_decoder_decodes_valid_proxy_and_refuses_corrupt_strips_without_fallback() {
+        let valid = rrcloud_core::proxy::synthetic_proxy_dng_with_dims(
+            32,
+            24,
+            &rrcloud_core::as_shot::AsShotExposure {
+                scene_referred: true,
+                dng_baseline: None,
+                highlight_preservation: 0.5,
+            },
+        );
+        let decoded = decode_proxy_dng_strict(&valid, &AppSettings::default(), None)
+            .expect("valid synthetic proxy decodes cleanly");
+        assert_eq!((decoded.width(), decoded.height()), (32, 24));
+
+        // Truncate the strip payload so rawler fails after header parsing; the
+        // strict decoder must fail cleanly rather than falling back to any
+        // embedded JPEG preview.
+        let truncated = &valid[..valid.len() / 2];
+        assert!(decode_proxy_dng_strict(truncated, &AppSettings::default(), None).is_err());
     }
 }

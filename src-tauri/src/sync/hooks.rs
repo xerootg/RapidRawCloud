@@ -235,10 +235,12 @@ pub fn is_empty_placeholder(path: &Path) -> bool {
 /// A locally present smart preview for a sync stub (ARCHITECTURE.md §4.4).
 /// Carries the proxy DNG path and the **original** (journal) dimensions the
 /// proxy-mode load must report, plus the proxy's own long edge so the loader
-/// can compute `proxy_scale`. Always compiled so the loader branch is
-/// unconditional; `proxy_handle` returns `None` when sync is off or no proxy
-/// is present, leaving the upstream hydrate/decode path untouched.
-#[derive(Clone, Debug, PartialEq)]
+/// can compute `proxy_scale`, and an optional RAII read lease keeping preview
+/// store eviction from unlinking `dng_path` before the decoder reads it.
+/// Always compiled so the loader branch is unconditional; `proxy_handle`
+/// returns `None` when sync is off or no proxy is present, leaving the
+/// upstream hydrate/decode path untouched.
+#[derive(Clone, Debug)]
 pub struct ProxyHandle {
     /// Path to the local `.pxy.dng` smart preview.
     pub dng_path: PathBuf,
@@ -248,6 +250,18 @@ pub struct ProxyHandle {
     pub orig_height: u32,
     /// The proxy DNG's long edge (`<= 2560`), for `proxy_scale`.
     pub proxy_long_edge: u32,
+    /// Optional RAII read lease protecting `dng_path` against concurrent
+    /// preview-store eviction while the editor opens and reads the file.
+    pub(crate) _read_lease: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl PartialEq for ProxyHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.dng_path == other.dng_path
+            && self.orig_width == other.orig_width
+            && self.orig_height == other.orig_height
+            && self.proxy_long_edge == other.proxy_long_edge
+    }
 }
 
 /// Returns a [`ProxyHandle`] when `path` is a sync stub whose smart preview
@@ -345,35 +359,42 @@ impl EditorLoadToken {
     }
 }
 
-/// Admits a new `load_image` call, resets the editor for it, and returns its
-/// generation token. Stale or already-closed editor session IDs are rejected
-/// before anything shared is touched. With `sync` on, admission and reset are
-/// one step under the editor session lock (`low_memory::begin_editor_load`),
-/// so an older invocation that was admitted first can never reset the image a
-/// newer one has already published.
-pub fn begin_editor_load(
-    state: &crate::app::state::AppState,
+/// Admits a new `load_image` call, resets the editor and preloader for it, and
+/// returns its `(generation, preload_guard)` pair. Stale or already-closed
+/// editor session IDs are rejected before anything shared (including
+/// `image_preloader`) is touched. With `sync` on, admission, editor reset, and
+/// `image_preloader.begin_load` run together under the editor session lock
+/// (`low_memory::begin_editor_load`), so an older invocation cannot clobber a
+/// newer session's image, caches, or preloader tracking.
+pub fn begin_editor_load<'a>(
+    state: &'a crate::app::state::AppState,
+    source_path_str: &str,
     session_id: Option<u64>,
-) -> Result<usize, String> {
+) -> Result<(usize, crate::decode::image_preload::LoadGuard<'a>), String> {
     #[cfg(feature = "sync")]
     {
-        crate::sync::low_memory::begin_editor_load(state, session_id)
+        crate::sync::low_memory::begin_editor_load(state, source_path_str, session_id)
     }
     #[cfg(not(feature = "sync"))]
     {
         let _ = session_id;
-        Ok(reset_editor_for_load(state))
+        Ok(reset_editor_for_load(state, source_path_str))
     }
 }
 
 /// Upstream's opening of `load_image`, moved here verbatim so the `sync` build
-/// can run it under the editor session lock: bump `load_image_generation`
-/// (cancels every older load) and `image_load_epoch` (cancels every in-flight
-/// video frame install), then drop the previous image, the per-source render
-/// caches and the patch cache. Returns the new generation. If upstream adds a
-/// reset step to `load_image`, it belongs in here.
-pub(crate) fn reset_editor_for_load(state: &crate::app::state::AppState) -> usize {
+/// can run it under the editor session lock: claim the preloader's active load
+/// guard for `source_path_str`, bump `load_image_generation` (cancels every
+/// older load) and `image_load_epoch` (cancels every in-flight video frame
+/// install), then drop the previous image, the per-source render caches and
+/// the patch cache. Returns `(new_generation, preload_guard)`. If upstream adds
+/// a reset step to `load_image`, it belongs in here.
+pub(crate) fn reset_editor_for_load<'a>(
+    state: &'a crate::app::state::AppState,
+    source_path_str: &str,
+) -> (usize, crate::decode::image_preload::LoadGuard<'a>) {
     use std::sync::atomic::Ordering;
+    let preload_guard = state.image_preloader.begin_load(source_path_str);
     let generation = state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1;
     state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
     *state
@@ -386,7 +407,43 @@ pub(crate) fn reset_editor_for_load(state: &crate::app::state::AppState) -> usiz
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    generation
+    (generation, preload_guard)
+}
+
+/// Scopes synchronous still decodes performed during `video_install_frame`'s
+/// blocking `render_still` pass to `load_epoch` (`AppState::image_load_epoch`),
+/// so closing the video project or switching sessions cancels any nested
+/// `get_or_decode_pristine(..., None)` call and prevents it from refilling
+/// `decoded_image_cache` after Low-RAM teardown.
+#[cfg(feature = "sync")]
+pub fn video_frame_decode_scope(
+    app: &tauri::AppHandle,
+    load_epoch: usize,
+) -> crate::sync::low_memory::VideoFrameDecodeScope {
+    crate::sync::low_memory::video_frame_decode_scope(app, load_epoch)
+}
+
+#[cfg(not(feature = "sync"))]
+pub fn video_frame_decode_scope(app: &tauri::AppHandle, load_epoch: usize) {
+    let _ = (app, load_epoch);
+}
+
+/// Resolves the effective decode cancellation token for `get_or_decode_pristine`:
+/// keeps an explicit caller `cancel_token` (`load_image`), or falls back to an
+/// active [`video_frame_decode_scope`] epoch token when `sync` is on.
+pub fn effective_decode_cancel_token(
+    state: &crate::app::state::AppState,
+    cancel_token: Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)>,
+) -> Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::effective_decode_cancel_token(state, cancel_token)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = state;
+        cancel_token
+    }
 }
 
 /// Admits a `video_seek` / `video_install_frame` call for the editor session
@@ -552,6 +609,7 @@ pub fn cache_pristine(
     image: image::DynamicImage,
     exif: std::collections::HashMap<String, String>,
     cancel_token: &Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)>,
+    is_editor_load: bool,
 ) -> (
     std::sync::Arc<image::DynamicImage>,
     std::collections::HashMap<String, String>,
@@ -565,11 +623,12 @@ pub fn cache_pristine(
             image,
             exif,
             cancel_token,
+            is_editor_load,
         )
     }
     #[cfg(not(feature = "sync"))]
     {
-        let _ = cancel_token;
+        let _ = (cancel_token, is_editor_load);
         crate::decode::image_loader::cache_pristine(state, path_str, fingerprint, image, exif)
     }
 }
@@ -1077,6 +1136,11 @@ pub fn original_dims_for((width, height): (u32, u32), proxy_scale: f32) -> (u32,
 /// develop (measured ~52 bytes per pixel transient on Mali) is what
 /// Android's low-memory killer reaps the foreground app for. When sync is
 /// off this is upstream's behaviour: always `true`.
+#[cfg(feature = "sync")]
+pub(crate) fn imp_probe_header_pixels(path: &Path) -> Option<u64> {
+    imp::probe_header_pixel_count(path)
+}
+
 pub fn preload_fits(path: &Path) -> bool {
     #[cfg(feature = "sync")]
     {
@@ -1128,6 +1192,12 @@ mod imp {
         }
         let (width, height) = image::image_dimensions(path).ok()?;
         Some(width as u64 * height as u64)
+    }
+
+    pub(crate) fn probe_header_pixel_count(path: &Path) -> Option<u64> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| header_pixel_count(path)))
+            .ok()
+            .flatten()
     }
 
     pub fn preload_fits(path: &Path) -> bool {

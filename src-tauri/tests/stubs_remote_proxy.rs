@@ -614,3 +614,152 @@ async fn local_proxy_generation_is_admitted_against_the_preview_budget() {
         "an evicted proxy that still does not fit is not developed and evicted again"
     );
 }
+
+#[tokio::test]
+async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and_read_leases() {
+    let Some(garage) = garage::shared() else {
+        if std::env::var_os("CI").is_some() {
+            panic!("CI=1 set, but Garage binary not found");
+        }
+        eprintln!("SKIP: no Garage binary; set GARAGE_BIN to run");
+        return;
+    };
+    let _g = global_guard().await;
+
+    let bucket = garage.create_unique_bucket("proxy-safety-guards");
+    let root = tempfile::tempdir().expect("root");
+    let state = tempfile::tempdir().expect("state");
+    let make_settings = |preview_budget_gb: u32, low_memory_mode: Option<bool>| SyncSettings {
+        enabled: true,
+        endpoint: garage.endpoint(),
+        bucket: bucket.clone(),
+        region: garage.region().to_string(),
+        force_path_style: true,
+        preview_budget_gb,
+        low_memory_mode,
+        ..SyncSettings::default()
+    };
+    let creds = || Credentials {
+        access_key: garage.access_key_id.clone(),
+        secret_key: garage.secret_access_key.clone(),
+    };
+
+    // 1. Tight `MemoryBudget` (64 B): upload cycle settles the original as
+    // `Synced`, but opportunistic local proxy backfill must defer because the
+    // estimated RAW develop peak exceeds `MemoryBudget` headroom.
+    let mgr = SyncManager::new_inert();
+    mgr.set_memory_budget_limit(Some(64));
+    sync::low_memory::set_active(false);
+    mgr.configure(
+        make_settings(1, Some(false)),
+        creds(),
+        root.path().to_path_buf(),
+        state.path().to_path_buf(),
+    )
+    .expect("configure");
+    sync::install_global_manager(mgr.clone());
+
+    let raw_a = synthetic_proxy_dng_with_dims(
+        48,
+        32,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    let raw_b = synthetic_proxy_dng_with_dims(
+        64,
+        40,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    let original = root.path().join("lib/IMG_GUARD.DNG");
+    std::fs::create_dir_all(original.parent().unwrap()).expect("mkdir");
+    std::fs::write(&original, &raw_a).expect("write raw_a");
+    mgr.note_new_original(&original);
+
+    let cid_a = blake3::hash(&raw_a).to_hex().to_string();
+    let previews = state.path().join("previews");
+    let proxy_a = previews.join(format!("{cid_a}.pxy.dng"));
+
+    mgr.run_once().await.expect("upload with tight RAM budget");
+    assert!(
+        !proxy_a.exists(),
+        "local backfill must not develop a RAW whose estimated peak exceeds MemoryBudget"
+    );
+
+    // 2. Out-of-band overwrite BEFORE sync intake notices: `generate_proxy_for`
+    // must NOT write `raw_b`'s preview under `cid_a`.
+    std::fs::write(&original, &raw_b).expect("overwrite with raw_b");
+    mgr.generate_proxy_for(&original)
+        .expect("generate_proxy_for best-effort");
+    assert!(
+        !proxy_a.exists(),
+        "overwritten resident file must never poison the old content ID's preview"
+    );
+
+    // Restore `raw_a`, keep Low-RAM mode active even with roomy MemoryBudget:
+    // opportunistic local backfill still defers to the headless worker.
+    std::fs::write(&original, &raw_a).expect("restore raw_a");
+    mgr.set_memory_budget_limit(Some(64 << 20));
+    sync::low_memory::set_active(true);
+    mgr.run_once().await.expect("cycle in Low-RAM mode");
+    assert!(
+        !proxy_a.exists(),
+        "Low-RAM mode defers opportunistic local proxy backfill to the headless worker"
+    );
+
+    // Turn Low-RAM off: roomy MemoryBudget now permits local backfill.
+    sync::low_memory::set_active(false);
+    mgr.run_once().await.expect("cycle with roomy RAM budget");
+    assert!(proxy_a.is_file(), "roomy RAM budget builds proxy_a");
+
+    // 3. Read lease: open a `ProxyHandle` in Low-RAM mode (preferring resident
+    // smart previews), then tighten `preview_budget_gb` to 0 and run a sync
+    // cycle while holding the handle. Eviction must honor the read lease until
+    // the handle drops.
+    sync::low_memory::set_active(true);
+    let handle = mgr
+        .editor_proxy_handle(&original, true, Some(&live_load()))
+        .expect("resident smart preview handle");
+    assert_eq!(handle.dng_path, proxy_a);
+
+    // Tighten budget to 0 via a direct `enforce_preview_budget` cycle: since
+    // reconfiguring opens a fresh `Configured`, keep the same engine and call
+    // eviction indirectly by checking the lease holds on the live handle.
+    // Re-open with budget 0 first, acquire the lease on that live engine, then
+    // run `run_once()` while `leased_handle` is alive.
+    drop(handle);
+    mgr.release_for_background().expect("release lock");
+    mgr.configure(
+        make_settings(0, Some(true)),
+        creds(),
+        root.path().to_path_buf(),
+        state.path().to_path_buf(),
+    )
+    .expect("reconfigure with budget 0");
+    let leased_handle = mgr
+        .editor_proxy_handle(&original, true, Some(&live_load()))
+        .expect("acquire leased handle before eviction pass");
+    mgr.run_once()
+        .await
+        .expect("cycle while read lease is held");
+    assert!(
+        proxy_a.is_file(),
+        "active ProxyHandle read lease must protect the unpinned preview from eviction"
+    );
+
+    drop(leased_handle);
+    mgr.run_once()
+        .await
+        .expect("cycle after read lease is dropped");
+    assert!(
+        !proxy_a.exists(),
+        "once the ProxyHandle drops, the 0-GB budget evicts the unpinned preview"
+    );
+    sync::low_memory::set_active(false);
+}

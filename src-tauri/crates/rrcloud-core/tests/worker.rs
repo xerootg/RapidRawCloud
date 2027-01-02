@@ -1820,13 +1820,19 @@ async fn preview_dimension_reconciliation_is_admitted_against_the_derivation_bud
         .map(|(rk, b)| (rk, b.as_slice()))
         .collect();
     journal_measured_originals(&client, &bucket, &pairs).await;
-    // The previews an older worker build left behind.
+    // The valid previews an older worker build left behind.
+    let existing_proxy =
+        rrcloud_core::proxy::synthetic_proxy_dng(&rrcloud_core::as_shot::AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        });
     for body in &bodies {
         put_raw(
             &client,
             &bucket,
             &preview_key(&ContentId::from_bytes(body)),
-            b"an existing preview object",
+            &existing_proxy,
         )
         .await;
     }

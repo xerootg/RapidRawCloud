@@ -490,11 +490,11 @@ fn apply_webkit_cache_model(app: &tauri::AppHandle, low_memory: bool) {
 /// happen in admission order, and a publication
 /// ([`publish_loaded_image`], [`install_video_frame`]) can only follow the
 /// newest one.
-fn admit_load(
+fn admit_load<T>(
     gate: &Mutex<EditorSessionGate>,
     session_id: Option<u64>,
-    reset: impl FnOnce() -> usize,
-) -> Result<usize, String> {
+    reset: impl FnOnce() -> T,
+) -> Result<T, String> {
     let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
     if !gate.try_enter(session_id) {
         return Err("Load cancelled".to_string());
@@ -502,19 +502,73 @@ fn admit_load(
     Ok(reset())
 }
 
-/// Admits a new `load_image` invocation under `EDITOR_SESSION_GATE`, resets
-/// the editor for it (generation and epoch bump, previous image, render and
-/// patch caches: `sync::hooks::reset_editor_for_load`) under that same lock,
-/// and returns its generation token. Rejects immediately, before touching
-/// anything, if `session_id` was already superseded or closed by
-/// [`release_editor_memory`].
-pub fn begin_editor_load(state: &AppState, session_id: Option<u64>) -> Result<usize, String> {
+/// Admits a new `load_image` invocation under `EDITOR_SESSION_GATE`, claims the
+/// `image_preloader` active load guard and resets the editor for it (generation
+/// and epoch bump, previous image, render and patch caches:
+/// `sync::hooks::reset_editor_for_load`) under that same lock, and returns its
+/// `(generation, preload_guard)` pair. Rejects immediately, before touching
+/// `image_preloader` or any editor buffer, if `session_id` was already
+/// superseded or closed by [`release_editor_memory`].
+pub fn begin_editor_load<'a>(
+    state: &'a AppState,
+    source_path_str: &str,
+    session_id: Option<u64>,
+) -> Result<(usize, crate::decode::image_preload::LoadGuard<'a>), String> {
     admit_load(&EDITOR_SESSION_GATE, session_id, || {
         // The reset drops the previous `original_image`, so no cache entry is
         // shared with the editor until this load caches one.
         OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
-        crate::sync::hooks::reset_editor_for_load(state)
+        crate::sync::hooks::reset_editor_for_load(state, source_path_str)
     })
+}
+
+std::thread_local! {
+    static VIDEO_INSTALL_DECODE_TOKEN: std::cell::RefCell<Option<(Arc<AtomicUsize>, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII thread-local scope binding nested `get_or_decode_pristine(..., None)`
+/// still decodes during `video_install_frame`'s synchronous `render_still` pass
+/// to `AppState::image_load_epoch == load_epoch`.
+pub struct VideoFrameDecodeScope {
+    prev: Option<(Arc<AtomicUsize>, usize)>,
+}
+
+impl Drop for VideoFrameDecodeScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        VIDEO_INSTALL_DECODE_TOKEN.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+pub fn video_frame_decode_scope(
+    app: &tauri::AppHandle,
+    load_epoch: usize,
+) -> VideoFrameDecodeScope {
+    let token = app
+        .try_state::<AppState>()
+        .map(|state| (Arc::clone(&state.image_load_epoch), load_epoch));
+    let prev = VIDEO_INSTALL_DECODE_TOKEN.with(|slot| slot.borrow_mut().replace_or(token));
+    VideoFrameDecodeScope { prev }
+}
+
+trait ReplaceOr<T> {
+    fn replace_or(&mut self, next: Option<T>) -> Option<T>;
+}
+
+impl<T> ReplaceOr<T> for Option<T> {
+    fn replace_or(&mut self, next: Option<T>) -> Option<T> {
+        std::mem::replace(self, next)
+    }
+}
+
+pub fn effective_decode_cancel_token(
+    _state: &AppState,
+    cancel_token: Option<(Arc<AtomicUsize>, usize)>,
+) -> Option<(Arc<AtomicUsize>, usize)> {
+    cancel_token.or_else(|| VIDEO_INSTALL_DECODE_TOKEN.with(|slot| slot.borrow().clone()))
 }
 
 /// Enters `session_id` on `gate` for a video frame command, or returns an
@@ -646,19 +700,21 @@ fn token_cancelled(cancel_token: &Option<(Arc<AtomicUsize>, usize)>) -> bool {
 }
 
 /// Inserts a finished decode into `cache` unless `strict` (Low-RAM mode) is
-/// set and `cancel_token` was invalidated. The generation is read **while
-/// holding the cache lock**: [`clear_editor_buffers_locked`] bumps the
-/// generation before it takes this lock to clear the cache, so an insert that
-/// still saw the old generation is always followed by that clear, and an
-/// insert that lost the race sees the new generation and is skipped. A live
-/// editor load (`strict` with a token) also records its frame in
-/// [`OPEN_IMAGE_PTR`] first, so the strict trim inside `insert` keeps the
-/// entry the editor is about to publish even when it is over the byte cap.
-/// Returns whether the entry was inserted.
+/// set and `cancel_token` was invalidated. The token is checked **while
+/// holding the cache lock**: [`clear_editor_buffers_locked`] bumps both
+/// `load_image_generation` and `image_load_epoch` before it takes this lock to
+/// clear the cache, so an insert that still saw the old counter is always
+/// followed by that clear, and an insert that lost the race sees the new
+/// counter and is skipped. Only a live direct editor load (`is_editor_load`)
+/// records its frame in [`OPEN_IMAGE_PTR`] first (ambient video-still tokens
+/// cancel caching on epoch change without claiming `OPEN_IMAGE_PTR`). Returns
+/// whether the entry was inserted.
+#[allow(clippy::too_many_arguments)]
 fn insert_decoded_unless_cancelled(
     cache: &Mutex<DecodedImageCache>,
     strict: bool,
     cancel_token: &Option<(Arc<AtomicUsize>, usize)>,
+    is_editor_load: bool,
     path: String,
     fingerprint: DecodeFingerprint,
     image: Arc<DynamicImage>,
@@ -669,7 +725,7 @@ fn insert_decoded_unless_cancelled(
         if token_cancelled(cancel_token) {
             return false;
         }
-        if cancel_token.is_some() {
+        if is_editor_load && cancel_token.is_some() {
             OPEN_IMAGE_PTR.store(Arc::as_ptr(&image) as usize, Ordering::SeqCst);
         }
     }
@@ -680,12 +736,11 @@ fn insert_decoded_unless_cancelled(
 /// Low-RAM replacement for upstream's `cache_pristine` at the end of
 /// `get_or_decode_pristine`. A decode that finishes on the blocking pool after
 /// [`release_editor_memory`] cleared `decoded_image_cache` (or after a newer
-/// load superseded it) must not put its buffer back: `load_image` sees the
-/// changed generation and returns before `publish_loaded_image`, so that
-/// function's cancellation cleanup never runs and the full decoded frame would
-/// stay resident in the Library. The decoded image is still returned to the
-/// caller, which drops it. With Low-RAM mode off the insert is unconditional,
-/// as upstream (a cancelled decode is still a useful cache entry there).
+/// load / video session superseded it) must not put its buffer back:
+/// `load_image` and `video_install_frame` abort when their counter changes, so
+/// the full decoded frame would otherwise stay resident in the Library. The
+/// decoded image is still returned to the caller, which drops it. With Low-RAM
+/// mode off the insert is unconditional, as upstream.
 pub fn cache_pristine(
     state: &AppState,
     path_str: String,
@@ -693,6 +748,7 @@ pub fn cache_pristine(
     image: DynamicImage,
     exif: HashMap<String, String>,
     cancel_token: &Option<(Arc<AtomicUsize>, usize)>,
+    is_editor_load: bool,
 ) -> (Arc<DynamicImage>, HashMap<String, String>) {
     let image = Arc::new(image);
     if let Some(fingerprint) = fingerprint {
@@ -700,6 +756,7 @@ pub fn cache_pristine(
             &state.decoded_image_cache,
             is_active(),
             cancel_token,
+            is_editor_load,
             path_str,
             fingerprint,
             Arc::clone(&image),
@@ -1243,6 +1300,7 @@ mod tests {
             &cache,
             true,
             &token,
+            true,
             "photo.raw".to_string(),
             fingerprint.clone(),
             image(),
@@ -1258,6 +1316,7 @@ mod tests {
             &cache,
             true,
             &token,
+            true,
             "photo.raw".to_string(),
             fingerprint.clone(),
             image(),
@@ -1274,6 +1333,7 @@ mod tests {
             &cache,
             true,
             &newer,
+            true,
             "newer.raw".to_string(),
             fingerprint.clone(),
             image(),
@@ -1283,6 +1343,7 @@ mod tests {
             &cache,
             true,
             &token,
+            true,
             "photo.raw".to_string(),
             fingerprint.clone(),
             image(),
@@ -1291,11 +1352,53 @@ mod tests {
         assert!(cache.lock().unwrap().contains("newer.raw", &fingerprint));
         assert!(!cached(&cache));
 
+        // Ambient video-install epoch token: skipped once `image_load_epoch`
+        // advances (project closed or superseded), and never overwrites
+        // `OPEN_IMAGE_PTR` when live.
+        OPEN_IMAGE_PTR.store(0xBEEF, Ordering::SeqCst);
+        let epoch = Arc::new(AtomicUsize::new(12));
+        let video_tok = Some((Arc::clone(&epoch), 12));
+        assert!(insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &video_tok,
+            false,
+            "timeline-still.raw".to_string(),
+            fingerprint.clone(),
+            image(),
+            HashMap::new(),
+        ));
+        assert_eq!(
+            OPEN_IMAGE_PTR.load(Ordering::SeqCst),
+            0xBEEF,
+            "ambient video-still decode must not claim OPEN_IMAGE_PTR"
+        );
+        epoch.fetch_add(1, Ordering::SeqCst);
+        cache.lock().unwrap().clear();
+        assert!(!insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &video_tok,
+            false,
+            "timeline-still.raw".to_string(),
+            fingerprint.clone(),
+            image(),
+            HashMap::new(),
+        ));
+        assert!(
+            !cache
+                .lock()
+                .unwrap()
+                .contains("timeline-still.raw", &fingerprint)
+        );
+        OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
+
         // Normal mode keeps upstream's unconditional insert.
         assert!(insert_decoded_unless_cancelled(
             &cache,
             false,
             &token,
+            true,
             "photo.raw".to_string(),
             fingerprint.clone(),
             image(),

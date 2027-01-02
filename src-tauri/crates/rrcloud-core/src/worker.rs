@@ -1373,7 +1373,7 @@ async fn backfill_known_previews(
         .max_adopt_original_bytes
         .unwrap_or(MAX_ADOPT_ORIGINAL_BYTES);
 
-    let have = list_preview_content_ids(s3, bucket).await?;
+    let mut have = list_preview_content_ids(s3, bucket).await?;
 
     for (relkey, record) in db.iter_items()? {
         if record.deleted || record.kind != Kind::Original {
@@ -1407,6 +1407,8 @@ async fn backfill_known_previews(
             .clone()
             .unwrap_or_else(|| ContentId::from_blake3(&expected_blake3));
 
+        let mut budget_admitted = false;
+
         if have.contains(&content_id) {
             // If this worker already advertised `(w, h)` for `content_id` (or
             // polled a peer's dimension-bearing `Kind::Preview`), ensure the
@@ -1433,10 +1435,13 @@ async fn backfill_known_previews(
 
             // Upgrade reconciliation: `.rrcloud/v1/previews/<cid>.pxy.dng`
             // already exists in the bucket from an older worker build whose
-            // `Kind::Preview` entry carried `w: None, h: None`. Measure or
-            // reuse `(orig_w, orig_h)` and re-advertise one `Kind::Preview`
-            // entry carrying `(w, h)` without regenerating or re-uploading
-            // preview/thumb files.
+            // `Kind::Preview` entry carried `w: None, h: None`. Validate the
+            // existing preview object first; only when it is a valid
+            // `RapidRawCloud/pxy1` proxy within `PROXY_LONG_EDGE` do we
+            // measure/reuse `(orig_w, orig_h)` and re-advertise it. An
+            // unreadable-because-corrupt, oversized, or untagged object is NOT
+            // marked reconciled and instead falls straight through to budgeted
+            // regeneration from the verified original below.
             let content_key = DerivationKey::Content(content_id.clone());
             let source_key = DerivationKey::Source(relkey.clone());
             let subject = Some(expected_blake3.as_str().to_string());
@@ -1452,101 +1457,53 @@ async fn backfill_known_previews(
             }
 
             // Every reconciliation item does network work — at least the
-            // GET + hash of the existing preview, and the original's fetch
-            // when its dimensions are unknown — so it is admitted against
-            // the cycle's derivation budget BEFORE either. A worker upgraded
-            // over a bucket full of dimension-less previews then reconciles
-            // them in budgeted cycles that publish as they go and still
-            // reach hygiene and GC, instead of downloading and hashing every
-            // existing preview in one unbounded cycle.
+            // GET + validation of the existing preview, and the original's
+            // fetch when its dimensions are unknown or regeneration is needed —
+            // so it is admitted against the cycle's derivation budget BEFORE
+            // either.
             if !budget.admit(report) {
                 break;
             }
+            budget_admitted = true;
 
-            let (orig_w, orig_h) = match (record.w, record.h) {
-                (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
-                _ => {
-                    let key = library_key(&relkey);
-                    let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let row = transient_outcome(
-                                fault.as_ref(),
-                                subject.clone(),
-                                format!("fetch failed: {e}"),
-                                clock.now_server(),
-                            );
-                            db.put_derivation_outcome(&source_key, &row)?;
-                            continue;
-                        }
-                    };
-                    let fetched_blake3 = Blake3Hex::from_bytes(&bytes);
-                    if fetched_blake3 != expected_blake3 {
-                        let row = transient_outcome(
-                            fault.as_ref(),
-                            subject.clone(),
-                            "object blake3 does not match the journal-known head".into(),
-                            clock.now_server(),
-                        );
-                        db.put_derivation_outcome(&source_key, &row)?;
-                        continue;
-                    }
-                    match crate::proxy::measure_original_dimensions(&bytes) {
-                        Ok(dims) => dims,
-                        Err(e) => {
-                            db.put_derivation_outcome(
-                                &content_key,
-                                &DerivationOutcome {
-                                    epoch: PROXY_GENERATOR_EPOCH,
-                                    failure: DerivationFailure::Unsupported,
-                                    reason: e.to_string(),
-                                    attempts: verdict
-                                        .as_ref()
-                                        .map_or(1, |p| p.attempts.saturating_add(1)),
-                                    not_before: now_ts,
-                                    subject: None,
-                                },
-                            )?;
-                            if fault.is_some() {
-                                db.remove_derivation_outcome(&source_key)?;
-                            }
-                            report.previews_unsupported.push(relkey);
-                            continue;
-                        }
-                    }
-                }
-            };
-
-            // A failed read of the existing preview is a transient fault of
-            // this source's reconciliation: record it in the per-source
-            // backoff ledger like the original's fetch above. Without the
-            // row the next cycle would fetch (and, for a dimension-less
-            // record, measure) the same original again only to hit the same
-            // preview error.
-            //
-            // A preview that is GONE is not such a fault. It was listed in
-            // `have` and deleted before this read (GC, or another worker),
-            // so there is nothing left to reconcile: next cycle the content
-            // id is no longer in `have` and the item takes the normal
-            // derivation path, which consults this same per-source ledger. A
-            // backoff row written here would defer that regeneration for the
-            // whole window, so none is written.
             let pkey = preview_key(&content_id);
-            let read_preview = match s3.get_object(bucket, &pkey, None).await {
-                Ok(out) => out
+            enum ExistingPreviewCheck {
+                Valid(Bytes),
+                Regenerate,
+                Transient(String),
+            }
+            let check = match s3.get_object(bucket, &pkey, None).await {
+                Ok(out) => match out
                     .body
                     .collect_capped(crate::transfer::MAX_STUB_PREVIEW_BYTES)
                     .await
-                    .map_err(|e| format!("read existing preview failed: {e}")),
+                {
+                    Ok(b) => match crate::proxy::validate_proxy_dng(&b) {
+                        Ok(_) => ExistingPreviewCheck::Valid(b),
+                        Err(e) => {
+                            log::warn!(
+                                "rrcloud-worker: {pkey}: invalid existing preview ({e}); regenerating"
+                            );
+                            ExistingPreviewCheck::Regenerate
+                        }
+                    },
+                    Err(e) => ExistingPreviewCheck::Transient(format!(
+                        "read existing preview failed: {e}"
+                    )),
+                },
                 Err(e) if e.is_no_such_key() => {
                     log::info!("rrcloud-worker: {pkey}: existing preview is gone; regenerating");
-                    continue;
+                    ExistingPreviewCheck::Regenerate
                 }
-                Err(e) => Err(format!("get existing preview failed: {e}")),
+                Err(e) => {
+                    ExistingPreviewCheck::Transient(format!("get existing preview failed: {e}"))
+                }
             };
-            let existing_preview = match read_preview {
-                Ok(b) => b,
-                Err(reason) => {
+
+            let existing_preview = match check {
+                ExistingPreviewCheck::Valid(b) => Some(b),
+                ExistingPreviewCheck::Regenerate => None,
+                ExistingPreviewCheck::Transient(reason) => {
                     log::warn!("rrcloud-worker: {pkey}: {reason}");
                     let row = transient_outcome(
                         fault.as_ref(),
@@ -1558,51 +1515,108 @@ async fn backfill_known_previews(
                     continue;
                 }
             };
-            let preview_hash = Blake3Hex::from_bytes(&existing_preview);
-            let preview_len = existing_preview.len() as u64;
-            let put_preview = JournalEntry {
-                v: JOURNAL_VERSION,
-                seq: 0,
-                ts: now_ts,
-                device: device.clone(),
-                op: Op::Put,
-                kind: Kind::Preview,
-                key: pkey,
-                vv: record.vv.clone(),
-                size: Some(preview_len),
-                blake3: Some(preview_hash),
-                sem_hash: None,
-                rating: None,
-                color_label: None,
-                content_id: Some(content_id.clone()),
-                w: Some(orig_w),
-                h: Some(orig_h),
-                mtime: None,
-                from_key: None,
-            };
-            let mut updated = record.clone();
-            if updated.w.is_none() {
-                updated.w = Some(orig_w);
+
+            if let Some(existing_preview) = existing_preview {
+                let (orig_w, orig_h) = match (record.w, record.h) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+                    _ => {
+                        let key = library_key(&relkey);
+                        let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let row = transient_outcome(
+                                    fault.as_ref(),
+                                    subject.clone(),
+                                    format!("fetch failed: {e}"),
+                                    clock.now_server(),
+                                );
+                                db.put_derivation_outcome(&source_key, &row)?;
+                                continue;
+                            }
+                        };
+                        let fetched_blake3 = Blake3Hex::from_bytes(&bytes);
+                        if fetched_blake3 != expected_blake3 {
+                            let row = transient_outcome(
+                                fault.as_ref(),
+                                subject.clone(),
+                                "object blake3 does not match the journal-known head".into(),
+                                clock.now_server(),
+                            );
+                            db.put_derivation_outcome(&source_key, &row)?;
+                            continue;
+                        }
+                        match crate::proxy::measure_original_dimensions(&bytes) {
+                            Ok(dims) => dims,
+                            Err(e) => {
+                                db.put_derivation_outcome(
+                                    &content_key,
+                                    &DerivationOutcome {
+                                        epoch: PROXY_GENERATOR_EPOCH,
+                                        failure: DerivationFailure::Unsupported,
+                                        reason: e.to_string(),
+                                        attempts: verdict
+                                            .as_ref()
+                                            .map_or(1, |p| p.attempts.saturating_add(1)),
+                                        not_before: now_ts,
+                                        subject: None,
+                                    },
+                                )?;
+                                if fault.is_some() {
+                                    db.remove_derivation_outcome(&source_key)?;
+                                }
+                                report.previews_unsupported.push(relkey);
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                let preview_hash = Blake3Hex::from_bytes(&existing_preview);
+                let preview_len = existing_preview.len() as u64;
+                let put_preview = JournalEntry {
+                    v: JOURNAL_VERSION,
+                    seq: 0,
+                    ts: now_ts,
+                    device: device.clone(),
+                    op: Op::Put,
+                    kind: Kind::Preview,
+                    key: pkey,
+                    vv: record.vv.clone(),
+                    size: Some(preview_len),
+                    blake3: Some(preview_hash),
+                    sem_hash: None,
+                    rating: None,
+                    color_label: None,
+                    content_id: Some(content_id.clone()),
+                    w: Some(orig_w),
+                    h: Some(orig_h),
+                    mtime: None,
+                    from_key: None,
+                };
+                let mut updated = record.clone();
+                if updated.w.is_none() {
+                    updated.w = Some(orig_w);
+                }
+                if updated.h.is_none() {
+                    updated.h = Some(orig_h);
+                }
+                if updated.content_id.is_none() {
+                    updated.content_id = Some(content_id.clone());
+                }
+                db.with_txn_err::<(), WorkerError>(|t| {
+                    enqueue_entry_in(t, &device, &put_preview)?;
+                    t.set_preview_dims(&content_id, (orig_w, orig_h))?;
+                    t.replay_put_item(&relkey, &updated)?;
+                    Ok(())
+                })?;
+                if verdict.is_some() {
+                    db.remove_derivation_outcome(&content_key)?;
+                }
+                if fault.is_some() {
+                    db.remove_derivation_outcome(&source_key)?;
+                }
+                continue;
             }
-            if updated.h.is_none() {
-                updated.h = Some(orig_h);
-            }
-            if updated.content_id.is_none() {
-                updated.content_id = Some(content_id.clone());
-            }
-            db.with_txn_err::<(), WorkerError>(|t| {
-                enqueue_entry_in(t, &device, &put_preview)?;
-                t.set_preview_dims(&content_id, (orig_w, orig_h))?;
-                t.replay_put_item(&relkey, &updated)?;
-                Ok(())
-            })?;
-            if verdict.is_some() {
-                db.remove_derivation_outcome(&content_key)?;
-            }
-            if fault.is_some() {
-                db.remove_derivation_outcome(&source_key)?;
-            }
-            continue;
         }
 
         // §6 derivation ledger: an original the generator cannot preview,
@@ -1626,7 +1640,7 @@ async fn backfill_known_previews(
             report.previews_deferred += 1;
             continue;
         }
-        if !budget.admit(report) {
+        if !budget_admitted && !budget.admit(report) {
             break;
         }
 
@@ -1799,6 +1813,7 @@ async fn backfill_known_previews(
         if fault.is_some() {
             db.remove_derivation_outcome(&source_key)?;
         }
+        have.insert(content_id);
         report.previews_backfilled.push(relkey);
     }
 

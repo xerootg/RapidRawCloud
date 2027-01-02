@@ -3256,14 +3256,15 @@ pub async fn pump_stub_previews(
 
 /// Budget-aware [`pump_stub_previews`]: when `preview_budget`
 /// (`Some((thumbs_dir, budget_bytes))`) is supplied, `pinned` stubs always
-/// prefetch regardless of budget, while unpinned recency prefetches are only
-/// admitted while the resident preview+medium store has remaining budget
-/// headroom — preventing a full budget from downloading and immediately
-/// evicting unpinned proxies every cycle. Admission is by the response's
-/// declared size before the body is read; a preview that does not fit
-/// leaves the headroom for smaller ones and is remembered
+/// prefetch regardless of budget, while unpinned recency prefetches are
+/// admitted when they fit within remaining budget headroom **or** within
+/// `budget_bytes` after evicting older / out-of-window unpinned resident
+/// entries — keeping the background cache refreshed as the library and recency
+/// window move forward without thrashing newer resident previews. Admission is
+/// by the response's declared size before the body is read; a preview that
+/// does not fit leaves the store untouched and is remembered
 /// (`<content_id>.pxysize`), so it costs no request slot in later passes
-/// until it fits.
+/// until headroom grows.
 ///
 /// A preview the bucket serves but this client rejects (invalid, or over
 /// [`MAX_STUB_PREVIEW_BYTES`]) is reported in `failed` once and then sits out
@@ -3291,47 +3292,51 @@ pub async fn pump_stub_previews_budgeted(
     if max_fetches == 0 {
         return Ok(summary);
     }
-    let mut remaining_budget: Option<u64> = match preview_budget {
-        Some((thumbs_dir, budget_bytes)) => {
-            let used = preview_store_usage_bytes(previews_dir, thumbs_dir).unwrap_or(0);
-            Some(budget_bytes.saturating_sub(used))
-        }
-        None => None,
-    };
 
+    let mut pinned_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut newest_live_mtime: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
     let mut candidates: Vec<(bool, i64, RelKey, ContentId)> = Vec::new();
-    for (rk, record) in db.items_in_state(ItemState::Stub)? {
+
+    for (rk, record) in db.iter_items()? {
         if record.deleted || record.kind != Kind::Original {
             continue;
         }
-        let (Some(w), Some(h)) = (record.w, record.h) else {
-            continue;
-        };
-        if w == 0 || h == 0 {
-            continue;
-        }
         let mtime_unix = record.mtime_unix_ns.div_euclid(1_000_000_000);
-        if !within_prefetch_window(record.pinned, mtime_unix, prefetch_months, now_unix) {
-            continue;
+        if let Some(cid) = stub_content_id(&record) {
+            if record.pinned {
+                pinned_stems.insert(cid.as_str().to_owned());
+            }
+            newest_live_mtime
+                .entry(cid.as_str().to_owned())
+                .and_modify(|prev| *prev = (*prev).max(mtime_unix))
+                .or_insert(mtime_unix);
+
+            if record.state != ItemState::Stub {
+                continue;
+            }
+            let (Some(w), Some(h)) = (record.w, record.h) else {
+                continue;
+            };
+            if w == 0 || h == 0 {
+                continue;
+            }
+            if !within_prefetch_window(record.pinned, mtime_unix, prefetch_months, now_unix) {
+                continue;
+            }
+            if !record.pinned && matches!(preview_budget, Some((_, 0))) {
+                continue;
+            }
+            if stub_preview_present(previews_dir, &cid)
+                || marker_is_fresh(
+                    &stub_preview_missing_marker(previews_dir, &cid),
+                    STUB_THUMB_RETRY_AFTER,
+                )
+            {
+                continue;
+            }
+            candidates.push((record.pinned, mtime_unix, rk, cid));
         }
-        if !record.pinned && remaining_budget == Some(0) {
-            continue;
-        }
-        let Some(cid) = stub_content_id(&record) else {
-            continue;
-        };
-        if !record.pinned && preview_hint_exceeds(previews_dir, &cid, remaining_budget) {
-            continue;
-        }
-        if stub_preview_present(previews_dir, &cid)
-            || marker_is_fresh(
-                &stub_preview_missing_marker(previews_dir, &cid),
-                STUB_THUMB_RETRY_AFTER,
-            )
-        {
-            continue;
-        }
-        candidates.push((record.pinned, mtime_unix, rk, cid));
     }
 
     // Pinned items first, then most recent photos first, deterministic relkey tiebreak.
@@ -3341,8 +3346,37 @@ pub async fn pump_stub_previews_budgeted(
             .then_with(|| a.2.cmp(&b.2))
     });
 
+    let mut budget_tracker: Option<(&Path, u64, Vec<PreviewStoreFile>, u64)> = match preview_budget
+    {
+        Some((thumbs_dir, budget_bytes)) => {
+            let files = collect_preview_store_files(previews_dir, thumbs_dir).unwrap_or_default();
+            let used = files.iter().map(|e| e.len).sum();
+            Some((thumbs_dir, budget_bytes, files, used))
+        }
+        None => None,
+    };
+    let mut fetched_this_pass: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let is_evictable_for = |entry: &PreviewStoreFile,
+                            cand_mtime: i64,
+                            pinned_stems: &std::collections::HashSet<String>,
+                            fetched_this_pass: &std::collections::HashSet<String>,
+                            newest_live_mtime: &std::collections::HashMap<String, i64>|
+     -> bool {
+        if pinned_stems.contains(&entry.stem) || fetched_this_pass.contains(&entry.stem) {
+            return false;
+        }
+        match newest_live_mtime.get(&entry.stem) {
+            None => true,
+            Some(&res_mtime) => {
+                !within_prefetch_window(false, res_mtime, prefetch_months, now_unix)
+                    || res_mtime < cand_mtime
+            }
+        }
+    };
+
     let mut fetches = 0usize;
-    for (pinned, _, rk, cid) in candidates {
+    for (pinned, cand_mtime, rk, cid) in candidates {
         if fetches >= max_fetches {
             break;
         }
@@ -3350,24 +3384,38 @@ pub async fn pump_stub_previews_budgeted(
             summary.cancelled = true;
             break;
         }
-        // Re-checked per item: the headroom shrinks as this pass installs.
-        if !pinned
-            && (remaining_budget == Some(0)
-                || preview_hint_exceeds(previews_dir, &cid, remaining_budget))
-        {
-            continue;
-        }
+        let mut admit_cap: Option<u64> = if pinned {
+            None
+        } else if let Some((_, budget_bytes, ref files, used_bytes)) = budget_tracker {
+            let reclaimable: u64 = files
+                .iter()
+                .filter(|e| {
+                    is_evictable_for(
+                        e,
+                        cand_mtime,
+                        &pinned_stems,
+                        &fetched_this_pass,
+                        &newest_live_mtime,
+                    )
+                })
+                .map(|e| e.len)
+                .sum();
+            let non_evictable_used = used_bytes.saturating_sub(reclaimable);
+            let available = budget_bytes.saturating_sub(non_evictable_used);
+            if available == 0 || preview_hint_exceeds(previews_dir, &cid, Some(available)) {
+                continue;
+            }
+            Some(available)
+        } else {
+            None
+        };
+
         fetches += 1;
         // A pinned stub is admitted whatever the headroom (`None`); an
-        // unpinned one against the finite headroom, on the response's
-        // declared size BEFORE the body is read, so an item larger than
-        // what is left is neither downloaded nor allowed to push an
-        // already-resident newer item out of the cache.
-        let admit_against = if pinned {
-            None
-        } else {
-            remaining_budget.as_mut()
-        };
+        // unpinned one against `admit_cap` (free headroom plus older/expired
+        // unpinned bytes), checked on the response's declared size BEFORE the
+        // body is read so an oversized object neither downloads nor evicts
+        // anything from the store.
         match fetch_stub_preview_admitted(
             s3,
             bucket,
@@ -3375,19 +3423,100 @@ pub async fn pump_stub_previews_budgeted(
             &cid,
             STUB_THUMB_RETRY_AFTER,
             cancel,
-            admit_against,
+            admit_cap.as_mut(),
         )
         .await
         {
             Ok(PreviewAttempt::Done(PreviewFetch::Fetched)) => {
+                fetched_this_pass.insert(cid.as_str().to_owned());
                 if pinned {
-                    // Admitted regardless, but its bytes still come off the
-                    // headroom the unpinned ones after it are held to.
-                    if let Some(rem) = remaining_budget.as_mut() {
-                        let len = std::fs::metadata(stub_preview_path(previews_dir, &cid))
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        *rem = rem.saturating_sub(len);
+                    pinned_stems.insert(cid.as_str().to_owned());
+                }
+                if let Some((thumbs_dir, budget_bytes, ref mut files, ref mut used_bytes)) =
+                    budget_tracker
+                {
+                    let installed_path = stub_preview_path(previews_dir, &cid);
+                    if let Ok(meta) = std::fs::metadata(&installed_path) {
+                        let len = meta.len();
+                        *used_bytes = used_bytes.saturating_add(len);
+                        files.push(PreviewStoreFile {
+                            path: installed_path,
+                            stem: cid.as_str().to_owned(),
+                            len,
+                            is_proxy: true,
+                            modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                        });
+                    }
+                    if *used_bytes > budget_bytes {
+                        let evict_threshold = if pinned { i64::MAX } else { cand_mtime };
+                        let mut evict_indices: Vec<usize> = files
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| {
+                                is_evictable_for(
+                                    e,
+                                    evict_threshold,
+                                    &pinned_stems,
+                                    &fetched_this_pass,
+                                    &newest_live_mtime,
+                                )
+                            })
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        // Evict untracked first, then out-of-window, then oldest photo
+                        // mtime, then oldest file modified timestamp.
+                        evict_indices.sort_by(|&ia, &ib| {
+                            let rank = |e: &PreviewStoreFile| -> (u8, i64) {
+                                match newest_live_mtime.get(&e.stem) {
+                                    None => (0, i64::MIN),
+                                    Some(&t)
+                                        if !within_prefetch_window(
+                                            false,
+                                            t,
+                                            prefetch_months,
+                                            now_unix,
+                                        ) =>
+                                    {
+                                        (1, t)
+                                    }
+                                    Some(&t) => (2, t),
+                                }
+                            };
+                            let ea = &files[ia];
+                            let eb = &files[ib];
+                            rank(ea)
+                                .cmp(&rank(eb))
+                                .then_with(|| ea.modified.cmp(&eb.modified))
+                                .then_with(|| ea.path.cmp(&eb.path))
+                        });
+                        let mut removed_paths: std::collections::HashSet<PathBuf> =
+                            std::collections::HashSet::new();
+                        for idx in evict_indices {
+                            if *used_bytes <= budget_bytes {
+                                break;
+                            }
+                            let entry = &files[idx];
+                            match std::fs::remove_file(&entry.path) {
+                                Ok(()) => {
+                                    *used_bytes = used_bytes.saturating_sub(entry.len);
+                                    let hint = if entry.is_proxy {
+                                        previews_dir.join(format!("{}.pxysize", entry.stem))
+                                    } else {
+                                        thumbs_dir.join(format!("{}.medsize", entry.stem))
+                                    };
+                                    write_size_hint(&hint, entry.len);
+                                    removed_paths.insert(entry.path.clone());
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    *used_bytes = used_bytes.saturating_sub(entry.len);
+                                    removed_paths.insert(entry.path.clone());
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if !removed_paths.is_empty() {
+                            files.retain(|e| !removed_paths.contains(&e.path));
+                        }
                     }
                 }
                 summary.fetched.push(rk);
@@ -3632,6 +3761,37 @@ pub fn evict_preview_store(
         }
     }
     Ok(reclaimed)
+}
+
+/// Pin-aware [`evict_preview_store`] driven directly from `db` (shared by the
+/// desktop [`SyncManager`] foreground cycle and the Android background JNI
+/// cycle): collects the content identity of every live, `pinned` original in
+/// `db`, merges `extra_protected` (e.g. active editor read leases), and trims
+/// unpinned entries in `previews_dir` and `thumbs_dir` down to `budget_bytes`.
+pub fn enforce_preview_store_budget(
+    db: &SyncDb,
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    budget_bytes: u64,
+    extra_protected: &std::collections::HashSet<ContentId>,
+) -> Result<u64, TransferError> {
+    if preview_store_usage_bytes(previews_dir, thumbs_dir).is_ok_and(|used| used <= budget_bytes) {
+        return Ok(0);
+    }
+    let mut protected = extra_protected.clone();
+    for (_, record) in db.iter_items()? {
+        if !record.deleted && record.pinned && record.kind == Kind::Original {
+            if let Some(cid) = stub_content_id(&record) {
+                protected.insert(cid);
+            }
+        }
+    }
+    evict_preview_store(previews_dir, thumbs_dir, budget_bytes, &protected).map_err(|source| {
+        TransferError::Io {
+            path: previews_dir.to_path_buf(),
+            source,
+        }
+    })
 }
 
 /// The §3.5 temp file a download streams into: `.rr.part-<name>` next to

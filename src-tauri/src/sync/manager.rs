@@ -262,6 +262,11 @@ pub struct SyncManager {
     /// interval / post-import pokes never stack up more than one in-process
     /// cycle at a time.
     fg_cycle_running: AtomicBool,
+    /// Shared slot pointing at `AppState::memory_budget` (installed in
+    /// [`start_in_setup`], or explicitly in tests via
+    /// [`Self::set_memory_budget`]) so opportunistic local proxy backfill
+    /// reserves memory before developing full-resolution RAWs.
+    memory_budget: Arc<std::sync::Mutex<Option<Arc<crate::app::memory_budget::MemoryBudget>>>>,
     #[cfg(feature = "sync")]
     engine: std::sync::Mutex<EngineSlot>,
     /// Serializes `SyncDb::open` across concurrent foreground reacquire /
@@ -290,6 +295,7 @@ impl SyncManager {
             #[cfg(feature = "sync")]
             last_item_states: std::sync::Mutex::new(std::collections::HashMap::new()),
             fg_cycle_running: AtomicBool::new(false),
+            memory_budget: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(feature = "sync")]
             engine: std::sync::Mutex::new(EngineSlot {
                 inner: None,
@@ -324,6 +330,23 @@ impl SyncManager {
         {
             false
         }
+    }
+
+    /// Attaches (or replaces) the process [`MemoryBudget`] consulted before
+    /// opportunistic local smart-preview generation develops full-resolution
+    /// RAWs during a foreground sync cycle.
+    pub(crate) fn set_memory_budget(
+        &self,
+        budget: Option<Arc<crate::app::memory_budget::MemoryBudget>>,
+    ) {
+        *self.memory_budget.lock().unwrap_or_else(|e| e.into_inner()) = budget;
+    }
+
+    /// Sets a standalone [`MemoryBudget`] byte ceiling on this manager (test
+    /// seam so integration tests can exercise memory-gated proxy backfill
+    /// without reaching into private app-state modules).
+    pub fn set_memory_budget_limit(&self, limit_bytes: Option<u64>) {
+        self.set_memory_budget(limit_bytes.map(crate::app::memory_budget::MemoryBudget::new));
     }
 
     /// Emits `sync-error {path?, message}` through the app handle stored in
@@ -363,6 +386,7 @@ impl SyncManager {
     /// Zero wait when no in-process background cycle is running.
     #[cfg(feature = "sync")]
     fn open_with_bg_preempt(
+        &self,
         settings: SyncSettings,
         creds: Credentials,
         sync_root: PathBuf,
@@ -371,7 +395,7 @@ impl SyncManager {
         wait_for_preempt: bool,
     ) -> Result<imp::Configured, imp::OpenError> {
         let gen_before = rrcloud_core::cycle::background_completed_generation();
-        match imp::Configured::open(
+        let res = match imp::Configured::open(
             settings.clone(),
             creds.clone(),
             sync_root.clone(),
@@ -394,7 +418,11 @@ impl SyncManager {
                 }
             }
             other => other,
-        }
+        };
+        res.map(|mut cfg| {
+            cfg.attach_memory_budget_slot(Arc::clone(&self.memory_budget));
+            cfg
+        })
     }
 
     pub fn configure(
@@ -429,37 +457,37 @@ impl SyncManager {
                 sync_root.clone(),
                 state_dir.clone(),
             );
-            let configured =
-                match Self::open_with_bg_preempt(settings, creds, sync_root, state_dir, true, true)
-                {
-                    Ok(c) => c,
-                    Err(imp::OpenError::AlreadyLocked(err)) => {
-                        // Cold-start / deferred configure contention (Pixel 10a,
-                        // 2026-12-31): if no engine is open yet, remember the
-                        // pending config so subsequent foreground operations
-                        // (`ensure_local`, `status`, `is_empty_placeholder`)
-                        // self-heal once the background opener drops `state.redb`
-                        // instead of stranding the app in `"sync manager is not
-                        // configured"`. Never overwrite an already-live engine,
-                        // and never clear `parked` if `release_for_background`
-                        // raced in while we waited (§5.1).
-                        let mut slot = self
-                            .engine
-                            .lock()
-                            .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
-                        if slot.inner.is_none() {
-                            slot.last_config = Some(cached);
-                            slot.creds_persisted = false;
-                            if slot.epoch == observed_epoch {
-                                slot.parked = false;
-                            }
-                            slot.epoch = slot.epoch.wrapping_add(1);
-                            self.configured.store(true, Ordering::SeqCst);
+            let configured = match self
+                .open_with_bg_preempt(settings, creds, sync_root, state_dir, true, true)
+            {
+                Ok(c) => c,
+                Err(imp::OpenError::AlreadyLocked(err)) => {
+                    // Cold-start / deferred configure contention (Pixel 10a,
+                    // 2026-12-31): if no engine is open yet, remember the
+                    // pending config so subsequent foreground operations
+                    // (`ensure_local`, `status`, `is_empty_placeholder`)
+                    // self-heal once the background opener drops `state.redb`
+                    // instead of stranding the app in `"sync manager is not
+                    // configured"`. Never overwrite an already-live engine,
+                    // and never clear `parked` if `release_for_background`
+                    // raced in while we waited (§5.1).
+                    let mut slot = self
+                        .engine
+                        .lock()
+                        .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                    if slot.inner.is_none() {
+                        slot.last_config = Some(cached);
+                        slot.creds_persisted = false;
+                        if slot.epoch == observed_epoch {
+                            slot.parked = false;
                         }
-                        return Err(err);
+                        slot.epoch = slot.epoch.wrapping_add(1);
+                        self.configured.store(true, Ordering::SeqCst);
                     }
-                    Err(imp::OpenError::Other(err)) => return Err(err),
-                };
+                    return Err(err);
+                }
+                Err(imp::OpenError::Other(err)) => return Err(err),
+            };
             // Rebuild the in-memory stub mirror from the durable redb records
             // this `Configured` just reopened (§3.5): the mirror is written
             // only in-process by create_stub/ensure_local/run_evictor, so
@@ -607,7 +635,7 @@ impl SyncManager {
 
             let (settings, creds, sync_root, state_dir) = cached;
             let fresh = Arc::new(
-                Self::open_with_bg_preempt(
+                self.open_with_bg_preempt(
                     settings,
                     creds,
                     sync_root,
@@ -1653,7 +1681,11 @@ impl SyncManager {
 pub fn start_in_setup(app: &tauri::AppHandle, manager: &Arc<SyncManager>) {
     // Retain the app handle so the engine can emit `sync-*` live-status events
     // (§3.8) from its cycle / local-change / hydrate paths.
+    use tauri::Manager;
     *manager.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
+    if let Some(state) = app.try_state::<crate::app::state::AppState>() {
+        manager.set_memory_budget(Some(Arc::clone(&state.memory_budget)));
+    }
     crate::sync::install_global_manager(manager.clone());
     #[cfg(feature = "sync")]
     {
@@ -1687,11 +1719,11 @@ mod imp {
     use rrcloud_core::transfer::{
         BackendProfile, CANCEL_POLL_INTERVAL, CancelFlag, ExpectedDownload, PreviewFetch,
         ThumbFetch, TransferConfig, TransferError, admit_local_proxy, bucket_key_for,
-        download_item, evict_preview_store, fetch_stub_preview_cancellable, fetch_stub_small_thumb,
-        fetch_stub_thumbs, local_target_path, preview_budget_remaining, preview_store_usage_bytes,
-        probe_backend, pump_downloads, pump_stub_previews_budgeted, pump_stub_thumbs_budgeted,
-        pump_uploads, repair_stub_state_drift, stored_backend_profile, stub_preview_path,
-        stub_preview_present, stub_small_thumb_present, stub_thumb_path,
+        download_item, fetch_stub_preview_cancellable, fetch_stub_small_thumb, fetch_stub_thumbs,
+        local_target_path, preview_budget_remaining, preview_store_usage_bytes, probe_backend,
+        pump_downloads, pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, pump_uploads,
+        repair_stub_state_drift, stored_backend_profile, stub_preview_path, stub_preview_present,
+        stub_small_thumb_present, stub_thumb_path,
     };
 
     use super::{
@@ -2110,6 +2142,30 @@ mod imp {
         /// can link them into the webview cache and emit
         /// `thumbnail-generated` while the user is looking at the grid.
         seeded_thumbs: std::sync::Mutex<Vec<PathBuf>>,
+        /// Active reader counts per `<content_id>` held by live [`ProxyHandle`]s
+        /// between lookup/fetch and decoder read, honored by
+        /// [`Configured::enforce_preview_budget`] so a concurrent sync cycle
+        /// cannot unlink an unpinned `.pxy.dng` while the editor opens it.
+        preview_leases: Arc<std::sync::Mutex<std::collections::HashMap<ContentId, usize>>>,
+        /// Shared process [`MemoryBudget`] slot from [`super::SyncManager`].
+        memory_budget: Arc<std::sync::Mutex<Option<Arc<crate::app::memory_budget::MemoryBudget>>>>,
+    }
+
+    struct PreviewReadLease {
+        leases: Arc<std::sync::Mutex<std::collections::HashMap<ContentId, usize>>>,
+        content_id: ContentId,
+    }
+
+    impl Drop for PreviewReadLease {
+        fn drop(&mut self) {
+            let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = map.get_mut(&self.content_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.content_id);
+                }
+            }
+        }
     }
 
     /// Typed outcome for [`Configured::open`] so [`super::SyncManager`] can
@@ -2251,6 +2307,28 @@ mod imp {
                 meta_heads: std::sync::Mutex::new(meta_heads),
                 meta_pending: std::sync::Mutex::new(meta_pending),
                 seeded_thumbs: std::sync::Mutex::new(Vec::new()),
+                preview_leases: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                memory_budget: Arc::new(std::sync::Mutex::new(None)),
+            })
+        }
+
+        pub fn attach_memory_budget_slot(
+            &mut self,
+            slot: Arc<std::sync::Mutex<Option<Arc<crate::app::memory_budget::MemoryBudget>>>>,
+        ) {
+            self.memory_budget = slot;
+        }
+
+        fn acquire_preview_lease(&self, content_id: &ContentId) -> Arc<PreviewReadLease> {
+            let mut map = self
+                .preview_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *map.entry(content_id.clone()).or_insert(0) += 1;
+            drop(map);
+            Arc::new(PreviewReadLease {
+                leases: Arc::clone(&self.preview_leases),
+                content_id: content_id.clone(),
             })
         }
 
@@ -3186,6 +3264,7 @@ mod imp {
             let content_id = tracked_content_id(&record)?;
             let (w, h) = self.resolve_record_dims(&rk, &record, &content_id)?;
             let previews = self.preview_store_dir();
+            let lease = self.acquire_preview_lease(&content_id);
             if !stub_preview_present(&previews, &content_id) {
                 return None;
             }
@@ -3198,6 +3277,7 @@ mod imp {
                 orig_width: w,
                 orig_height: h,
                 proxy_long_edge,
+                _read_lease: Some(lease),
             })
         }
 
@@ -3250,6 +3330,7 @@ mod imp {
             let (w, h) = self.resolve_record_dims(&rk, &record, &content_id)?;
             let previews = self.preview_store_dir();
             let dng_path = stub_preview_path(&previews, &content_id);
+            let lease = self.acquire_preview_lease(&content_id);
             if !stub_preview_present(&previews, &content_id) {
                 let fetched = {
                     let superseded = || load.is_some_and(|l| l.is_superseded());
@@ -3331,6 +3412,24 @@ mod imp {
             if !stub_preview_present(&previews, &content_id) {
                 return None;
             }
+            // Re-read the live record after any in-flight S3 fetch: a concurrent
+            // sync cycle can delete or replace the item at `rk` (or an out-of-band
+            // write can replace the resident file) without bumping the editor
+            // generation counter.
+            let current = self.db.get_item(&rk).ok().flatten()?;
+            if current.deleted
+                || current.kind != Kind::Original
+                || tracked_content_id(&current).as_ref() != Some(&content_id)
+            {
+                return None;
+            }
+            let still_eligible = Self::placeholder_state(current.state)
+                || (prefer_for_resident
+                    && matches!(current.state, ItemState::Hydrated | ItemState::Synced)
+                    && Self::resident_matches_record(path, &current, &content_id));
+            if !still_eligible {
+                return None;
+            }
             let orig_long = w.max(h);
             let proxy_long_edge = orig_long.min(rrcloud_core::proxy::PROXY_LONG_EDGE);
             Some(super::super::hooks::ProxyHandle {
@@ -3338,6 +3437,7 @@ mod imp {
                 orig_width: w,
                 orig_height: h,
                 proxy_long_edge,
+                _read_lease: Some(lease),
             })
         }
 
@@ -3408,7 +3508,8 @@ mod imp {
 
         /// Enforces `settings.preview_budget_gb` over `previews/*.pxy.dng`,
         /// `previews/*_medium.jpg`, and `thumbs/*_medium.jpg` (§3.5 / §4.3),
-        /// protecting pinned items and `extra_protected`.
+        /// protecting pinned items, active [`ProxyHandle`] read leases, and
+        /// `extra_protected`.
         pub fn enforce_preview_budget(&self, extra_protected: Option<&ContentId>) {
             let budget_bytes = self.preview_budget_bytes();
             let previews_dir = self.preview_store_dir();
@@ -3418,24 +3519,23 @@ mod imp {
             {
                 return;
             }
-            let mut protected = std::collections::HashSet::new();
+            let mut protected: std::collections::HashSet<ContentId> = self
+                .preview_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect();
             if let Some(cid) = extra_protected {
                 protected.insert(cid.clone());
             }
-            if let Ok(items) = self.db.iter_items() {
-                for (_, record) in items {
-                    if !record.deleted
-                        && record.pinned
-                        && record.kind == Kind::Original
-                        && let Some(cid) = tracked_content_id(&record)
-                    {
-                        protected.insert(cid);
-                    }
-                }
-            }
-            if let Err(e) =
-                evict_preview_store(&previews_dir, &thumbs_dir, budget_bytes, &protected)
-            {
+            if let Err(e) = rrcloud_core::transfer::enforce_preview_store_budget(
+                &self.db,
+                &previews_dir,
+                &thumbs_dir,
+                budget_bytes,
+                &protected,
+            ) {
                 log::warn!("preview store eviction: {e}");
             }
         }
@@ -3517,10 +3617,28 @@ mod imp {
             } else if refresh_stale {
                 return Ok(());
             }
+            if !Self::resident_matches_record(image_path, &record, &content_id) {
+                log::debug!(
+                    "proxy generation skipped for {}: local file differs from tracked content",
+                    image_path.display()
+                );
+                return Ok(());
+            }
             let bytes = match std::fs::read(image_path) {
                 Ok(b) if !b.is_empty() => b,
                 _ => return Ok(()),
             };
+            // Verify the exact buffered bytes passed into the generator match
+            // `content_id` so an out-of-band overwrite between stat and read can
+            // never store a replacement photo's preview under the old content ID.
+            let actual_cid = ContentId::from_blake3(&Blake3Hex::from_bytes(&bytes));
+            if actual_cid != content_id {
+                log::debug!(
+                    "proxy generation skipped for {}: buffered bytes changed from tracked content",
+                    image_path.display()
+                );
+                return Ok(());
+            }
             let out = match rrcloud_core::proxy::generate_proxy(&bytes) {
                 Ok(o) => o,
                 Err(e) => {
@@ -3538,16 +3656,38 @@ mod imp {
                 &dir.join(format!("{}_medium.jpg", content_id.as_str())),
                 &out.medium_jpeg,
             )?;
-            // Record the measured (never-EXIF) original dims + content id so a
-            // later eviction-to-stub makes this proxy editable (§2.2/§4.4).
+            // Record the measured (never-EXIF) original dims + content id only
+            // if the live record at `rk` still names `content_id` (§2.2/§4.4).
             let _ = self.db.update_item(&rk, record.state, |r| {
-                r.w = Some(out.orig_width);
-                r.h = Some(out.orig_height);
-                if r.content_id.is_none() {
-                    r.content_id = Some(content_id.clone());
+                if !r.deleted && tracked_content_id(r).as_ref() == Some(&content_id) {
+                    r.w = Some(out.orig_width);
+                    r.h = Some(out.orig_height);
+                    if r.content_id.is_none() {
+                        r.content_id = Some(content_id.clone());
+                    }
                 }
             });
             Ok(())
+        }
+
+        /// Estimated peak CPU working-set bytes per source pixel for
+        /// `rrcloud_core::proxy::generate_proxy` (decoded raw planes, float RGB
+        /// develop buffer, resize, and encoded DNG output).
+        const PROXY_BACKFILL_BYTES_PER_PIXEL: u64 = 36;
+
+        fn estimate_proxy_backfill_bytes(path: &Path, record: &ItemRecord) -> Option<u64> {
+            let pixels = match (record.w, record.h) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some(u64::from(w) * u64::from(h)),
+                _ => crate::sync::hooks::imp_probe_header_pixels(path),
+            }?;
+            if pixels == 0 {
+                return None;
+            }
+            Some(
+                pixels
+                    .saturating_mul(Self::PROXY_BACKFILL_BYTES_PER_PIXEL)
+                    .saturating_add(record.size),
+            )
         }
 
         /// §4.3 opportunistic generation pass: build smart previews for up to
@@ -3570,7 +3710,10 @@ mod imp {
         /// counts originals actually handed to the generator, so ones that
         /// already have a proxy, or are held back, do not use it up.
         pub fn generate_pending_proxies(&self, budget: usize) {
-            if budget == 0 {
+            if budget == 0 || crate::sync::low_memory::is_active() {
+                // Under Low-RAM mode, already-synced originals leave proxy
+                // derivation to the headless worker rather than developing
+                // full-resolution RAWs in the client background sync thread.
                 return;
             }
             let items = match self.db.iter_items() {
@@ -3580,6 +3723,12 @@ mod imp {
                     return;
                 }
             };
+            let mem_budget = self
+                .memory_budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut sys = sysinfo::System::new().ok();
             let previews_dir = self.preview_store_dir();
             let thumbs_dir = self.thumb_store_dir();
             let budget_bytes = self.preview_budget_bytes();
@@ -3611,6 +3760,36 @@ mod imp {
                     continue;
                 }
                 let path = local_target_path(&self.sync_root, &rk, record.kind);
+                let Some(estimated_ram) = Self::estimate_proxy_backfill_bytes(&path, &record)
+                else {
+                    continue;
+                };
+                if let Some(sys) = sys.as_mut() {
+                    sys.refresh_memory();
+                    if estimated_ram > sys.available_memory() {
+                        log::debug!(
+                            "proxy backfill {}: skipping ({} MiB est > {} MiB available)",
+                            path.display(),
+                            estimated_ram >> 20,
+                            sys.available_memory() >> 20
+                        );
+                        continue;
+                    }
+                }
+                let _mem_reservation = match mem_budget.as_ref() {
+                    Some(mb) => match mb.try_reserve_exact(estimated_ram) {
+                        Some(res) => Some(res),
+                        None => {
+                            log::debug!(
+                                "proxy backfill {}: deferring ({} MiB exceeds current MemoryBudget headroom)",
+                                path.display(),
+                                estimated_ram >> 20
+                            );
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 match self.generate_and_store_proxy(&path) {
                     Ok(()) => {
                         made += 1;

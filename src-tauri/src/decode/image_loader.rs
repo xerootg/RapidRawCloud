@@ -1184,6 +1184,8 @@ pub fn get_or_decode_pristine(
     settings: &AppSettings,
     cancel_token: Option<(Arc<AtomicUsize>, usize)>,
 ) -> Result<(Arc<DynamicImage>, HashMap<String, String>), String> {
+    let is_editor_load = cancel_token.is_some();
+    let cancel_token = crate::sync::hooks::effective_decode_cancel_token(state, cancel_token);
     let path_str = source_path.to_string_lossy().to_string();
     // §3.5 guard: every pristine decode (editor, video stills, culling) reads
     // the original's bytes; a cloud stub is hydrated in place first.
@@ -1221,6 +1223,7 @@ pub fn get_or_decode_pristine(
             image,
             exif,
             &cancel_token,
+            is_editor_load,
         ));
     }
 }
@@ -1256,9 +1259,8 @@ pub async fn load_image(
 ) -> Result<LoadImageResult, String> {
     let (source_path, sidecar_path) = parse_virtual_path(&path);
     let source_path_str = source_path.to_string_lossy().to_string();
-    let _preload_guard = state.image_preloader.begin_load(&source_path_str);
-
-    let my_generation = crate::sync::hooks::begin_editor_load(&state, session_id)?;
+    let (my_generation, _preload_guard) =
+        crate::sync::hooks::begin_editor_load(&state, &source_path_str, session_id)?;
     let cancel_token = Some((state.load_image_generation.clone(), my_generation));
 
     crate::integrations::immich::ensure_local(&app_handle, &source_path).await?;

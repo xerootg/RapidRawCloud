@@ -1176,6 +1176,7 @@ pub async fn video_install_frame(
     let path = request.view.content_path.clone();
     let time = request.time;
     let image = blocking(move || {
+        let _frame_scope = crate::sync::hooks::video_frame_decode_scope(&handle, load_epoch);
         let ((width, height), packed) = render_still(&handle, &request, None)?;
         let rgb = Rgb32FImage::from_raw(width, height, wide_samples(&packed))
             .ok_or("Frame size mismatch")?;

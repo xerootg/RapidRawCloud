@@ -105,6 +105,29 @@ impl MemoryBudget {
         self.take(bytes, Some(cancellation_token), true)
     }
 
+    /// Non-blocking, non-clamping reservation for opportunistic background
+    /// work (such as local smart-preview backfill): succeeds only when `bytes`
+    /// fits within unused budget capacity right now and no foreground waiter
+    /// is queued.
+    pub fn try_reserve_exact(self: &Arc<Self>, bytes: u64) -> Option<MemoryReservation> {
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let avail = state.total.saturating_sub(state.in_use);
+        if bytes > state.total || avail < bytes {
+            return None;
+        }
+        state.in_use = state.in_use.saturating_add(bytes);
+        Some(MemoryReservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
     fn take(
         self: &Arc<Self>,
         bytes: u64,
@@ -189,5 +212,22 @@ mod tests {
         assert_eq!(budget.available(), 1000);
         drop(r2);
         assert_eq!(budget.available(), 1200);
+    }
+
+    #[test]
+    fn try_reserve_exact_never_clamps_or_blocks_when_request_exceeds_headroom() {
+        let budget = MemoryBudget::new(1000);
+        assert!(
+            budget.try_reserve_exact(1001).is_none(),
+            "request above total budget must be declined, not clamped"
+        );
+        let held = budget.try_reserve_exact(700).expect("700 fits in 1000");
+        assert_eq!(budget.available(), 300);
+        assert!(
+            budget.try_reserve_exact(400).is_none(),
+            "request above remaining headroom must return None immediately"
+        );
+        drop(held);
+        assert_eq!(budget.available(), 1000);
     }
 }

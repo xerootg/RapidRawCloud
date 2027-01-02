@@ -27,10 +27,10 @@ use rrcloud_core::s3::{ByteStream, PutObjectOptions, S3Api, S3Error};
 use rrcloud_core::semhash::{Blake3Hex, ContentId};
 use rrcloud_core::state::ItemState;
 use rrcloud_core::transfer::{
-    admit_local_proxy, evict_preview_store, fetch_stub_preview, fetch_stub_preview_cancellable,
-    fetch_stub_preview_with, preview_budget_remaining, pump_stub_previews,
-    pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, stub_content_id, stub_preview_path,
-    stub_preview_present, stub_small_thumb_present, stub_thumb_path, CancelFlag,
+    admit_local_proxy, enforce_preview_store_budget, evict_preview_store, fetch_stub_preview,
+    fetch_stub_preview_cancellable, fetch_stub_preview_with, preview_budget_remaining,
+    pump_stub_previews, pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, stub_content_id,
+    stub_preview_path, stub_preview_present, stub_small_thumb_present, stub_thumb_path, CancelFlag,
     LocalProxyAdmission, PreviewFetch, TransferError, MAX_STUB_PREVIEW_BYTES, MAX_STUB_THUMB_BYTES,
 };
 use rrcloud_core::worker::{self, CycleOptions, Worker, WorkerConfig};
@@ -1891,4 +1891,284 @@ async fn pumps_skip_a_record_whose_content_id_disagrees_with_its_blake3() {
     );
     assert!(!stub_small_thumb_present(thumbs.path(), &other));
     assert!(!stub_preview_present(previews.path(), &other));
+}
+
+#[tokio::test]
+async fn budgeted_preview_pump_refreshes_a_full_cache_when_recency_window_moves() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("stub-preview-window-refresh");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+
+    let proxy = valid_proxy_bytes();
+    let proxy_len = proxy.len() as u64;
+    // Exact room for two smart previews, none for a third without evicting an older one.
+    let budget = proxy_len * 2;
+
+    let t_jan = 1_800_000_000i64;
+    let month_secs = 31 * 24 * 3600i64;
+    let t_may = t_jan + 4 * month_secs;
+
+    let add_stub = |name: &'static str, mtime_unix: i64, pinned: bool| {
+        let rk = rel(name);
+        let (b3, cid) = cid_of(name.as_bytes());
+        let mut rec = h::item_record(
+            Kind::Original,
+            ItemState::Stub,
+            10_000_000,
+            mtime_unix * 1_000_000_000,
+            db.device_id(),
+        );
+        rec.blake3 = Some(b3);
+        rec.pinned = pinned;
+        rec.w = Some(6000);
+        rec.h = Some(4000);
+        assert!(db.insert_item(&rk, &rec).unwrap());
+        cid
+    };
+
+    let cid_pin = add_stub("2026/01-pinned.NEF", t_jan - 100, true);
+    let cid_old = add_stub("2026/01-unpinned.NEF", t_jan, false);
+    for cid in [&cid_pin, &cid_old] {
+        s3.put_object(
+            &bucket,
+            &preview_key(cid),
+            Bytes::from(proxy.clone()),
+            &opts,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Cycle 1 in January (1-month recency window): fills the 2-preview budget
+    // with one pinned and one unpinned January preview.
+    let ps1 = pump_stub_previews_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), budget)),
+        1,
+        t_jan + 60,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ps1.fetched.len(), 2);
+    assert!(stub_preview_present(previews.path(), &cid_pin));
+    assert!(stub_preview_present(previews.path(), &cid_old));
+    assert_eq!(
+        preview_budget_remaining(previews.path(), thumbs.path(), budget),
+        0
+    );
+
+    // Cycle 2 in May: `01-unpinned.NEF` is outside the 1-month window, and a
+    // new May stub arrives. Even though free headroom is 0, the pump admits
+    // the new preview and evicts the aged-out unpinned one while keeping the
+    // pinned preview resident and staying within `budget`.
+    let cid_new = add_stub("2026/05-recent.NEF", t_may, false);
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid_new),
+        Bytes::from(proxy.clone()),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    let ps2 = pump_stub_previews_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), budget)),
+        1,
+        t_may + 60,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ps2.fetched, vec![rel("2026/05-recent.NEF")]);
+    assert!(stub_preview_present(previews.path(), &cid_pin));
+    assert!(stub_preview_present(previews.path(), &cid_new));
+    assert!(
+        !stub_preview_present(previews.path(), &cid_old),
+        "expired unpinned resident preview is replaced so the cache tracks the live window"
+    );
+    assert!(
+        previews
+            .path()
+            .join(format!("{}.pxysize", cid_old.as_str()))
+            .is_file(),
+        "evicted preview leaves its size hint behind"
+    );
+}
+
+#[test]
+fn enforce_preview_store_budget_trims_unpinned_files_and_protects_pinned_records() {
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+
+    let (b3_pin, cid_pin) = cid_of(b"pinned-item");
+    let (b3_unpin, cid_unpin) = cid_of(b"unpinned-item");
+    for (name, b3, pinned) in [
+        ("2026/pin.NEF", b3_pin, true),
+        ("2026/unpin.NEF", b3_unpin, false),
+    ] {
+        let mut rec = h::item_record(
+            Kind::Original,
+            ItemState::Stub,
+            1000,
+            1_000_000_000,
+            db.device_id(),
+        );
+        rec.blake3 = Some(b3);
+        rec.pinned = pinned;
+        assert!(db.insert_item(&rel(name), &rec).unwrap());
+    }
+
+    std::fs::write(stub_preview_path(previews.path(), &cid_pin), vec![1u8; 400]).unwrap();
+    std::fs::write(
+        stub_thumb_path(thumbs.path(), &cid_unpin, ThumbSize::Medium),
+        vec![2u8; 400],
+    )
+    .unwrap();
+    std::fs::write(
+        stub_thumb_path(thumbs.path(), &cid_unpin, ThumbSize::Small),
+        vec![3u8; 200],
+    )
+    .unwrap();
+
+    // Budget tightened to 450 B (below 800 B resident): background pin-aware
+    // enforcement evicts the unpinned medium thumb, preserves the pinned proxy
+    // and small grid thumb.
+    let reclaimed =
+        enforce_preview_store_budget(&db, previews.path(), thumbs.path(), 450, &HashSet::new())
+            .unwrap();
+    assert_eq!(reclaimed, 400);
+    assert!(stub_preview_present(previews.path(), &cid_pin));
+    assert!(!stub_thumb_path(thumbs.path(), &cid_unpin, ThumbSize::Medium).exists());
+    assert!(stub_small_thumb_present(thumbs.path(), &cid_unpin));
+}
+
+#[tokio::test]
+async fn worker_reconciliation_regenerates_corrupt_existing_preview_from_verified_original() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("worker-reconcile-corrupt-preview");
+    let s3 = g.client();
+    let opts = PutObjectOptions::default();
+
+    let dock_dev = dev(DEV_A);
+    let (_dd, _dp, dock_db) = open_db(&dock_dev);
+    put_device_entry(
+        &dock_db,
+        &s3,
+        &bucket,
+        &DeviceProfile {
+            name: "dock".into(),
+            platform: "esp32p4".into(),
+            created: 1_760_000_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    let orig = synthetic_proxy_dng_with_dims(
+        24,
+        16,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    let rk = rel("DCIM/100DOCK/CORRUPT_PREVIEW.DNG");
+    let b3 = Blake3Hex::from_bytes(&orig);
+    let cid = ContentId::from_blake3(&b3);
+
+    s3.put_object(&bucket, &library_key(&rk), Bytes::from(orig.clone()), &opts)
+        .await
+        .unwrap();
+    // Pre-seed a corrupt/untagged object at `.rrcloud/v1/previews/<cid>.pxy.dng`.
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid),
+        Bytes::from_static(b"corrupt-or-untagged-dng-bytes"),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    let mut vv = VersionVector::new();
+    vv.bump(&dock_dev);
+    enqueue_entry(
+        &dock_db,
+        &JournalEntry {
+            v: JOURNAL_VERSION,
+            seq: 0,
+            ts: 1_760_000_100,
+            device: dock_dev.clone(),
+            op: Op::Put,
+            kind: Kind::Original,
+            key: library_key(&rk),
+            vv,
+            size: Some(orig.len() as u64),
+            blake3: Some(b3),
+            sem_hash: None,
+            rating: None,
+            color_label: None,
+            content_id: None,
+            w: None,
+            h: None,
+            mtime: Some(1_760_000_100),
+            from_key: None,
+        },
+    )
+    .unwrap();
+    publish_pending(&dock_db, &s3, &bucket).await.unwrap();
+
+    let worker_state = tempfile::tempdir().unwrap();
+    let s3_cfg = g.s3_config();
+    let worker = Worker::open(&WorkerConfig {
+        state_dir: Some(worker_state.path().to_path_buf()),
+        endpoint: s3_cfg.endpoint,
+        bucket: bucket.clone(),
+        region: s3_cfg.region,
+        access_key_id: s3_cfg.access_key_id,
+        secret_access_key: s3_cfg.secret_access_key,
+    })
+    .unwrap();
+
+    let report = worker::run_cycle(&worker, &CycleOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        report.previews_backfilled,
+        vec![rk.clone()],
+        "corrupt existing preview must not be marked reconciled; worker must regenerate it"
+    );
+    assert_eq!(report.previews_put, 1);
+
+    let repaired = s3
+        .get_object(&bucket, &preview_key(&cid), None)
+        .await
+        .unwrap()
+        .body
+        .collect_capped(1024 * 1024)
+        .await
+        .unwrap();
+    assert!(
+        validate_proxy_dng(&repaired).is_ok(),
+        "regenerated preview in S3 must pass proxy DNG validation"
+    );
 }
