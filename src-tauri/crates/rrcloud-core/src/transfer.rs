@@ -2714,12 +2714,28 @@ pub fn install_cached_stub_preview(
     content_id: &ContentId,
     bytes: &[u8],
 ) -> Result<(), TransferError> {
+    install_cached_stub_preview_inner(previews_dir, content_id, bytes, None)
+}
+
+fn install_cached_stub_preview_inner(
+    previews_dir: &Path,
+    content_id: &ContentId,
+    bytes: &[u8],
+    cancel: Option<&CancelFlag>,
+) -> Result<(), TransferError> {
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(TransferError::Cancelled);
+    }
     std::fs::create_dir_all(previews_dir).map_err(|e| io_err(previews_dir, e))?;
     let dest = stub_preview_path(previews_dir, content_id);
     let tmp = write_temp_sibling(&dest, bytes)?;
     let _guard = PREVIEW_CACHE_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(TransferError::Cancelled);
+    }
     if let Err(e) = std::fs::rename(&tmp, &dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(&dest, e));
@@ -3199,6 +3215,16 @@ fn stub_preview_missing_marker(previews_dir: &Path, content_id: &ContentId) -> P
     previews_dir.join(format!("{}.noproxy", content_id.as_str()))
 }
 
+/// `true` when a recent `.noproxy` negative-cache marker for `content_id` is
+/// still within [`STUB_THUMB_RETRY_AFTER`], so an on-demand fetch will return
+/// [`PreviewFetch::Throttled`] without hitting the network.
+pub fn stub_preview_is_throttled(previews_dir: &Path, content_id: &ContentId) -> bool {
+    marker_is_fresh(
+        &stub_preview_missing_marker(previews_dir, content_id),
+        STUB_THUMB_RETRY_AFTER,
+    )
+}
+
 /// The outcome of one [`fetch_stub_preview`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewFetch {
@@ -3524,11 +3550,18 @@ async fn fetch_stub_preview_admitted(
     let output = match got {
         Ok(output) => output,
         Err(e) if e.is_no_such_key() => {
+            if cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
             touch_marker(&marker);
             return Ok(PreviewAttempt::Done(PreviewFetch::NotPublished));
         }
         Err(e) => return Err(e.into()),
     };
+
+    if cancel.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
 
     // Rejections that are a property of the stored object — over the lane's
     // cap, or not a valid proxy DNG — are remembered behind the `.noproxy`
@@ -3537,6 +3570,9 @@ async fn fetch_stub_preview_admitted(
     // every cycle, so the older valid previews behind them are never reached.
     let declared = output.content_length;
     if declared > MAX_STUB_PREVIEW_BYTES as u64 {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
         touch_marker(&marker);
         return Err(S3Error::BodyCapExceeded {
             cap: MAX_STUB_PREVIEW_BYTES,
@@ -3544,6 +3580,9 @@ async fn fetch_stub_preview_admitted(
         .into());
     }
     if remaining.as_deref().is_some_and(|rem| declared > *rem) {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
         write_size_hint(&preview_size_hint_path(previews_dir, content_id), declared);
         return Ok(PreviewAttempt::OverBudget);
     }
@@ -3552,6 +3591,9 @@ async fn fetch_stub_preview_admitted(
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(TransferError::Cancelled),
         Err(e) => {
+            if cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
             if is_body_cap_exceeded(&e) {
                 touch_marker(&marker);
             }
@@ -3564,6 +3606,9 @@ async fn fetch_stub_preview_admitted(
     if crate::proxy::validate_proxy_dng(&bytes).is_err()
         || crate::proxy::read_as_shot_exposure(&bytes).is_none()
     {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
         touch_marker(&marker);
         return Err(TransferError::PreviewInvalid {
             content_id: content_id.clone(),
@@ -3578,7 +3623,7 @@ async fn fetch_stub_preview_admitted(
         write_size_hint(&preview_size_hint_path(previews_dir, content_id), len);
         return Ok(PreviewAttempt::OverBudget);
     }
-    install_cached_stub_preview(previews_dir, content_id, &bytes)?;
+    install_cached_stub_preview_inner(previews_dir, content_id, &bytes, Some(cancel))?;
     if let Some(rem) = remaining {
         *rem -= len;
     }
@@ -4522,26 +4567,63 @@ pub fn retire_medium_alias_generation_locked(alias_path: &Path) -> u64 {
 }
 
 /// Verifies under [`with_medium_alias_lock`] that `alias_path` is still a live
-/// file on disk and initializes its generation if not yet tracked (returning
-/// `false` if an eviction unlinked `alias_path` concurrently).
-pub fn ensure_medium_alias_generation(alias_path: &Path) -> bool {
+/// file on disk and returns its tracked generation (initializing one if not yet
+/// tracked), or `None` if an eviction unlinked `alias_path` concurrently.
+pub fn ensure_medium_alias_generation_value(alias_path: &Path) -> Option<u64> {
     with_medium_alias_lock(alias_path, || {
         if !alias_path.is_file() {
             let mut reg = medium_alias_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             reg.generations.remove(alias_path);
-            return false;
+            return None;
         }
         let mut reg = medium_alias_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !reg.generations.contains_key(alias_path) {
-            let gen = next_medium_alias_generation();
-            reg.generations.insert(alias_path.to_path_buf(), gen);
+        if let Some(&gen) = reg.generations.get(alias_path) {
+            return Some(gen);
         }
-        true
+        let gen = next_medium_alias_generation();
+        reg.generations.insert(alias_path.to_path_buf(), gen);
+        Some(gen)
     })
+}
+
+/// Verifies under [`with_medium_alias_lock`] that `alias_path` is still a live
+/// file on disk and initializes its generation if not yet tracked (returning
+/// `false` if an eviction unlinked `alias_path` concurrently).
+pub fn ensure_medium_alias_generation(alias_path: &Path) -> bool {
+    ensure_medium_alias_generation_value(alias_path).is_some()
+}
+
+/// Whether `alias_path` currently has a live entry in the in-memory medium
+/// thumbnail generation registry.
+pub fn has_tracked_medium_alias_generation(alias_path: &Path) -> bool {
+    medium_alias_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .generations
+        .contains_key(alias_path)
+}
+
+/// Removes every in-memory generation and seeded-alias entry whose alias path
+/// lies under `cache_dir` (called when the host app clears its entire thumbnail
+/// disk cache).
+pub fn clear_medium_alias_registry_under(cache_dir: &Path) {
+    let mut reg = medium_alias_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.generations.retain(|p, _| !p.starts_with(cache_dir));
+    let removed_aliases: Vec<PathBuf> = reg
+        .by_alias
+        .keys()
+        .filter(|p| p.starts_with(cache_dir))
+        .cloned()
+        .collect();
+    for alias in removed_aliases {
+        let _ = remove_alias_from_registry(&mut reg, &alias);
+    }
 }
 
 /// Returns the generation for `alias_path` to attach to `thumbnail-generated`.
@@ -5595,16 +5677,40 @@ async fn finalize_install(
     Ok(())
 }
 
-/// Cooperative cancellation for the pump, with no new dependency (an
-/// `Arc<AtomicBool>`; `tokio_util`'s CancellationToken deliberately not
-/// pulled in). Cloning shares the flag.
-#[derive(Debug, Clone, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
+/// Cooperative cancellation for the pump and on-demand editor fetches, with no
+/// new dependency (`Arc<AtomicBool>` plus an optional synchronous predicate;
+/// `tokio_util`'s CancellationToken deliberately not pulled in). Cloning shares
+/// both the flag and any attached predicate.
+#[derive(Clone, Default)]
+pub struct CancelFlag {
+    flag: Arc<AtomicBool>,
+    predicate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for CancelFlag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelFlag")
+            .field("cancelled", &self.is_cancelled())
+            .field("has_predicate", &self.predicate.is_some())
+            .finish()
+    }
+}
 
 impl CancelFlag {
     /// A fresh, uncancelled flag.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a cancellation flag that also evaluates `predicate` synchronously
+    /// on every [`Self::is_cancelled`] check (e.g. checking an editor load
+    /// generation counter directly before validating or committing a preview or
+    /// writing a marker on the same thread).
+    pub fn with_predicate(predicate: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            predicate: Some(Arc::new(predicate)),
+        }
     }
 
     /// Requests cancellation: the pump stops admitting new items, and
@@ -5614,12 +5720,22 @@ impl CancelFlag {
     /// and the item's state CAS is the queue-row-rebuild case
     /// [`recover_interrupted`] covers).
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.flag.store(true, Ordering::SeqCst);
     }
 
-    /// Whether cancellation was requested.
+    /// Whether cancellation was requested (either explicitly via [`Self::cancel`]
+    /// or via an attached synchronous predicate).
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        if self.flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Some(ref pred) = self.predicate {
+            if pred() {
+                self.flag.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
     }
 }
 

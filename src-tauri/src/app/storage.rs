@@ -196,6 +196,16 @@ impl CacheEntries {
     }
 
     pub fn evict(self, limit: u64, target: u64, keep: impl Fn(&CacheEntry) -> bool) -> u64 {
+        self.evict_with(limit, target, keep, |path| fs::remove_file(path).is_ok())
+    }
+
+    pub fn evict_with(
+        self,
+        limit: u64,
+        target: u64,
+        keep: impl Fn(&CacheEntry) -> bool,
+        mut remove: impl FnMut(&Path) -> bool,
+    ) -> u64 {
         let mut total = self.total;
         if total <= limit {
             return total;
@@ -210,7 +220,7 @@ impl CacheEntries {
                 continue;
             }
             for (path, len) in &entry.files {
-                if fs::remove_file(path).is_ok() {
+                if remove(path) {
                     total = total.saturating_sub(*len);
                 }
             }
@@ -272,9 +282,12 @@ fn prune_thumbnails(dir: &Path, limit_bytes: u64, session_start: SystemTime) -> 
             .to_string();
         entries.add(key, path, &meta);
     }
-    entries.evict(limit_bytes, limit_bytes / 10 * 9, |entry| {
-        entry.last_used >= session_start
-    })
+    entries.evict_with(
+        limit_bytes,
+        limit_bytes / 10 * 9,
+        |entry| entry.last_used >= session_start,
+        crate::sync::hooks::remove_cached_thumbnail_file,
+    )
 }
 
 #[derive(Serialize)]

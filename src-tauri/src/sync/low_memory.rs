@@ -769,6 +769,109 @@ pub fn publish_loaded_image(
     Ok(())
 }
 
+/// Validates under `EDITOR_SESSION_GATE` that `session_id` is still the active
+/// unclosed editor session and `expected_path` (when supplied) matches the
+/// currently loaded `original_image`, returning the `load_image_generation`
+/// captured atomically under that same gate.
+pub fn admit_editor_preview_job(
+    state: &AppState,
+    expected_path: Option<&str>,
+    session_id: Option<u64>,
+) -> Result<usize, String> {
+    let gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !gate.can_publish(session_id) {
+        return Err("Superseded or worker failed".to_string());
+    }
+    let loaded_guard = state
+        .original_image
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(loaded) = loaded_guard.as_ref() else {
+        return Err("No original image loaded".to_string());
+    };
+    if expected_path.is_some_and(|p| p != loaded.path) {
+        return Err("Superseded or worker failed".to_string());
+    }
+    Ok(state.load_image_generation.load(Ordering::SeqCst))
+}
+
+/// Atomically snapshots `(original_image, load_image_generation)` under
+/// `EDITOR_SESSION_GATE` while verifying `session_id` is still allowed to
+/// publish, so an editor switch or Low-RAM teardown cannot bump
+/// `load_image_generation` between cloning the image and reading its generation.
+pub fn snapshot_editor_image(
+    state: &AppState,
+    session_id: Option<u64>,
+) -> Result<(LoadedImage, usize), String> {
+    let gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !gate.can_publish(session_id) {
+        return Err("Load cancelled".to_string());
+    }
+    let loaded = state
+        .original_image
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "No original image loaded".to_string())?;
+    let generation = state.load_image_generation.load(Ordering::SeqCst);
+    Ok((loaded, generation))
+}
+
+/// Atomically snapshots `(original_image, load_image_generation)` for a queued
+/// preview worker job under `EDITOR_SESSION_GATE`, verifying `expected_session_id`,
+/// `expected_generation`, and `expected_path`.
+pub fn snapshot_preview_job_image(
+    state: &AppState,
+    expected_generation: Option<usize>,
+    expected_path: Option<&str>,
+    expected_session_id: Option<u64>,
+) -> Result<(LoadedImage, usize), String> {
+    let gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !gate.can_publish(expected_session_id) {
+        return Err("Superseded or worker failed".to_string());
+    }
+    let generation = state.load_image_generation.load(Ordering::SeqCst);
+    if expected_generation.is_some_and(|g| g != generation) {
+        return Err("Superseded or worker failed".to_string());
+    }
+    let loaded = state
+        .original_image
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "No original image loaded".to_string())?;
+    if expected_path.is_some_and(|p| p != loaded.path) {
+        return Err("Superseded or worker failed".to_string());
+    }
+    Ok((loaded, generation))
+}
+
+/// Returns `true` while both `expected_generation` and `session_id` remain
+/// live under `EDITOR_SESSION_GATE`.
+pub fn can_publish_editor_render(
+    state: &AppState,
+    expected_generation: Option<usize>,
+    session_id: Option<u64>,
+) -> bool {
+    if expected_generation.is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+    {
+        return false;
+    }
+    let gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !gate.can_publish(session_id) {
+        return false;
+    }
+    expected_generation.is_none_or(|g| state.load_image_generation.load(Ordering::SeqCst) == g)
+}
+
 /// Whether the cancel token a decode was started with (the shared
 /// `load_image_generation` counter plus the generation the load was admitted
 /// at) has been invalidated by a newer load or a Low-RAM teardown.
@@ -1713,5 +1816,26 @@ mod tests {
             session.image.as_ref().map(|i| i.path.as_str()),
             Some("/lib/photo.nef")
         );
+    }
+
+    #[test]
+    fn closed_session_cannot_publish_after_same_photo_reopens() {
+        let mut gate = EditorSessionGate::default();
+        let ep = gate.next_epoch();
+        let s1 = ep * SESSION_EPOCH_STRIDE + 1;
+        let s2 = ep * SESSION_EPOCH_STRIDE + 2;
+
+        assert!(gate.try_enter(Some(s1)));
+        assert!(gate.can_publish(Some(s1)));
+
+        // Session 1 closes and Session 2 reopens the same photo.
+        assert!(gate.note_leave(Some(s1)));
+        assert!(!gate.can_publish(Some(s1)));
+        assert!(gate.try_enter(Some(s2)));
+        assert!(
+            !gate.can_publish(Some(s1)),
+            "delayed adjustment/uncropped render from s1 must be rejected after s2 reopens"
+        );
+        assert!(gate.can_publish(Some(s2)));
     }
 }

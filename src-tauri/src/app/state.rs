@@ -262,6 +262,7 @@ pub struct PreviewJob {
     pub active_waveform_channel: Option<String>,
     pub load_generation: usize,
     pub expected_path: Option<String>,
+    pub session_id: Option<u64>,
     pub responder: tokio::sync::oneshot::Sender<Vec<u8>>,
 }
 

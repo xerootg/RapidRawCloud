@@ -164,12 +164,13 @@ pub fn save_metadata_and_update_thumbnail(
             None,
         );
 
-        if let Some((small_path, medium_path, rating, is_edited)) = result {
+        if let Some((small_path, medium_path, rating, is_edited, generation)) = result {
             emit_thumbnail_generated(
                 &app_handle_clone,
                 &path_clone,
                 &small_path,
                 &medium_path,
+                generation,
                 rating,
                 is_edited,
             );
@@ -474,12 +475,13 @@ async fn update_sidecars_from_images(
                 None,
             );
 
-            if let Some((small_path, medium_path, rating, is_edited)) = result {
+            if let Some((small_path, medium_path, rating, is_edited, generation)) = result {
                 emit_thumbnail_generated(
                     &app_handle,
                     path,
                     &small_path,
                     &medium_path,
+                    generation,
                     rating,
                     is_edited,
                 );

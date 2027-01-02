@@ -18,7 +18,13 @@ import { Invokes } from '../types/invokes';
 import { Panel } from '../types/ui';
 import { debouncedSave, getOriginalAdjustments } from './useEditorActions';
 import { globalImageCache, releasePreviewUrl } from '../utils/ImageLRUCache';
-import { currentEditorSessionId, isEditorSessionOpen, prepareAdjustmentsPayload } from '../utils/backendPayload';
+import {
+  currentEditorSessionId,
+  invokeApplyAdjustments,
+  invokeGenerateUncroppedPreview,
+  isEditorSessionOpen,
+  prepareAdjustmentsPayload,
+} from '../utils/backendPayload';
 import { calculateTargetResolution, getVisibleImageRegion } from '../utils/previewResolution';
 import { getDevicePixelRatio } from '../utils/displayScale';
 
@@ -119,6 +125,7 @@ export function useImageProcessing(
 
       const targetPath = image.path;
       const sessionId = currentEditorSessionId(targetPath);
+      if (sessionId === null) return;
       const originalAdjustments = getOriginalAdjustments(currentAdjustments);
       const { useWgpuRenderer, hdrDisplay, gainMapMode, displayColorMode, displayIccProfile, wideGamutPreview } =
         useSettingsStore.getState().appSettings ?? {};
@@ -140,17 +147,20 @@ export function useImageProcessing(
 
       const { payload, markSent } = prepareAdjustmentsPayload(originalAdjustments);
       try {
-        const buffer: ArrayBuffer = await invoke(Invokes.ApplyAdjustments, {
-          jsAdjustments: payload,
-          original: true,
-          isInteractive: false,
-          targetResolution: targetRes || null,
-          roi: null,
-          requestAnalytics: false,
-          computeWaveform: false,
-          activeWaveformChannel: null,
-          expectedPath: targetPath,
-        });
+        const buffer = await invokeApplyAdjustments<ArrayBuffer>(
+          {
+            jsAdjustments: payload,
+            original: true,
+            isInteractive: false,
+            targetResolution: targetRes || null,
+            roi: null,
+            requestAnalytics: false,
+            computeWaveform: false,
+            activeWaveformChannel: null,
+            expectedPath: targetPath,
+          },
+          sessionId,
+        );
         markSent();
 
         const liveEditor = useEditorStore.getState();
@@ -187,23 +197,27 @@ export function useImageProcessing(
       if (!currentPath) return;
 
       const sessionId = currentEditorSessionId(currentPath);
+      if (sessionId === null) return;
       const { payload, markSent } = prepareAdjustmentsPayload(currentAdjustments);
 
       const jobId = ++previewJobIdRef.current;
       const roi = calculateROI();
 
       try {
-        const request = invoke<ArrayBuffer>(Invokes.ApplyAdjustments, {
-          jsAdjustments: payload,
-          original: false,
-          isInteractive: dragging,
-          targetResolution: targetRes || null,
-          roi: roi || null,
-          requestAnalytics: true,
-          computeWaveform: !!isWaveformVisible,
-          activeWaveformChannel: activeWaveformChannelRef.current || null,
-          expectedPath: currentPath,
-        });
+        const request = invokeApplyAdjustments<ArrayBuffer>(
+          {
+            jsAdjustments: payload,
+            original: false,
+            isInteractive: dragging,
+            targetResolution: targetRes || null,
+            roi: roi || null,
+            requestAnalytics: true,
+            computeWaveform: !!isWaveformVisible,
+            activeWaveformChannel: activeWaveformChannelRef.current || null,
+            expectedPath: currentPath,
+          },
+          sessionId,
+        );
         if (!dragging) renderOriginal(targetRes);
         const buffer = await request;
 
@@ -343,16 +357,13 @@ export function useImageProcessing(
           const requestedImage = useEditorStore.getState().selectedImage;
           if (!requestedImage?.isReady || editorFramePending()) return;
           const sessionId = currentEditorSessionId(requestedImage.path);
+          if (sessionId === null) return;
           const jobId = ++uncroppedJobIdRef.current;
           const { payload, markSent } = prepareAdjustmentsPayload(adj);
-          invoke<ArrayBuffer>(Invokes.GenerateUncroppedPreview, { jsAdjustments: payload, targetResolution })
+          invokeGenerateUncroppedPreview<ArrayBuffer>({ jsAdjustments: payload, targetResolution }, sessionId)
             .then(async (buffer) => {
               markSent();
-              if (
-                !buffer ||
-                buffer.byteLength === 0 ||
-                (sessionId !== null && !isEditorSessionOpen(sessionId, requestedImage.path))
-              ) {
+              if (!buffer || buffer.byteLength === 0 || !isEditorSessionOpen(sessionId, requestedImage.path)) {
                 return;
               }
               const url = URL.createObjectURL(new Blob([buffer], { type: 'image/jpeg' }));
@@ -362,7 +373,7 @@ export function useImageProcessing(
               if (
                 jobId < latestUncroppedJobIdRef.current ||
                 useEditorStore.getState().selectedImage?.path !== requestedImage.path ||
-                (sessionId !== null && !isEditorSessionOpen(sessionId, requestedImage.path))
+                !isEditorSessionOpen(sessionId, requestedImage.path)
               ) {
                 URL.revokeObjectURL(url);
                 return;
@@ -373,7 +384,11 @@ export function useImageProcessing(
                 return { uncroppedAdjustedPreviewUrl: url };
               });
             })
-            .catch(console.error);
+            .catch((err) => {
+              if (err !== 'Load cancelled') {
+                console.error(err);
+              }
+            });
         },
         30,
         { leading: true, trailing: true },

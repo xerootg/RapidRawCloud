@@ -518,6 +518,122 @@ pub fn publish_loaded_image(
     }
 }
 
+/// Validates an incoming `apply_adjustments` request against the active editor
+/// session and loaded image path under the editor session lock, returning the
+/// `load_image_generation` captured atomically under that lock.
+pub fn admit_editor_preview_job(
+    state: &crate::app::state::AppState,
+    expected_path: Option<&str>,
+    session_id: Option<u64>,
+) -> Result<usize, String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::admit_editor_preview_job(state, expected_path, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        let loaded_guard = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(loaded) = loaded_guard.as_ref() else {
+            return Err("No original image loaded".to_string());
+        };
+        if expected_path.is_some_and(|p| p != loaded.path) {
+            return Err("Superseded or worker failed".to_string());
+        }
+        Ok(state.load_image_generation.load(Ordering::SeqCst))
+    }
+}
+
+/// Atomically snapshots `(original_image, load_image_generation)` under the
+/// editor session lock for `generate_uncropped_preview` while checking
+/// `session_id`.
+pub fn snapshot_editor_image(
+    state: &crate::app::state::AppState,
+    session_id: Option<u64>,
+) -> Result<(crate::app::state::LoadedImage, usize), String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::snapshot_editor_image(state, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        let loaded = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "No original image loaded".to_string())?;
+        let generation = state.load_image_generation.load(Ordering::SeqCst);
+        Ok((loaded, generation))
+    }
+}
+
+/// Atomically snapshots `(original_image, load_image_generation)` for a queued
+/// preview worker job under the editor session lock.
+pub fn snapshot_preview_job_image(
+    state: &crate::app::state::AppState,
+    expected_generation: Option<usize>,
+    expected_path: Option<&str>,
+    expected_session_id: Option<u64>,
+) -> Result<(crate::app::state::LoadedImage, usize), String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::snapshot_preview_job_image(
+            state,
+            expected_generation,
+            expected_path,
+            expected_session_id,
+        )
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = expected_session_id;
+        let loaded_guard = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let generation = state.load_image_generation.load(Ordering::SeqCst);
+        if expected_generation.is_some_and(|g| g != generation) {
+            return Err("Superseded or worker failed".to_string());
+        }
+        let loaded = loaded_guard
+            .as_ref()
+            .ok_or("No original image loaded")?
+            .clone();
+        drop(loaded_guard);
+        if expected_path.is_some_and(|p| p != loaded.path) {
+            return Err("Superseded or worker failed".to_string());
+        }
+        Ok((loaded, generation))
+    }
+}
+
+/// Returns `true` when an in-flight editor preview / uncropped render is still
+/// allowed to publish for `(expected_generation, session_id)`.
+pub fn can_publish_editor_render(
+    state: &crate::app::state::AppState,
+    expected_generation: Option<usize>,
+    session_id: Option<u64>,
+) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::can_publish_editor_render(state, expected_generation, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        expected_generation.is_none_or(|g| state.load_image_generation.load(Ordering::SeqCst) == g)
+    }
+}
+
 /// Removes an unusable cached `.pxy.dng` file so a failed proxy read/decode is
 /// treated as a cache miss and falls back to the original load path.
 pub fn invalidate_proxy_handle(handle: &ProxyHandle) {
@@ -843,7 +959,7 @@ pub fn proxy_as_shot(proxy_bytes: &[u8]) -> Option<crate::decode::as_shot::AsSho
 
 /// The grid thumbnails for the cloud stub at `image_path`, surfaced into the
 /// webview thumbnail cache under the exact key the generator looks up
-/// (§3.5 thumb seeding): `Some((small, medium))` cache paths when the
+/// (§3.5 thumb seeding): `Some((small, medium, generation))` cache paths when the
 /// bucket's worker-generated `_small`/`_medium` JPEGs are (or could just
 /// now be) fetched for it, `None` when sync is off, the path is not a stub,
 /// the stub's content identity is unknown, or the preview worker has not
@@ -854,7 +970,7 @@ pub fn stub_thumbnails(
     image_path: &Path,
     cache_thumbnails_dir: &Path,
     force_regenerate: bool,
-) -> Option<(PathBuf, PathBuf)> {
+) -> Option<(PathBuf, PathBuf, Option<u64>)> {
     #[cfg(feature = "sync")]
     {
         imp::stub_thumbnails(image_path, cache_thumbnails_dir, force_regenerate)
@@ -885,33 +1001,47 @@ pub fn is_transient_still_decode_error(error: &str) -> bool {
 
 /// Validates a thumbnail worker disk-cache hit on `medium_path` under the
 /// per-alias lock, refreshes any durable stub medium thumbnail mtime for
-/// `image_path`, and ensures `medium_path`'s live generation is initialized
-/// (returning `false` if `medium_path` was unlinked concurrently).
-pub fn note_thumbnail_cache_hit(image_path: &Path, medium_path: &Path) -> bool {
+/// `image_path`, and returns `(true, generation)` captured while holding the
+/// lock (or `(false, None)` if `medium_path` was unlinked concurrently).
+pub fn note_thumbnail_cache_hit(image_path: &Path, medium_path: &Path) -> (bool, Option<u64>) {
     #[cfg(feature = "sync")]
     {
         imp::touch_stub_medium_thumb(image_path);
-        rrcloud_core::transfer::ensure_medium_alias_generation(medium_path)
+        let generation = rrcloud_core::transfer::ensure_medium_alias_generation_value(medium_path);
+        (generation.is_some(), generation)
     }
     #[cfg(not(feature = "sync"))]
     {
         let _ = (image_path, medium_path);
-        true
+        (true, None)
     }
 }
 
-/// Monotonic generation token for `medium_path` attached to
-/// `thumbnail-generated` payloads so delayed `sync-medium-thumbnails-evicted`
-/// notifications never clear a newer recreation at the same cache path.
-pub fn medium_thumbnail_generation(medium_path: &Path) -> Option<u64> {
+/// Unlinks a file from `$APPCACHE/thumbnails` during normal disk-cache pruning
+/// (`app::storage::prune_thumbnails`), retiring its medium-thumbnail generation
+/// and any seeded-alias record under the per-alias lock when `path` is a
+/// `*_medium.jpg` entry.
+pub fn remove_cached_thumbnail_file(path: &Path) -> bool {
     #[cfg(feature = "sync")]
     {
-        rrcloud_core::transfer::current_medium_alias_generation(medium_path)
+        imp::remove_cached_thumbnail_file(path)
     }
     #[cfg(not(feature = "sync"))]
     {
-        let _ = medium_path;
-        None
+        std::fs::remove_file(path).is_ok()
+    }
+}
+
+/// Drops all in-memory medium-thumbnail generation and alias entries under
+/// `thumb_cache_dir` when the user clears the entire thumbnail disk cache.
+pub fn on_thumbnail_cache_cleared(thumb_cache_dir: &Path) {
+    #[cfg(feature = "sync")]
+    {
+        imp::on_thumbnail_cache_cleared(thumb_cache_dir);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = thumb_cache_dir;
     }
 }
 
@@ -928,16 +1058,18 @@ pub fn touch_stub_medium_thumb(image_path: &Path) {
 
 /// Writes a locally rendered `$APPCACHE/thumbnails/<hash>_medium.jpg` under the
 /// per-alias lock so writing a hydrated/local medium thumbnail never truncates
-/// an old hardlink in place or races an eviction pass, and clears any old
-/// stub-alias ownership record for `medium_path`.
-pub fn write_local_medium_thumbnail(medium_path: &Path, medium_data: &[u8]) {
+/// an old hardlink in place or races an eviction pass, clears any old
+/// stub-alias ownership record for `medium_path`, and returns the minted
+/// generation token captured before releasing the lock.
+pub fn write_local_medium_thumbnail(medium_path: &Path, medium_data: &[u8]) -> Option<u64> {
     #[cfg(feature = "sync")]
     {
-        imp::write_local_medium_thumbnail(medium_path, medium_data);
+        Some(imp::write_local_medium_thumbnail(medium_path, medium_data))
     }
     #[cfg(not(feature = "sync"))]
     {
         let _ = std::fs::write(medium_path, medium_data);
+        None
     }
 }
 
@@ -1689,7 +1821,7 @@ mod imp {
         image_path: &Path,
         cache_thumbnails_dir: &Path,
         force_regenerate: bool,
-    ) -> Option<(PathBuf, PathBuf)> {
+    ) -> Option<(PathBuf, PathBuf, Option<u64>)> {
         // §3.5 thumb seeding for cloud stubs: link (fetching on demand) the
         // bucket's thumbs into the webview cache. No configured manager ⇒
         // `None`, so the generator's placeholder path is unchanged.
@@ -1704,7 +1836,7 @@ mod imp {
         }
     }
 
-    pub fn write_local_medium_thumbnail(medium_path: &Path, medium_data: &[u8]) {
+    pub fn write_local_medium_thumbnail(medium_path: &Path, medium_data: &[u8]) -> u64 {
         rrcloud_core::transfer::with_medium_alias_lock(medium_path, || {
             let _ = std::fs::remove_file(medium_path);
             let _ = std::fs::write(medium_path, medium_data);
@@ -1713,8 +1845,51 @@ mod imp {
             } else {
                 rrcloud_core::transfer::clear_seeded_medium_alias_locked(None, medium_path);
             }
-            let _ = rrcloud_core::transfer::bump_medium_alias_generation_locked(medium_path);
+            rrcloud_core::transfer::bump_medium_alias_generation_locked(medium_path)
+        })
+    }
+
+    pub fn remove_cached_thumbnail_file(path: &Path) -> bool {
+        let is_medium = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("_medium.jpg"));
+        if !is_medium {
+            return std::fs::remove_file(path).is_ok();
+        }
+        let (removed, evicted) = rrcloud_core::transfer::with_medium_alias_lock(path, || {
+            let removed = match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return (false, None),
+            };
+            let generation = rrcloud_core::transfer::retire_medium_alias_generation_locked(path);
+            let image_path = if let Some(mgr) = global_manager() {
+                mgr.take_seeded_medium_alias_locked(path)
+            } else {
+                rrcloud_core::transfer::clear_seeded_medium_alias_locked(None, path);
+                None
+            };
+            let evicted = removed.then(|| rrcloud_core::transfer::EvictedMediumAlias {
+                alias_path: path.to_path_buf(),
+                image_path,
+                generation,
+            });
+            (removed, evicted)
         });
+        if let Some(evicted) = evicted
+            && let Some(mgr) = global_manager()
+        {
+            mgr.emit_evicted_medium_aliases(vec![evicted]);
+        }
+        removed
+    }
+
+    pub fn on_thumbnail_cache_cleared(thumb_cache_dir: &Path) {
+        rrcloud_core::transfer::clear_medium_alias_registry_under(thumb_cache_dir);
+        if let Some(mgr) = global_manager() {
+            mgr.clear_seeded_medium_aliases_under(thumb_cache_dir);
+        }
     }
 
     pub fn stub_medium_thumb_bytes(image_path: &Path) -> Option<Vec<u8>> {

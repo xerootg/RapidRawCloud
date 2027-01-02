@@ -3530,3 +3530,122 @@ async fn thumb_pump_replaces_older_unpinned_mediums_and_remote_size_hints_expire
         "local backfill hint must remain persistent across hint expiry windows"
     );
 }
+
+#[tokio::test]
+async fn cancel_predicate_aborts_preview_commit_and_marker_writes_synchronously() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("preview-sync-cancel");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let opts = PutObjectOptions::default();
+
+    // 1. Valid preview whose `CancelFlag::with_predicate` trips right as the
+    // body finishes downloading (before validation / disk install): must return
+    // `Cancelled` without writing `.pxy.dng` or `.noproxy`.
+    let proxy_bytes = valid_proxy_bytes();
+    let (_, cid_valid) = cid_of(b"valid-proxy-cancelled-before-commit");
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid_valid),
+        Bytes::from(proxy_bytes),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    // Poll sequence inside `fetch_stub_preview_admitted`:
+    // 1: initial check before create_dir_all
+    // 2: `until_cancelled` poll before `get_object`
+    // 3: `until_cancelled` poll before first `body.try_next()`
+    // 4: `until_cancelled` poll before EOF `body.try_next()`
+    // 5: synchronous check after `collect_capped_cancellable` / before install!
+    let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let checks_cl = std::sync::Arc::clone(&checks);
+    let cancel_after_body = CancelFlag::with_predicate(move || {
+        checks_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 4
+    });
+    let res = rrcloud_core::transfer::fetch_stub_preview_cancellable(
+        &s3,
+        &bucket,
+        previews.path(),
+        &cid_valid,
+        &cancel_after_body,
+    )
+    .await;
+    assert!(
+        matches!(res, Err(rrcloud_core::transfer::TransferError::Cancelled)),
+        "expected Cancelled, got {res:?}"
+    );
+    assert!(!stub_preview_path(previews.path(), &cid_valid).exists());
+    assert!(!rrcloud_core::transfer::stub_preview_is_throttled(
+        previews.path(),
+        &cid_valid
+    ));
+
+    // 2. Missing remote preview cancelled before `touch_marker(&marker)`: must
+    // return `Cancelled` without writing `.noproxy`.
+    let (_, cid_missing) = cid_of(b"missing-remote-preview");
+    let checks_missing = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let checks_missing_cl = std::sync::Arc::clone(&checks_missing);
+    let cancel_on_404 = CancelFlag::with_predicate(move || {
+        checks_missing_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2
+    });
+    let res_404 = rrcloud_core::transfer::fetch_stub_preview_cancellable(
+        &s3,
+        &bucket,
+        previews.path(),
+        &cid_missing,
+        &cancel_on_404,
+    )
+    .await;
+    assert!(matches!(
+        res_404,
+        Err(rrcloud_core::transfer::TransferError::Cancelled)
+    ));
+    assert!(!rrcloud_core::transfer::stub_preview_is_throttled(
+        previews.path(),
+        &cid_missing
+    ));
+}
+
+#[test]
+fn medium_alias_generations_retire_on_disk_cache_unlink_and_clear() {
+    let cache = tempfile::tempdir().unwrap();
+    let alias_a = cache.path().join("aaa_medium.jpg");
+    let alias_b = cache.path().join("bbb_medium.jpg");
+    std::fs::write(&alias_a, b"jpg-a").unwrap();
+    std::fs::write(&alias_b, b"jpg-b").unwrap();
+
+    let gen_a =
+        rrcloud_core::transfer::ensure_medium_alias_generation_value(&alias_a).expect("gen a");
+    let gen_b =
+        rrcloud_core::transfer::ensure_medium_alias_generation_value(&alias_b).expect("gen b");
+    assert!(gen_a > 0 && gen_b > gen_a);
+    assert!(rrcloud_core::transfer::has_tracked_medium_alias_generation(
+        &alias_a
+    ));
+    assert!(rrcloud_core::transfer::has_tracked_medium_alias_generation(
+        &alias_b
+    ));
+
+    let retired_a = rrcloud_core::transfer::with_medium_alias_lock(&alias_a, || {
+        std::fs::remove_file(&alias_a).unwrap();
+        rrcloud_core::transfer::retire_medium_alias_generation_locked(&alias_a)
+    });
+    assert!(retired_a > gen_a);
+    assert!(
+        !rrcloud_core::transfer::has_tracked_medium_alias_generation(&alias_a),
+        "retiring a deleted disk-cache file must drop its map entry"
+    );
+    assert!(rrcloud_core::transfer::has_tracked_medium_alias_generation(
+        &alias_b
+    ));
+
+    rrcloud_core::transfer::clear_medium_alias_registry_under(cache.path());
+    assert!(
+        !rrcloud_core::transfer::has_tracked_medium_alias_generation(&alias_b),
+        "clearing the cache directory must drop remaining tracked entries under it"
+    );
+}

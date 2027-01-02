@@ -438,25 +438,75 @@ impl SyncManager {
                 .reopen_lock
                 .lock()
                 .map_err(|_| SyncError::msg("sync manager reopen lock poisoned"))?;
-            // Capture the lifecycle epoch before releasing `engine` so a
-            // racing `release_for_background()` during `open_with_bg_preempt`
-            // (which may wait up to 3s for WorkManager) is never overwritten.
-            let observed_epoch = self
-                .engine
-                .lock()
-                .map_err(|_| SyncError::msg("sync manager lock poisoned"))?
-                .epoch;
-            // Stashed before `imp::Configured::open` consumes the owned
-            // params, so a later `release_for_background` /
-            // `reacquire_after_foreground` pair (or a self-healing foreground
-            // call after a cold-start `AlreadyLocked`) can reopen the identical
-            // engine without needing them resupplied.
             let cached = (
                 settings.clone(),
                 creds.clone(),
                 sync_root.clone(),
                 state_dir.clone(),
             );
+            // Fast path for reconfiguring an already-open engine on the same
+            // `(sync_root, state_dir, bucket)` (e.g. changing
+            // `preview_budget_gb`, `preview_prefetch_months`, `cache_size_gb`,
+            // endpoint, or rotating credentials from Settings): update the live
+            // engine in place without reopening `state.redb`, so we never
+            // collide with our own redb file lock or disturb in-flight cycles.
+            // If switching to a different bucket/root/state_dir while an engine
+            // is open, cancel and release the old handle before opening the new
+            // database.
+            let (observed_epoch, existing_matching, prev_to_release) = {
+                let mut slot = self
+                    .engine
+                    .lock()
+                    .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                let observed = slot.epoch;
+                let live_candidate = slot
+                    .inner
+                    .clone()
+                    .or_else(|| slot.released_in_flight.upgrade());
+                if let Some(live) = live_candidate {
+                    if live.matches_target(&sync_root, &state_dir, &settings.bucket) {
+                        (observed, Some(live), None)
+                    } else {
+                        slot.fg_cancel.cancel();
+                        let prev = slot.inner.take();
+                        let in_flight =
+                            std::mem::replace(&mut slot.released_in_flight, Weak::new());
+                        let weak = prev.as_ref().map(Arc::downgrade).unwrap_or(in_flight);
+                        (observed, None, Some((prev, weak)))
+                    }
+                } else {
+                    (observed, None, None)
+                }
+            };
+            if let Some(live) = existing_matching {
+                live.update_in_place(settings, &creds, &state_dir, true)?;
+                let reconcile_target = {
+                    let mut slot = self
+                        .engine
+                        .lock()
+                        .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                    slot.last_config = Some(cached);
+                    slot.creds_persisted = true;
+                    self.configured.store(true, Ordering::SeqCst);
+                    if !slot.parked && slot.inner.is_none() {
+                        slot.inner = Some(Arc::clone(&live));
+                        slot.released_in_flight = Weak::new();
+                    }
+                    (!slot.parked).then_some(live)
+                };
+                if let Some(live) = reconcile_target {
+                    self.reseed_stub_mirror(&live);
+                    imp::Configured::spawn_background_preview_reconcile(&live);
+                }
+                return Ok(());
+            }
+            if let Some((prev, weak)) = prev_to_release {
+                drop(prev);
+                let deadline = std::time::Instant::now() + Self::BG_PREEMPT_WAIT;
+                while weak.strong_count() > 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(rrcloud_core::transfer::CANCEL_POLL_INTERVAL);
+                }
+            }
             let configured = match self
                 .open_with_bg_preempt(settings, creds, sync_root, state_dir, true, true)
             {
@@ -882,12 +932,15 @@ impl SyncManager {
             }
         };
         for path in seeded {
-            if let Some((small, medium)) = cfg.link_stub_thumbs_into_cache(&path, &cache_dir) {
+            if let Some((small, medium, generation)) =
+                cfg.link_stub_thumbs_into_cache_with(&path, &cache_dir, false)
+            {
                 crate::library::thumbnails::emit_thumbnail_seeded(
                     &app,
                     &path.to_string_lossy(),
                     &small.to_string_lossy(),
                     &medium.to_string_lossy(),
+                    generation,
                 );
             }
         }
@@ -1500,6 +1553,7 @@ impl SyncManager {
         cache_thumbnails_dir: &Path,
     ) -> Option<(PathBuf, PathBuf)> {
         self.stub_thumbnails_with(image_path, cache_thumbnails_dir, false)
+            .map(|(small, medium, _)| (small, medium))
     }
 
     pub fn stub_thumbnails_with(
@@ -1507,7 +1561,7 @@ impl SyncManager {
         image_path: &Path,
         cache_thumbnails_dir: &Path,
         force_regenerate: bool,
-    ) -> Option<(PathBuf, PathBuf)> {
+    ) -> Option<(PathBuf, PathBuf, Option<u64>)> {
         #[cfg(feature = "sync")]
         {
             let cfg = self.configured().ok()?;
@@ -1566,18 +1620,46 @@ impl SyncManager {
     }
 
     pub fn clear_seeded_medium_alias_locked(&self, alias_path: &Path) {
+        let _ = self.take_seeded_medium_alias_locked(alias_path);
+    }
+
+    pub fn take_seeded_medium_alias_locked(&self, alias_path: &Path) -> Option<PathBuf> {
         #[cfg(feature = "sync")]
         {
             if let Some(cfg) = self.live_configured() {
-                cfg.clear_seeded_medium_alias_locked(alias_path);
+                cfg.take_seeded_medium_alias_locked(alias_path)
             } else {
                 rrcloud_core::transfer::clear_seeded_medium_alias_locked(None, alias_path);
+                None
             }
         }
         #[cfg(not(feature = "sync"))]
         {
             let _ = alias_path;
+            None
         }
+    }
+
+    pub fn clear_seeded_medium_aliases_under(&self, cache_dir: &Path) {
+        #[cfg(feature = "sync")]
+        {
+            if let Some(cfg) = self.live_configured() {
+                cfg.clear_seeded_medium_aliases_under(cache_dir);
+            }
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            let _ = cache_dir;
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    pub fn emit_evicted_medium_aliases(
+        &self,
+        evicted: Vec<rrcloud_core::transfer::EvictedMediumAlias>,
+    ) {
+        let app = self.app.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        imp::Configured::emit_evicted_medium_aliases_payload(evicted, app.as_ref());
     }
 
     pub fn note_cached_preview_removed(&self, removed_bytes: u64) {
@@ -2222,14 +2304,13 @@ mod imp {
     /// lazily-probed backend profile, and the §2.5 notification counter the
     /// chokepoint tests observe.
     pub struct Configured {
-        /// Retained for the supervisor task and the command layer (next
-        /// unit); not read on the P1 cycle paths yet.
-        #[allow(dead_code)]
-        settings: SyncSettings,
+        /// Live sync settings (updated in place on `SyncManager::configure` when
+        /// reconfiguring the active `(sync_root, state_dir, bucket)`).
+        settings: std::sync::RwLock<SyncSettings>,
         sync_root: PathBuf,
         bucket: String,
         db: Arc<SyncDb>,
-        s3: Arc<S3Client>,
+        s3: std::sync::RwLock<Arc<S3Client>>,
         backend: std::sync::Mutex<Option<BackendProfile>>,
         notify_count: AtomicUsize,
         /// §2.9 meta kinds with a local edit not yet uploaded this cycle.
@@ -2410,10 +2491,10 @@ mod imp {
 
             Ok(Configured {
                 bucket: settings.bucket.clone(),
-                settings,
+                settings: std::sync::RwLock::new(settings),
                 sync_root,
                 db: Arc::new(db),
-                s3: Arc::new(s3),
+                s3: std::sync::RwLock::new(Arc::new(s3)),
                 backend: std::sync::Mutex::new(None),
                 notify_count: AtomicUsize::new(0),
                 meta_dirty: std::sync::Mutex::new(meta_dirty),
@@ -2773,6 +2854,60 @@ mod imp {
             })
         }
 
+        pub fn current_settings(&self) -> SyncSettings {
+            self.settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        pub fn s3_client(&self) -> Arc<S3Client> {
+            Arc::clone(&self.s3.read().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        pub fn matches_target(&self, sync_root: &Path, state_dir: &Path, bucket: &str) -> bool {
+            self.sync_root == sync_root
+                && self.bucket == bucket
+                && self.db.path() == state_dir.join("state.redb")
+        }
+
+        pub fn update_in_place(
+            &self,
+            settings: SyncSettings,
+            creds: &Credentials,
+            state_dir: &Path,
+            persist_creds: bool,
+        ) -> Result<(), SyncError> {
+            if persist_creds && creds.is_complete() {
+                let store = crate::sync::credentials::FileCredentialStore::new(state_dir);
+                crate::sync::credentials::CredentialStore::store(&store, creds).map_err(se)?;
+            }
+            let new_s3_cfg = S3Config {
+                endpoint: settings.endpoint.clone(),
+                region: settings.region.clone(),
+                access_key_id: creds.access_key.clone(),
+                secret_access_key: creds.secret_key.clone(),
+                connect_timeout: None,
+                read_timeout: None,
+                request_timeout: None,
+            };
+            let needs_new_s3 = {
+                let cur = self.s3_client();
+                let cur_cfg = cur.config();
+                cur_cfg.endpoint != new_s3_cfg.endpoint
+                    || cur_cfg.region != new_s3_cfg.region
+                    || cur_cfg.access_key_id != new_s3_cfg.access_key_id
+                    || cur_cfg.secret_access_key != new_s3_cfg.secret_access_key
+            };
+            if needs_new_s3 {
+                let fresh_s3 = Arc::new(S3Client::new(new_s3_cfg).map_err(se)?);
+                *self.s3.write().unwrap_or_else(|e| e.into_inner()) = fresh_s3;
+                *self.backend.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            *self.settings.write().unwrap_or_else(|e| e.into_inner()) = settings;
+            Ok(())
+        }
+
         /// The remote head of `kind`, or `None` when nothing has been
         /// published yet (§2.9). A cheap `HeadObject` — no document bytes
         /// move unless the comparison actually needs them.
@@ -2780,7 +2915,8 @@ mod imp {
             &self,
             kind: MetaKind,
         ) -> Result<Option<MetaHead>, SyncError> {
-            match self.s3.head_object(&self.bucket, kind.meta_key()).await {
+            let s3 = self.s3_client();
+            match s3.head_object(&self.bucket, kind.meta_key()).await {
                 Ok(head) => Ok(Some(Self::metadata_to_meta_head(&head.metadata)?)),
                 Err(e) if e.is_no_such_key() => Ok(None),
                 Err(e) => Err(se(e)),
@@ -2790,8 +2926,8 @@ mod imp {
         /// Downloads the current remote document bytes for `kind` (the
         /// relativized form, as uploaded — not yet localized).
         async fn fetch_remote_meta_bytes(&self, kind: MetaKind) -> Result<Vec<u8>, SyncError> {
-            let out = self
-                .s3
+            let s3 = self.s3_client();
+            let out = s3
                 .get_object(&self.bucket, kind.meta_key(), None)
                 .await
                 .map_err(se)?;
@@ -2815,8 +2951,8 @@ mod imp {
             // `put_object`'s signature without this crate naming that type
             // (not a direct dependency here — the same inference trick
             // `Default::default()` uses elsewhere in this file).
-            self.s3
-                .put_object(&self.bucket, kind.meta_key(), bytes.into(), &opts)
+            let s3 = self.s3_client();
+            s3.put_object(&self.bucket, kind.meta_key(), bytes.into(), &opts)
                 .await
                 .map_err(se)?;
             Ok(())
@@ -2894,8 +3030,8 @@ mod imp {
                 fail_if_exists: true,
                 ..PutObjectOptions::default()
             };
-            match self
-                .s3
+            let s3 = self.s3_client();
+            match s3
                 .put_object(&self.bucket, kind.meta_key(), bytes.into(), &opts)
                 .await
             {
@@ -2918,18 +3054,18 @@ mod imp {
         ) -> Result<(), SyncError> {
             let canonical_loser = meta::canonical(loser_relativized).map_err(se)?;
             let key = kind.conflict_key(&canonical_loser);
-            self.s3
-                .put_object(
-                    &self.bucket,
-                    &key,
-                    canonical_loser.into(),
-                    &PutObjectOptions {
-                        content_type: Some("application/json".to_string()),
-                        ..PutObjectOptions::default()
-                    },
-                )
-                .await
-                .map_err(se)?;
+            let s3 = self.s3_client();
+            s3.put_object(
+                &self.bucket,
+                &key,
+                canonical_loser.into(),
+                &PutObjectOptions {
+                    content_type: Some("application/json".to_string()),
+                    ..PutObjectOptions::default()
+                },
+            )
+            .await
+            .map_err(se)?;
             Ok(())
         }
 
@@ -3523,6 +3659,9 @@ mod imp {
             let dng_path = stub_preview_path(&previews, &content_id);
             let lease = self.acquire_preview_lease(&content_id);
             if !stub_preview_present(&previews, &content_id) {
+                if rrcloud_core::transfer::stub_preview_is_throttled(&previews, &content_id) {
+                    return None;
+                }
                 let fetched = {
                     let superseded = || load.is_some_and(|l| l.is_superseded());
                     let Some(_permit) = EDITOR_PREVIEW_FETCHES.acquire(&superseded) else {
@@ -3532,24 +3671,21 @@ mod imp {
                         );
                         return None;
                     };
-                    // Pre-check resident identity under the fetch permit with
-                    // token-polled chunked reads so superseded opens neither
-                    // compete on disk I/O nor waste an S3 GET.
+                    // Cheap stat preflight under the fetch permit so superseded
+                    // opens or size-modified local RAWs skip the S3 GET without
+                    // hashing a 50–100 MB file ahead of the download (full
+                    // blake3 content verification runs once after the preview
+                    // is present below).
                     if !is_placeholder
-                        && !Self::resident_matches_record_cancellable(
-                            path,
-                            &record,
-                            &content_id,
-                            load,
-                        )
+                        && !Self::resident_preflight_matches_record(path, &record, load)
                     {
                         log::debug!(
-                            "smart preview not used for {}: local file differs from tracked content or load superseded",
+                            "smart preview not used for {}: local file size differs from tracked content or load superseded",
                             path.display()
                         );
                         return None;
                     }
-                    let mut s3_config = self.s3.config().clone();
+                    let mut s3_config = self.s3_client().config().clone();
                     s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
                     s3_config.request_timeout = Some(std::time::Duration::from_secs(60));
                     let bucket = self.bucket.clone();
@@ -3561,36 +3697,19 @@ mod imp {
                     // so the bound covers the buffered body, not the wait.
                     run_blocking(async move {
                         let s3 = S3Client::new(s3_config).map_err(se)?;
-                        let cancel = CancelFlag::new();
-                        let fetch = fetch_stub_preview_cancellable(
+                        let cancel = match load_dl {
+                            Some(load) => CancelFlag::with_predicate(move || load.is_superseded()),
+                            None => CancelFlag::new(),
+                        };
+                        match fetch_stub_preview_cancellable(
                             &s3,
                             &bucket,
                             &previews_dl,
                             &cid_dl,
                             &cancel,
-                        );
-                        tokio::pin!(fetch);
-                        // The engine polls a `CancelFlag`; the editor's
-                        // cancellation is a generation counter. Bridge the
-                        // two at the engine's own poll interval.
-                        let load_superseded = async {
-                            match &load_dl {
-                                Some(load) => {
-                                    while !load.is_superseded() {
-                                        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
-                                    }
-                                }
-                                None => std::future::pending::<()>().await,
-                            }
-                        };
-                        let result = tokio::select! {
-                            result = &mut fetch => result,
-                            () = load_superseded => {
-                                cancel.cancel();
-                                fetch.await
-                            }
-                        };
-                        match result {
+                        )
+                        .await
+                        {
                             Ok(outcome) => Ok(Some(outcome)),
                             Err(TransferError::Cancelled) => Ok(None),
                             Err(e) => Err(se(e)),
@@ -3601,9 +3720,16 @@ mod imp {
                     Ok(Some(PreviewFetch::Fetched)) => {
                         let added = std::fs::metadata(&dng_path).map(|m| m.len()).unwrap_or(0);
                         self.note_preview_bytes_delta(added, 0);
+                        if load.is_some_and(|l| l.is_superseded()) {
+                            self.enforce_preview_budget(None);
+                            return None;
+                        }
                         self.enforce_preview_budget_on_open(&content_id);
                     }
                     Ok(Some(PreviewFetch::Present)) => {
+                        if load.is_some_and(|l| l.is_superseded()) {
+                            return None;
+                        }
                         self.enforce_preview_budget_on_open(&content_id);
                     }
                     Ok(Some(PreviewFetch::NotPublished | PreviewFetch::Throttled)) => return None,
@@ -3753,8 +3879,27 @@ mod imp {
             hasher.finalize().to_hex().as_str() == expected.as_str()
         }
 
+        fn resident_preflight_matches_record(
+            path: &Path,
+            record: &ItemRecord,
+            load: Option<&super::super::hooks::EditorLoadToken>,
+        ) -> bool {
+            if load.is_some_and(|l| l.is_superseded()) {
+                return false;
+            }
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            meta.is_file() && meta.len() == record.size
+        }
+
         fn preview_budget_bytes(&self) -> u64 {
-            (self.settings.preview_budget_gb as u64).saturating_mul(1024 * 1024 * 1024)
+            let gb = self
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .preview_budget_gb;
+            (gb as u64).saturating_mul(1024 * 1024 * 1024)
         }
 
         fn note_seeded_medium_alias_locked(
@@ -3763,30 +3908,55 @@ mod imp {
             alias_path: &Path,
             image_path: &Path,
             replaced_file: bool,
-        ) {
+        ) -> u64 {
             if let Ok(mut map) = self.seeded_medium_aliases.lock() {
                 map.insert(
                     alias_path.to_path_buf(),
                     (cid.clone(), image_path.to_path_buf()),
                 );
             }
-            let _ = rrcloud_core::transfer::record_seeded_medium_alias_with_gen_locked(
+            rrcloud_core::transfer::record_seeded_medium_alias_with_gen_locked(
                 &self.thumb_store_dir(),
                 cid,
                 alias_path,
                 Some(image_path),
                 replaced_file,
-            );
+            )
         }
 
-        pub fn clear_seeded_medium_alias_locked(&self, alias_path: &Path) {
-            if let Ok(mut map) = self.seeded_medium_aliases.lock() {
-                map.remove(alias_path);
-            }
+        pub fn take_seeded_medium_alias_locked(&self, alias_path: &Path) -> Option<PathBuf> {
+            let prev = self
+                .seeded_medium_aliases
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(alias_path))
+                .map(|(_, img)| img);
             rrcloud_core::transfer::clear_seeded_medium_alias_locked(
                 Some(&self.thumb_store_dir()),
                 alias_path,
             );
+            prev
+        }
+
+        pub fn clear_seeded_medium_aliases_under(&self, cache_dir: &Path) {
+            let removed: Vec<PathBuf> = match self.seeded_medium_aliases.lock() {
+                Ok(mut map) => {
+                    let keys: Vec<PathBuf> = map
+                        .keys()
+                        .filter(|p| p.starts_with(cache_dir))
+                        .cloned()
+                        .collect();
+                    for k in &keys {
+                        map.remove(k);
+                    }
+                    keys
+                }
+                Err(_) => Vec::new(),
+            };
+            let thumbs_dir = self.thumb_store_dir();
+            for alias in removed {
+                rrcloud_core::transfer::clear_seeded_medium_alias_locked(Some(&thumbs_dir), &alias);
+            }
         }
 
         pub fn flush_evicted_medium_alias_events(&self, app_override: Option<&tauri::AppHandle>) {
@@ -3798,7 +3968,7 @@ mod imp {
             Self::emit_evicted_medium_aliases_payload(drained, app_override);
         }
 
-        fn emit_evicted_medium_aliases_payload(
+        pub(super) fn emit_evicted_medium_aliases_payload(
             evicted: Vec<rrcloud_core::transfer::EvictedMediumAlias>,
             app_override: Option<&tauri::AppHandle>,
         ) {
@@ -4218,7 +4388,7 @@ mod imp {
             image_path: &Path,
             content_id: &ContentId,
         ) {
-            let mut s3_config = self.s3.config().clone();
+            let mut s3_config = self.s3_client().config().clone();
             s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
             s3_config.request_timeout = Some(std::time::Duration::from_secs(30));
             let bucket = self.bucket.clone();
@@ -4703,7 +4873,7 @@ mod imp {
                 // connections on THIS runtime, so the ranged hydrate GET makes
                 // progress. (The stub tests use a mock S3, so this only bit once
                 // real hydration against a live bucket was exercised.)
-                let s3_config = self.s3.config().clone();
+                let s3_config = self.s3_client().config().clone();
                 let bucket = self.bucket.clone();
                 let root = self.sync_root.clone();
                 let rk_dl = rk.clone();
@@ -4905,7 +5075,12 @@ mod imp {
             &self,
             on_evicted: &mut dyn FnMut(&Path),
         ) -> Result<EvictionReport, SyncError> {
-            let budget = (self.settings.cache_size_gb as u64) << 30;
+            let cache_gb = self
+                .settings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .cache_size_gb;
+            let budget = (cache_gb as u64) << 30;
             self.run_evictor_with_budget(budget, on_evicted).await
         }
 
@@ -5002,7 +5177,8 @@ mod imp {
             record: &ItemRecord,
         ) -> Result<Readback, SyncError> {
             let key = bucket_key_for(rk, Kind::Original).map_err(se)?;
-            let output = match self.s3.get_object(&self.bucket, &key, None).await {
+            let s3 = self.s3_client();
+            let output = match s3.get_object(&self.bucket, &key, None).await {
                 Ok(o) => o,
                 // A deleted / unreachable remote cannot be confirmed: keep
                 // the only good copy (the local bytes).
@@ -5289,20 +5465,12 @@ mod imp {
         /// thumbnails seed independently of `_medium.jpg` so a full or zero
         /// `preview_budget_gb` never blanks grid tiles or triggers repeated
         /// medium-thumbnail downloads.
-        pub fn link_stub_thumbs_into_cache(
-            &self,
-            image_path: &Path,
-            cache_thumbnails_dir: &Path,
-        ) -> Option<(PathBuf, PathBuf)> {
-            self.link_stub_thumbs_into_cache_with(image_path, cache_thumbnails_dir, false)
-        }
-
         pub fn link_stub_thumbs_into_cache_with(
             &self,
             image_path: &Path,
             cache_thumbnails_dir: &Path,
             force_regenerate: bool,
-        ) -> Option<(PathBuf, PathBuf)> {
+        ) -> Option<(PathBuf, PathBuf, Option<u64>)> {
             let cid = self.stub_content_id_for(image_path)?;
             let thumbs = self.thumb_store_dir();
             let previews = self.preview_store_dir();
@@ -5345,7 +5513,7 @@ mod imp {
             .into_iter()
             .find(|p| p.is_file());
 
-            let medium_linked = match durable_medium {
+            let (medium_linked, medium_generation) = match durable_medium {
                 Some(med) => {
                     let _ = rrcloud_core::mtime::set_mtime(&med, std::time::SystemTime::now());
                     match self.compute_stub_thumb_cache_path(
@@ -5357,10 +5525,10 @@ mod imp {
                             rrcloud_core::transfer::with_medium_alias_lock(&target, || {
                                 if !force_regenerate && target.is_file() {
                                     crate::app::storage::mark_used(&target);
-                                    self.note_seeded_medium_alias_locked(
+                                    let generation = self.note_seeded_medium_alias_locked(
                                         &cid, &target, image_path, false,
                                     );
-                                    target.clone()
+                                    (target.clone(), Some(generation))
                                 } else {
                                     match self.link_thumb_into_cache_at(
                                         &med,
@@ -5368,14 +5536,14 @@ mod imp {
                                         cache_thumbnails_dir,
                                     ) {
                                         Ok(p) => {
-                                            self.note_seeded_medium_alias_locked(
+                                            let generation = self.note_seeded_medium_alias_locked(
                                                 &cid, &p, image_path, true,
                                             );
-                                            p
+                                            (p, Some(generation))
                                         }
                                         Err(e) => {
                                             log::warn!("stub thumbs: link {}: {e}", med.display());
-                                            small_linked.clone()
+                                            (small_linked.clone(), None)
                                         }
                                     }
                                 }
@@ -5383,14 +5551,14 @@ mod imp {
                         }
                         Err(e) => {
                             log::warn!("stub thumbs: key {}: {e}", med.display());
-                            small_linked.clone()
+                            (small_linked.clone(), None)
                         }
                     }
                 }
-                None => small_linked.clone(),
+                None => (small_linked.clone(), None),
             };
 
-            Some((small_linked, medium_linked))
+            Some((small_linked, medium_linked, medium_generation))
         }
 
         /// Fetches the bucket thumbs for the stub at `image_path` into the
@@ -5436,7 +5604,7 @@ mod imp {
             // Bounded, unlike the cycle client: this runs on a thumbnail
             // worker thread while the grid is on screen, and an unreachable
             // endpoint must cost a visible tile seconds, not a hung worker.
-            let mut s3_config = self.s3.config().clone();
+            let mut s3_config = self.s3_client().config().clone();
             s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
             s3_config.request_timeout = Some(std::time::Duration::from_secs(30));
             let bucket = self.bucket.clone();
@@ -5488,7 +5656,7 @@ mod imp {
                     return Some(bytes);
                 }
             }
-            let mut s3_config = self.s3.config().clone();
+            let mut s3_config = self.s3_client().config().clone();
             s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
             s3_config.request_timeout = Some(std::time::Duration::from_secs(30));
             let bucket = self.bucket.clone();
@@ -5793,7 +5961,7 @@ mod imp {
             rk: &RelKey,
             record: &ItemRecord,
         ) -> Result<Readback, SyncError> {
-            let s3 = self.s3.clone();
+            let s3 = self.s3_client();
             let bucket = self.bucket.clone();
             let rk = rk.clone();
             let expected = record.blake3.clone();
@@ -5825,12 +5993,11 @@ mod imp {
         /// stale or hand-entered value) still marks retirement via a direct
         /// PUT at its marker key rather than hard-failing the action.
         pub async fn retire_device(&self, device_id: &str) -> Result<(), SyncError> {
+            let s3 = self.s3_client();
             match DeviceId::new(device_id.to_string()) {
-                Ok(did) => {
-                    rrcloud_core::compact::retire_device(self.s3.as_ref(), &self.bucket, &did)
-                        .await
-                        .map_err(se)
-                }
+                Ok(did) => rrcloud_core::compact::retire_device(s3.as_ref(), &self.bucket, &did)
+                    .await
+                    .map_err(se),
                 Err(_) => {
                     let key = format!(
                         "{}devices/{device_id}.retired",
@@ -5839,16 +6006,15 @@ mod imp {
                     // Empty marker body. `Default::default()` yields an empty
                     // `bytes::Bytes` (a dev-only dependency here, so it is not
                     // named) inferred from `put_object`'s signature.
-                    self.s3
-                        .put_object(
-                            &self.bucket,
-                            &key,
-                            Default::default(),
-                            &rrcloud_core::s3::PutObjectOptions::default(),
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(se)
+                    s3.put_object(
+                        &self.bucket,
+                        &key,
+                        Default::default(),
+                        &rrcloud_core::s3::PutObjectOptions::default(),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(se)
                 }
             }
         }
@@ -5902,7 +6068,8 @@ mod imp {
                     continue;
                 }
                 let key = bucket_key_for(&rel, Kind::Original).map_err(se)?;
-                match self.s3.head_object(&self.bucket, &key).await {
+                let s3 = self.s3_client();
+                match s3.head_object(&self.bucket, &key).await {
                     Ok(head) => {
                         // A present blob whose length no longer matches the
                         // verified size is a read-back discrepancy.
@@ -5932,9 +6099,10 @@ mod imp {
             {
                 return Ok(b);
             }
+            let s3 = self.s3_client();
             let profile = match stored_backend_profile(&self.db).map_err(se)? {
                 Some(b) => b,
-                None => probe_backend(&self.db, self.s3.as_ref(), &self.bucket)
+                None => probe_backend(&self.db, s3.as_ref(), &self.bucket)
                     .await
                     .map_err(se)?,
             };
@@ -5970,15 +6138,10 @@ mod imp {
             // P1 admission policy: quiesce every dirty item (§3.7 debounce
             // lives in the frontend flush hints, not modeled here yet).
             admit_pending(&self.db, |_, _| true).map_err(se)?;
-            let summary = pump_uploads(
-                &self.db,
-                self.s3.as_ref(),
-                cfg,
-                TRANSFER_CONCURRENCY,
-                cancel,
-            )
-            .await
-            .map_err(se)?;
+            let s3 = self.s3_client();
+            let summary = pump_uploads(&self.db, s3.as_ref(), cfg, TRANSFER_CONCURRENCY, cancel)
+                .await
+                .map_err(se)?;
             for (relkey, err) in &summary.failed {
                 log::warn!("upload failed for {relkey}: {err}");
             }
@@ -5987,7 +6150,7 @@ mod imp {
                 .into_iter()
                 .next()
                 .map(|(relkey, err)| format!("upload failed for {relkey}: {err}"));
-            publish_pending(&self.db, self.s3.as_ref(), &self.bucket)
+            publish_pending(&self.db, s3.as_ref(), &self.bucket)
                 .await
                 .map_err(se)?;
             Ok((summary.completed.len(), first_failure))
@@ -6039,9 +6202,10 @@ mod imp {
                 let mut consumer =
                     EngineConsumer::new(&self.db, self.sync_root.clone(), &mut events)
                         .map_err(se)?;
+                let s3 = self.s3_client();
                 poll_and_catch_up_with_cancel(
                     &self.db,
-                    self.s3.as_ref(),
+                    s3.as_ref(),
                     &self.bucket,
                     &mut consumer,
                     cancel,
@@ -6113,15 +6277,10 @@ mod imp {
                 };
             }
 
-            let down = pump_downloads(
-                &self.db,
-                self.s3.as_ref(),
-                &cfg,
-                TRANSFER_CONCURRENCY,
-                cancel,
-            )
-            .await
-            .map_err(se)?;
+            let s3 = self.s3_client();
+            let down = pump_downloads(&self.db, s3.as_ref(), &cfg, TRANSFER_CONCURRENCY, cancel)
+                .await
+                .map_err(se)?;
             if let Some((relkey, err)) = down.failed.into_iter().next() {
                 first_error.get_or_insert(format!("download failed for {relkey}: {err}"));
             }
@@ -6135,6 +6294,7 @@ mod imp {
             let previews_dir = self.preview_store_dir();
             let thumbs_dir = self.thumb_store_dir();
             let budget_bytes = self.preview_budget_bytes();
+            let prefetch_months = self.current_settings().preview_prefetch_months;
 
             #[cfg(unix)]
             let pre_pump_inodes = Self::snapshot_medium_inodes(&thumbs_dir, &previews_dir);
@@ -6147,13 +6307,14 @@ mod imp {
             // shared budget on medium tiles from the whole library. Small
             // grid tiles are never windowed.
             if !cancel.is_cancelled() {
+                let s3 = self.s3_client();
                 match pump_stub_thumbs_budgeted(
                     &self.db,
-                    self.s3.as_ref(),
+                    s3.as_ref(),
                     &self.bucket,
                     &thumbs_dir,
                     Some((&previews_dir, budget_bytes)),
-                    Some((self.settings.preview_prefetch_months, now_unix())),
+                    Some((prefetch_months, now_unix())),
                     cancel,
                     STUB_THUMBS_PER_CYCLE,
                 )
@@ -6195,14 +6356,17 @@ mod imp {
                 } else {
                     STUB_PREVIEWS_PER_CYCLE
                 };
+                let s3 = self.s3_client();
+                let budget_bytes = self.preview_budget_bytes();
+                let prefetch_months = self.current_settings().preview_prefetch_months;
                 match pump_stub_previews_budgeted_with_leases(
                     &self.db,
-                    self.s3.as_ref(),
+                    s3.as_ref(),
                     &self.bucket,
                     &previews_dir,
                     Some((&thumbs_dir, budget_bytes)),
                     Some(&self.preview_leases),
-                    self.settings.preview_prefetch_months,
+                    prefetch_months,
                     now,
                     cancel,
                     per_cycle,
@@ -6246,9 +6410,10 @@ mod imp {
         /// no-op once done, logged, never fails the cycle; a pass that fails
         /// runs again next cycle.
         async fn backfill_earliest_mtimes(&self) {
+            let s3 = self.s3_client();
             match rrcloud_core::mtime::backfill_earliest_mtimes(
                 &self.db,
-                self.s3.as_ref(),
+                s3.as_ref(),
                 &self.bucket,
                 Some(self.sync_root.as_path()),
             )
@@ -6556,6 +6721,122 @@ mod imp {
             assert_eq!(item_state_ui(ItemState::Conflict), "conflict");
             assert_eq!(item_state_ui(ItemState::Synced), "synced");
             assert_eq!(item_state_ui(ItemState::Hydrated), "hydrated");
+        }
+
+        #[test]
+        fn reconfigure_updates_live_engine_in_place_without_reopening_redb() {
+            let root = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let mgr = super::super::SyncManager::new_inert();
+            let creds1 = crate::sync::Credentials {
+                access_key: "AKIAONE".to_string(),
+                secret_key: "secret-one".to_string(),
+            };
+            let settings1 = crate::app::settings::SyncSettings {
+                enabled: true,
+                endpoint: "http://127.0.0.1:1".to_string(),
+                bucket: "reconfig-bucket".to_string(),
+                region: "garage".to_string(),
+                cache_size_gb: 10,
+                preview_budget_gb: 2,
+                preview_prefetch_months: 12,
+                ..Default::default()
+            };
+            mgr.configure(
+                settings1,
+                creds1,
+                root.path().to_path_buf(),
+                state.path().to_path_buf(),
+            )
+            .expect("initial configure");
+
+            // Hold a live `Arc<Configured>` clone to simulate an in-flight
+            // foreground sync cycle holding `state.redb`.
+            let in_flight = mgr.configured().expect("configured handle");
+            assert_eq!(in_flight.current_settings().preview_budget_gb, 2);
+            assert_eq!(in_flight.current_settings().preview_prefetch_months, 12);
+
+            let creds2 = crate::sync::Credentials {
+                access_key: "AKIATWO".to_string(),
+                secret_key: "secret-two".to_string(),
+            };
+            let settings2 = crate::app::settings::SyncSettings {
+                enabled: true,
+                endpoint: "http://127.0.0.1:2".to_string(),
+                bucket: "reconfig-bucket".to_string(),
+                region: "garage".to_string(),
+                cache_size_gb: 4,
+                preview_budget_gb: 1,
+                preview_prefetch_months: 0,
+                ..Default::default()
+            };
+            mgr.configure(
+                settings2,
+                creds2,
+                root.path().to_path_buf(),
+                state.path().to_path_buf(),
+            )
+            .expect("in-place reconfigure while cycle handle is held must succeed");
+
+            let after = mgr.configured().expect("configured handle after update");
+            assert!(
+                std::sync::Arc::ptr_eq(&in_flight, &after),
+                "same target must update live Configured in place without reopening state.redb"
+            );
+            assert_eq!(in_flight.current_settings().preview_budget_gb, 1);
+            assert_eq!(in_flight.current_settings().preview_prefetch_months, 0);
+            assert_eq!(in_flight.current_settings().cache_size_gb, 4);
+            assert_eq!(
+                in_flight.s3_client().config().endpoint,
+                "http://127.0.0.1:2"
+            );
+            assert_eq!(in_flight.s3_client().config().access_key_id, "AKIATWO");
+            drop(in_flight);
+            drop(after);
+
+            // Switching to a different bucket releases the old `Configured`
+            // first and opens cleanly on the same `state.redb`.
+            let settings3 = crate::app::settings::SyncSettings {
+                enabled: true,
+                endpoint: "http://127.0.0.1:2".to_string(),
+                bucket: "different-bucket".to_string(),
+                region: "garage".to_string(),
+                preview_budget_gb: 3,
+                ..Default::default()
+            };
+            mgr.configure(
+                settings3,
+                crate::sync::Credentials {
+                    access_key: "AKIATWO".to_string(),
+                    secret_key: "secret-two".to_string(),
+                },
+                root.path().to_path_buf(),
+                state.path().to_path_buf(),
+            )
+            .expect("switching bucket must release old handle before reopening state.redb");
+            assert_eq!(
+                mgr.configured().unwrap().current_settings().bucket,
+                "different-bucket"
+            );
+        }
+
+        #[test]
+        fn disk_cache_thumbnail_removal_hook_retires_medium_generation() {
+            let dir = tempfile::tempdir().unwrap();
+            let med = dir.path().join("hash123_medium.jpg");
+            let generation = crate::sync::hooks::write_local_medium_thumbnail(&med, b"jpeg-bytes")
+                .expect("minted generation");
+            assert!(generation > 0);
+            assert!(rrcloud_core::transfer::has_tracked_medium_alias_generation(
+                &med
+            ));
+
+            assert!(crate::sync::hooks::remove_cached_thumbnail_file(&med));
+            assert!(!med.exists());
+            assert!(
+                !rrcloud_core::transfer::has_tracked_medium_alias_generation(&med),
+                "disk-cache removal hook must retire the tracked medium-thumbnail generation"
+            );
         }
     }
 }

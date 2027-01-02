@@ -450,14 +450,12 @@ fn process_and_get_dynamic_image_inner(
         }
     }
 
-    if display_output
-        .and_then(|output| output.expected_generation)
-        .is_some_and(|g| {
-            state
-                .load_image_generation
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != g
-        })
+    if let Some(output) = display_output
+        && !crate::sync::hooks::can_publish_editor_render(
+            state,
+            output.expected_generation,
+            output.expected_session_id,
+        )
     {
         return Err("Superseded or worker failed".to_string());
     }

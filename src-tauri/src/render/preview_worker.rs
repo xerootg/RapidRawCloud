@@ -38,23 +38,17 @@ fn process_preview_job(
     target: PreviewTarget,
     expected_generation: Option<usize>,
     expected_path: Option<&str>,
+    expected_session_id: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let fn_start = std::time::Instant::now();
     let context = get_or_init_gpu_context(&state, app_handle)?;
 
-    let loaded_image_guard = state.original_image.lock().unwrap();
-    let image_generation = state.load_image_generation.load(Ordering::SeqCst);
-    if expected_generation.is_some_and(|g| g != image_generation) {
-        return Err("Superseded or worker failed".to_string());
-    }
-    let loaded_image = loaded_image_guard
-        .as_ref()
-        .ok_or("No original image loaded")?
-        .clone();
-    drop(loaded_image_guard);
-    if expected_path.is_some_and(|p| p != loaded_image.path) {
-        return Err("Superseded or worker failed".to_string());
-    }
+    let (loaded_image, image_generation) = crate::sync::hooks::snapshot_preview_job_image(
+        &state,
+        expected_generation,
+        expected_path,
+        expected_session_id,
+    )?;
 
     let settings = load_settings(app_handle.clone()).unwrap_or_default();
     let is_raw = loaded_image.is_raw;
@@ -298,8 +292,11 @@ fn process_preview_job(
     let cutout = (use_wgpu_renderer && layer == DisplayLayer::Edited)
         .then(|| editor_render.cutout(&context, &adjustments_clone))
         .flatten();
-    if expected_generation.is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
-    {
+    if !crate::sync::hooks::can_publish_editor_render(
+        &state,
+        expected_generation,
+        expected_session_id,
+    ) {
         return Err("Superseded or worker failed".to_string());
     }
     let final_processed_image_result =
@@ -317,6 +314,7 @@ fn process_preview_job(
                 precision: display::frame_precision(render.output_space, render.headroom),
                 cutout: cutout.as_ref(),
                 expected_generation,
+                expected_session_id,
             }),
             analytics_config,
         );
@@ -334,9 +332,11 @@ fn process_preview_job(
     };
 
     if let Ok(final_processed_image) = final_processed_image_result {
-        if expected_generation
-            .is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
-        {
+        if !crate::sync::hooks::can_publish_editor_render(
+            &state,
+            expected_generation,
+            expected_session_id,
+        ) {
             return Err("Superseded or worker failed".to_string());
         }
         if use_wgpu_renderer {
@@ -490,7 +490,11 @@ fn catch_render_panic(render: impl FnOnce() -> Result<Vec<u8>, String>) -> Resul
 fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
     let state = app_handle.state::<AppState>();
     let responder = job.responder;
-    if state.load_image_generation.load(Ordering::SeqCst) != job.load_generation {
+    if !crate::sync::hooks::can_publish_editor_render(
+        &state,
+        Some(job.load_generation),
+        job.session_id,
+    ) {
         return;
     }
     let rendered_source = (job.layer == DisplayLayer::Edited
@@ -520,13 +524,18 @@ fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
             PreviewTarget::Editor,
             Some(job.load_generation),
             job.expected_path.as_deref(),
+            job.session_id,
         )
     });
     crate::sync::hooks::after_preview_job(&app_handle.state::<AppState>());
     match result {
         Ok(bytes) => {
             let state = app_handle.state::<AppState>();
-            if state.load_image_generation.load(Ordering::SeqCst) != job.load_generation {
+            if !crate::sync::hooks::can_publish_editor_render(
+                &state,
+                Some(job.load_generation),
+                job.session_id,
+            ) {
                 return;
             }
             let _ = responder.send(bytes);
@@ -566,6 +575,7 @@ fn run_viewer_job(app_handle: &tauri::AppHandle) {
             false,
             None,
             PreviewTarget::Viewer,
+            None,
             None,
             None,
         )

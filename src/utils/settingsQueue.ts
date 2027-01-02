@@ -19,11 +19,13 @@ export interface StagedSettingsUpdate {
   optimistic: AppSettings | null;
   computeNextCommitted: () => AppSettings | null;
   markCommitted: (saved: AppSettings) => AppSettings | null;
+  retainAsUnsavedDraft: () => AppSettings | null;
   discardPending: () => AppSettings | null;
 }
 
 let settingsTaskChain: Promise<void> = Promise.resolve();
 let committedSettings: AppSettings | null = null;
+let unsavedPatches: PendingSettingsPatch[] = [];
 let pendingPatches: PendingSettingsPatch[] = [];
 let nextPatchId = 0;
 
@@ -64,11 +66,16 @@ const isFullAppSettings = (value: AppSettings | Partial<AppSettings>): value is 
 const recomputeOptimisticSettings = (): AppSettings | null => {
   let acc: AppSettings | null = committedSettings;
   if (!acc) {
-    const firstWithFallback = pendingPatches.find((p) => p.initialFallback !== undefined);
+    const firstWithFallback =
+      unsavedPatches.find((p) => p.initialFallback !== undefined) ??
+      pendingPatches.find((p) => p.initialFallback !== undefined);
     if (!firstWithFallback?.initialFallback) {
       return null;
     }
     acc = firstWithFallback.initialFallback;
+  }
+  for (const patch of unsavedPatches) {
+    acc = patch.apply(acc);
   }
   for (const patch of pendingPatches) {
     acc = patch.apply(acc);
@@ -87,6 +94,7 @@ const removePendingPatch = (id: number): void => {
  */
 export const setCommittedAppSettings = (settings: AppSettings | null): AppSettings | null => {
   committedSettings = stampSettingsSnapshot(settings);
+  unsavedPatches = [];
   if (!committedSettings) {
     pendingPatches = [];
     return null;
@@ -231,21 +239,38 @@ export const stageSettingsUpdate = (
   pendingPatches = [...pendingPatches, entry];
   const optimistic = recomputeOptimisticSettings();
 
+  let foldedUnsavedIds: Set<number> = new Set();
+
   return {
     optimistic,
     computeNextCommitted: () => {
-      const base = committedSettings;
-      if (base) {
-        return stampSettingsSnapshot(entry.apply(base));
+      foldedUnsavedIds = new Set(unsavedPatches.map((p) => p.id));
+      let acc: AppSettings | null = committedSettings;
+      if (!acc) {
+        const firstWithFallback =
+          unsavedPatches.find((p) => p.initialFallback !== undefined) ?? (entry.initialFallback ? entry : undefined);
+        if (!firstWithFallback?.initialFallback) {
+          return null;
+        }
+        acc = firstWithFallback.initialFallback;
       }
-      if (entry.initialFallback) {
-        return stampSettingsSnapshot(entry.initialFallback);
+      for (const patch of unsavedPatches) {
+        acc = patch.apply(acc);
       }
-      return null;
+      acc = entry.apply(acc);
+      return stampSettingsSnapshot(acc);
     },
     markCommitted: (saved: AppSettings) => {
       committedSettings = stampSettingsSnapshot(saved);
+      if (foldedUnsavedIds.size > 0) {
+        unsavedPatches = unsavedPatches.filter((p) => !foldedUnsavedIds.has(p.id));
+      }
       removePendingPatch(id);
+      return recomputeOptimisticSettings();
+    },
+    retainAsUnsavedDraft: () => {
+      removePendingPatch(id);
+      unsavedPatches = [...unsavedPatches, entry];
       return recomputeOptimisticSettings();
     },
     discardPending: () => {

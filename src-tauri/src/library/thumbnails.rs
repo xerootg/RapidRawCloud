@@ -770,7 +770,7 @@ fn generate_project_thumbnail(
     force_regenerate: bool,
     app_handle: &AppHandle,
     settings: &AppSettings,
-) -> Option<(String, String, u8, bool)> {
+) -> Option<(String, String, u8, bool, Option<u64>)> {
     let cover = crate::video::project_files::project_cover(Path::new(path_str))
         .filter(|cover| !is_video_project_file(cover))?;
     let cover_hash = get_cache_key_hash(&cover, settings)?;
@@ -779,27 +779,40 @@ fn generate_project_thumbnail(
     let medium_path = thumb_cache_dir.join(format!("{}_medium.jpg", cache_hash));
 
     if !force_regenerate && small_path.exists() && medium_path.exists() {
-        crate::app::storage::mark_used(&small_path);
-    } else {
-        let (cover_small, cover_medium, _, _) = generate_single_thumbnail_and_cache(
-            &cover,
-            thumb_cache_dir,
-            gpu_context,
-            None,
-            false,
-            app_handle,
-            settings,
-            None,
-        )?;
-        let written =
-            fs::copy(cover_small, &small_path).ok()? + fs::copy(cover_medium, &medium_path).ok()?;
-        crate::app::storage::record_thumbnail_write(written);
+        let (hit, generation) =
+            crate::sync::hooks::note_thumbnail_cache_hit(Path::new(path_str), &medium_path);
+        if hit {
+            crate::app::storage::mark_used(&small_path);
+            crate::app::storage::mark_used(&medium_path);
+            return Some((
+                small_path.to_string_lossy().into_owned(),
+                medium_path.to_string_lossy().into_owned(),
+                0,
+                false,
+                generation,
+            ));
+        }
     }
+    let (cover_small, cover_medium, _, _, _) = generate_single_thumbnail_and_cache(
+        &cover,
+        thumb_cache_dir,
+        gpu_context,
+        None,
+        false,
+        app_handle,
+        settings,
+        None,
+    )?;
+    let small_len = fs::copy(cover_small, &small_path).ok()?;
+    let medium_bytes = fs::read(cover_medium).ok()?;
+    let generation = crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_bytes);
+    crate::app::storage::record_thumbnail_write(small_len + medium_bytes.len() as u64);
     Some((
         small_path.to_string_lossy().into_owned(),
         medium_path.to_string_lossy().into_owned(),
         0,
         false,
+        generation,
     ))
 }
 
@@ -813,7 +826,7 @@ pub fn generate_single_thumbnail_and_cache(
     app_handle: &AppHandle,
     settings: &AppSettings,
     before_decode: Option<&dyn Fn()>,
-) -> Option<(String, String, u8, bool)> {
+) -> Option<(String, String, u8, bool, Option<u64>)> {
     if is_video_project_file(path_str) {
         return generate_project_thumbnail(
             path_str,
@@ -862,7 +875,7 @@ pub fn generate_single_thumbnail_and_cache(
     if let Some(remote) =
         crate::integrations::immich::placeholder_thumbnail(app_handle, path_str, thumb_cache_dir)
     {
-        return remote.map(|(small, medium)| (small, medium, rating, is_edited));
+        return remote.map(|(small, medium)| (small, medium, rating, is_edited, None));
     }
 
     let cache_hash = compute_thumbnail_cache_hash(path_str, &adjustments_bytes, settings)?;
@@ -870,19 +883,20 @@ pub fn generate_single_thumbnail_and_cache(
     let small_path = thumb_cache_dir.join(format!("{}_small.jpg", cache_hash));
     let medium_path = thumb_cache_dir.join(format!("{}_medium.jpg", cache_hash));
 
-    if !force_regenerate
-        && small_path.exists()
-        && medium_path.exists()
-        && crate::sync::hooks::note_thumbnail_cache_hit(&source_path, &medium_path)
-    {
-        crate::app::storage::mark_used(&small_path);
-        crate::app::storage::mark_used(&medium_path);
-        return Some((
-            small_path.to_string_lossy().into_owned(),
-            medium_path.to_string_lossy().into_owned(),
-            rating,
-            is_edited,
-        ));
+    if !force_regenerate && small_path.exists() && medium_path.exists() {
+        let (hit, generation) =
+            crate::sync::hooks::note_thumbnail_cache_hit(&source_path, &medium_path);
+        if hit {
+            crate::app::storage::mark_used(&small_path);
+            crate::app::storage::mark_used(&medium_path);
+            return Some((
+                small_path.to_string_lossy().into_owned(),
+                medium_path.to_string_lossy().into_owned(),
+                rating,
+                is_edited,
+                generation,
+            ));
+        }
     }
 
     // §3.5 cloud stub: there are no local bytes to decode, so surface the
@@ -902,12 +916,13 @@ pub fn generate_single_thumbnail_and_cache(
             thumb_cache_dir,
             force_regenerate,
         )
-        .map(|(small, medium)| {
+        .map(|(small, medium, generation)| {
             (
                 small.to_string_lossy().into_owned(),
                 medium.to_string_lossy().into_owned(),
                 rating,
                 is_edited,
+                generation,
             )
         });
     }
@@ -933,13 +948,15 @@ pub fn generate_single_thumbnail_and_cache(
         )
     {
         let _ = fs::write(&small_path, &small_data);
-        crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_data);
+        let generation =
+            crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_data);
         crate::app::storage::record_thumbnail_write((small_data.len() + medium_data.len()) as u64);
         return Some((
             small_path.to_string_lossy().into_owned(),
             medium_path.to_string_lossy().into_owned(),
             rating,
             is_edited,
+            generation,
         ));
     }
     None
@@ -1010,12 +1027,13 @@ pub fn start_thumbnail_workers(app_handle: tauri::AppHandle) {
                         Some(&prefetch),
                     );
 
-                    if let Some((small_path, medium_path, rating, is_edited)) = result {
+                    if let Some((small_path, medium_path, rating, is_edited, generation)) = result {
                         emit_thumbnail_generated(
                             &app_clone,
                             &path_to_process,
                             &small_path,
                             &medium_path,
+                            generation,
                             rating,
                             is_edited,
                         );
@@ -1152,9 +1170,8 @@ pub(crate) fn emit_thumbnail_seeded(
     path: &str,
     small_thumbnail_path: &str,
     medium_thumbnail_path: &str,
+    preview_generation: Option<u64>,
 ) {
-    let preview_generation =
-        crate::sync::hooks::medium_thumbnail_generation(Path::new(medium_thumbnail_path));
     let _ = app_handle.emit(
         "thumbnail-generated",
         serde_json::json!({
@@ -1171,11 +1188,10 @@ pub fn emit_thumbnail_generated(
     path: &str,
     small_thumbnail_path: &str,
     medium_thumbnail_path: &str,
+    preview_generation: Option<u64>,
     rating: u8,
     is_edited: bool,
 ) {
-    let preview_generation =
-        crate::sync::hooks::medium_thumbnail_generation(Path::new(medium_thumbnail_path));
     let _ = app_handle.emit(
         "thumbnail-generated",
         serde_json::json!({
@@ -1204,6 +1220,7 @@ pub fn clear_thumbnail_cache(app_handle: AppHandle) -> Result<(), String> {
 
     fs::create_dir_all(&thumb_cache_dir)
         .map_err(|e| format!("Failed to recreate thumbnail cache directory: {}", e))?;
+    crate::sync::hooks::on_thumbnail_cache_cleared(&thumb_cache_dir);
     crate::app::storage::reset_thumbnail_estimate();
 
     Ok(())
@@ -1316,12 +1333,13 @@ pub(crate) fn regenerate_thumbnails(
             None,
         );
 
-        if let Some((small_path, medium_path, rating, is_edited)) = result {
+        if let Some((small_path, medium_path, rating, is_edited, generation)) = result {
             emit_thumbnail_generated(
                 app_handle,
                 path_str,
                 &small_path,
                 &medium_path,
+                generation,
                 rating,
                 is_edited,
             );

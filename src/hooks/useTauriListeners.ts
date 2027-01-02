@@ -119,8 +119,8 @@ export function useTauriListeners({
 
   const thumbnailBuffer = useRef<Record<string, string>>({});
   const mediumThumbnailBuffer = useRef<Record<string, string>>({});
-  const mediumThumbnailGenRef = useRef<Record<string, number>>({});
-  const evictedMediumUrlGenRef = useRef<Record<string, number>>({});
+  const mediumThumbnailGenRef = useRef<Map<string, number>>(new Map());
+  const evictedMediumUrlGenRef = useRef<Map<string, number>>(new Map());
   const ratingBuffer = useRef<Record<string, number>>({});
   const editStatusBuffer = useRef<Record<string, boolean>>({});
   const metadataBuffer = useRef<Record<string, { flag: any; tags: any; needs_ai: boolean }>>({});
@@ -157,8 +157,6 @@ export function useTauriListeners({
 
       thumbnailBuffer.current = {};
       mediumThumbnailBuffer.current = {};
-      mediumThumbnailGenRef.current = {};
-      evictedMediumUrlGenRef.current = {};
       ratingBuffer.current = {};
       editStatusBuffer.current = {};
       metadataBuffer.current = {};
@@ -257,26 +255,43 @@ export function useTauriListeners({
         if (!isEffectActive) return;
         const { path, thumbnailPath, previewPath, previewGeneration, rating, is_edited, data } = event.payload;
 
+        const recordMediumGen = (imgPath: string, gen: number | undefined) => {
+          const map = mediumThumbnailGenRef.current;
+          map.delete(imgPath);
+          if (gen !== undefined) {
+            map.set(imgPath, gen);
+            while (map.size > 16384) {
+              const oldest = map.keys().next().value;
+              if (oldest === undefined) break;
+              map.delete(oldest);
+            }
+          }
+        };
+
         if (thumbnailPath && previewPath) {
           const smallUrl = convertFileSrc(thumbnailPath.replace(/\\/g, '/'));
           const previewUrl = convertFileSrc(previewPath.replace(/\\/g, '/'));
-          const gen = typeof previewGeneration === 'number' ? previewGeneration : undefined;
-          const evictedGen = evictedMediumUrlGenRef.current[previewUrl];
+          const gen = typeof previewGeneration === 'number' && previewGeneration > 0 ? previewGeneration : undefined;
+          const existingGen = mediumThumbnailGenRef.current.get(path);
           thumbnailBuffer.current[path] = smallUrl;
-          if (gen !== undefined && evictedGen !== undefined && gen <= evictedGen) {
-            mediumThumbnailBuffer.current[path] = smallUrl;
-            mediumThumbnailGenRef.current[path] = gen;
+          if (existingGen !== undefined && (gen === undefined || gen < existingGen)) {
+            // Do not let a delayed older thumbnail-generated event overwrite a newer generation.
           } else {
-            if (gen !== undefined) {
-              mediumThumbnailGenRef.current[path] = gen;
+            const evictedGen = evictedMediumUrlGenRef.current.get(previewUrl);
+            if (evictedGen !== undefined && (gen === undefined || gen <= evictedGen)) {
+              mediumThumbnailBuffer.current[path] = smallUrl;
+              recordMediumGen(path, gen);
             } else {
-              delete mediumThumbnailGenRef.current[path];
+              if (evictedGen !== undefined && gen !== undefined && gen > evictedGen) {
+                evictedMediumUrlGenRef.current.delete(previewUrl);
+              }
+              recordMediumGen(path, gen);
+              mediumThumbnailBuffer.current[path] = previewUrl;
             }
-            mediumThumbnailBuffer.current[path] = previewUrl;
           }
           refs.current.markGenerated(path);
         } else if (data) {
-          delete mediumThumbnailGenRef.current[path];
+          mediumThumbnailGenRef.current.delete(path);
           thumbnailBuffer.current[path] = data;
           mediumThumbnailBuffer.current[path] = data;
           refs.current.markGenerated(path);
@@ -661,10 +676,21 @@ export function useTauriListeners({
         const fallbackPaths = event.payload?.aliasPaths ?? [];
         if (evictedItems.length === 0 && fallbackPaths.length === 0) return;
 
+        const recordEvictedUrlGen = (url: string, gen: number) => {
+          const map = evictedMediumUrlGenRef.current;
+          const prevRecorded = map.get(url);
+          if (prevRecorded === undefined || gen > prevRecorded) {
+            map.delete(url);
+            map.set(url, gen);
+            while (map.size > 4096) {
+              const oldest = map.keys().next().value;
+              if (oldest === undefined) break;
+              map.delete(oldest);
+            }
+          }
+        };
+
         const evictedGenByUrl = new Map<string, number>();
-        if (Object.keys(evictedMediumUrlGenRef.current).length > 2048) {
-          evictedMediumUrlGenRef.current = {};
-        }
         for (const item of evictedItems) {
           if (!item?.aliasPath) continue;
           const url = convertFileSrc(item.aliasPath.replace(/\\/g, '/'));
@@ -674,24 +700,20 @@ export function useTauriListeners({
           if (prev === undefined || effectiveGen > prev) {
             evictedGenByUrl.set(url, effectiveGen);
           }
-          if (gen !== undefined) {
-            const prevRecorded = evictedMediumUrlGenRef.current[url];
-            if (prevRecorded === undefined || gen > prevRecorded) {
-              evictedMediumUrlGenRef.current[url] = gen;
-            }
-          }
+          recordEvictedUrlGen(url, effectiveGen);
         }
         for (const p of fallbackPaths) {
           const url = convertFileSrc(p.replace(/\\/g, '/'));
           if (!evictedGenByUrl.has(url)) {
             evictedGenByUrl.set(url, Number.MAX_SAFE_INTEGER);
           }
+          recordEvictedUrlGen(url, Number.MAX_SAFE_INTEGER);
         }
 
         const shouldEvict = (imgPath: string, url: string): boolean => {
           const evictedGen = evictedGenByUrl.get(url);
           if (evictedGen === undefined) return false;
-          const currentGen = mediumThumbnailGenRef.current[imgPath];
+          const currentGen = mediumThumbnailGenRef.current.get(imgPath);
           return currentGen === undefined || currentGen <= evictedGen;
         };
 
@@ -756,8 +778,8 @@ export function useTauriListeners({
       }
       thumbnailBuffer.current = {};
       mediumThumbnailBuffer.current = {};
-      mediumThumbnailGenRef.current = {};
-      evictedMediumUrlGenRef.current = {};
+      mediumThumbnailGenRef.current.clear();
+      evictedMediumUrlGenRef.current.clear();
       ratingBuffer.current = {};
       editStatusBuffer.current = {};
       metadataBuffer.current = {};

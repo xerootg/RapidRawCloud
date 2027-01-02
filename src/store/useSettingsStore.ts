@@ -87,7 +87,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         }
       } catch (err) {
         console.error('Failed to save settings:', err);
-        const reconciled = staged.discardPending();
+        const reconciled = staged.retainAsUnsavedDraft();
         if (reconciled) {
           if (reconciled.theme && reconciled.theme !== get().theme) {
             set({ theme: reconciled.theme });

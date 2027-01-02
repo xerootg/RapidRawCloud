@@ -213,6 +213,18 @@ export const loadImage = async <T>(path: string, sessionId: number) =>
     sessionId: await wireEditorSessionId(sessionId),
   });
 
+export const invokeApplyAdjustments = async <T>(args: Record<string, unknown>, sessionId: number) =>
+  invoke<T>(Invokes.ApplyAdjustments, {
+    ...args,
+    sessionId: await wireEditorSessionId(sessionId),
+  });
+
+export const invokeGenerateUncroppedPreview = async <T>(args: Record<string, unknown>, sessionId: number) =>
+  invoke<T>(Invokes.GenerateUncroppedPreview, {
+    ...args,
+    sessionId: await wireEditorSessionId(sessionId),
+  });
+
 export const videoSeek = async <T>(request: Record<string, unknown>, sessionId: number) =>
   invoke<T>(Invokes.VideoSeek, {
     ...request,

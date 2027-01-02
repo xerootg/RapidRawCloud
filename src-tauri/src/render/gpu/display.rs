@@ -107,6 +107,7 @@ pub struct DisplayOutput<'a> {
     pub precision: RenderOutputPrecision,
     pub cutout: Option<&'a Cutout>,
     pub expected_generation: Option<usize>,
+    pub expected_session_id: Option<u64>,
 }
 
 pub fn display_content_key(path: &str) -> u64 {
