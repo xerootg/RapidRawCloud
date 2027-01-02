@@ -114,6 +114,9 @@ export async function openQuickCull() {
 
   // Read the library again: it may have changed while detection ran.
   const { imageList, imageRatings } = useLibraryStore.getState();
+  // The user moved to another folder or album while detection ran (the new view shares no photo with the one Cull was
+  // tapped on, or is still loading): do not open on a view they did not ask to cull. The button is live again.
+  if (candidates.length > 0 && !imageList.some((i) => modifiedAt.has(i.path))) return;
   const timeline: TimelineEntry[] = [...imageList]
     .sort(newestFirst)
     .map((i) => ({ path: i.path, undecided: isUndecided(imageRatings[i.path] || 0, i.flag ?? null) }));
