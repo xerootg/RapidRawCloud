@@ -88,16 +88,34 @@ const applyOptimistic = (path: string, v: CullSnapshot) =>
     imageList: state.imageList.map((i: ImageFile) => (i.path === path ? { ...i, flag: v.flag } : i)),
   }));
 
-const persist = async (path: string, v: CullSnapshot, rollback: CullSnapshot) => {
-  try {
-    const failed: string[] = await invoke(QuickCullInvokes.Apply, {
-      entries: [{ path, rating: v.rating, flag: v.flag }],
-    });
-    if (failed.length > 0) throw new Error('write failed');
-  } catch (e) {
-    applyOptimistic(path, rollback);
-    toast.error(`Quick Cull: could not save decision (${e})`);
-  }
+/**
+ * Writes queued per photo. A burst frame can be kept and archived (or undone) in quick succession, and unordered
+ * `cull_apply` calls could land the older value last: the disk would say Kept while the screen says Archived. So each
+ * path has one chain: writes run in the order they were made, `saved` is the last value known to be on disk, and only
+ * the newest write for a path may roll the screen back on failure, to `saved`, never to an earlier optimistic value
+ * that may itself have failed.
+ */
+const writes = new Map<string, { chain: Promise<void>; saved: CullSnapshot; seq: number }>();
+
+const persist = (path: string, v: CullSnapshot, before: CullSnapshot) => {
+  const entry = writes.get(path) ?? { chain: Promise.resolve(), saved: before, seq: 0 };
+  writes.set(path, entry);
+  const seq = ++entry.seq;
+  entry.chain = entry.chain.then(async () => {
+    try {
+      const failed: string[] = await invoke(QuickCullInvokes.Apply, {
+        entries: [{ path, rating: v.rating, flag: v.flag }],
+      });
+      if (failed.length > 0) throw new Error('write failed');
+      entry.saved = v;
+    } catch (e) {
+      if (seq === entry.seq) {
+        applyOptimistic(path, entry.saved);
+        toast.error(`Quick Cull: could not save decision (${e})`);
+      }
+    }
+    if (seq === entry.seq) writes.delete(path);
+  });
 };
 
 /** "Is this path undecided right now", over one snapshot of the library (built once per action, not per frame). */
@@ -294,7 +312,7 @@ export default function QuickCullOverlay() {
       const changed = after.rating !== before.rating || after.flag !== before.flag;
       if (changed || !onBurst) {
         applyOptimistic(path, after);
-        void persist(path, after, before);
+        persist(path, after, before);
       }
       let to: Cursor;
       if (onBurst) {
@@ -327,7 +345,7 @@ export default function QuickCullOverlay() {
     if (step.kind === 'decide') {
       const now = snapshotOf(step.path);
       applyOptimistic(step.path, step.before);
-      void persist(step.path, step.before, now);
+      persist(step.path, step.before, now);
     } else if (step.kind === 'regroup') {
       saveOverrides(step.before);
     }
