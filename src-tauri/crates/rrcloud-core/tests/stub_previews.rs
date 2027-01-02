@@ -29,8 +29,8 @@ use rrcloud_core::state::ItemState;
 use rrcloud_core::transfer::{
     admit_local_proxy, enforce_preview_store_budget, enforce_preview_store_budget_with_leases,
     evict_preview_store, fetch_stub_preview, fetch_stub_preview_cancellable,
-    fetch_stub_preview_with, preview_budget_remaining, pump_stub_previews,
-    pump_stub_previews_budgeted, pump_stub_previews_budgeted_with_leases,
+    fetch_stub_preview_with, invalidate_cached_stub_preview, preview_budget_remaining,
+    pump_stub_previews, pump_stub_previews_budgeted, pump_stub_previews_budgeted_with_leases,
     pump_stub_thumbs_budgeted, stub_content_id, stub_preview_path, stub_preview_present,
     stub_small_thumb_present, stub_thumb_path, CancelFlag, LocalProxyAdmission, PreviewFetch,
     PreviewLeaseSet, TransferError, MAX_STUB_PREVIEW_BYTES, MAX_STUB_THUMB_BYTES,
@@ -2331,4 +2331,126 @@ async fn prefetch_includes_pinned_hydrated_raws_and_honors_locked_read_leases() 
     assert_eq!(ps_after.fetched, vec![rel("2026/newer.NEF")]);
     assert!(!stub_preview_present(previews.path(), &cid_leased));
     assert!(stub_preview_present(previews.path(), &cid_newer));
+}
+
+#[tokio::test]
+async fn thumb_pump_recognizes_small_tile_in_previews_and_pass2_fetches_only_medium() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("stub-thumbs-previews-small");
+    let s3 = h::CountingS3::new(g.client());
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+
+    let now_unix = 1_800_000_000i64;
+    let (b3, cid) = cid_of(b"locally-imported-then-stubbed");
+    let mut rec = h::item_record(
+        Kind::Original,
+        ItemState::Stub,
+        20_000_000,
+        now_unix * 1_000_000_000,
+        db.device_id(),
+    );
+    rec.blake3 = Some(b3);
+    rec.w = Some(6000);
+    rec.h = Some(4000);
+    assert!(db.insert_item(&rel("2026/imported.NEF"), &rec).unwrap());
+
+    // Importer already placed `_small.jpg` in `previews_dir`, while `_medium.jpg`
+    // was evicted and exists in S3.
+    std::fs::write(
+        stub_thumb_path(previews.path(), &cid, ThumbSize::Small),
+        b"importer-small-jpeg",
+    )
+    .unwrap();
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid, ThumbSize::Small),
+        Bytes::from_static(b"remote-small-jpeg"),
+        &opts,
+    )
+    .await
+    .unwrap();
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid, ThumbSize::Medium),
+        Bytes::from_static(b"remote-medium-jpeg"),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    let ts = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 1 << 20)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ts.fetched, vec![rel("2026/imported.NEF")]);
+    assert!(
+        !stub_small_thumb_present(thumbs.path(), &cid),
+        "duplicate _small.jpg must not be downloaded into thumbs_dir when previews_dir already has it"
+    );
+    assert!(stub_thumb_path(thumbs.path(), &cid, ThumbSize::Medium).is_file());
+    assert_eq!(
+        s3.get_requests(),
+        vec![(thumb_key(&cid, ThumbSize::Medium), None)],
+        "only _medium.jpg should be requested from S3"
+    );
+}
+
+#[tokio::test]
+async fn invalidate_cached_stub_preview_throttles_confirmed_invalid_only() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("stub-preview-invalidate-throttle");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let opts = PutObjectOptions::default();
+
+    let (_, cid) = cid_of(b"decode-broken-proxy");
+    let proxy = valid_proxy_bytes();
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid),
+        Bytes::from(proxy.clone()),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    let path = stub_preview_path(previews.path(), &cid);
+    std::fs::write(&path, &proxy).unwrap();
+
+    // Transient read failure (`confirmed_invalid = false`): removes the file
+    // without `.noproxy`, so the next open refetches cleanly.
+    invalidate_cached_stub_preview(&path, false);
+    assert!(!path.exists());
+    assert_eq!(
+        fetch_stub_preview(&s3, &bucket, previews.path(), &cid)
+            .await
+            .unwrap(),
+        PreviewFetch::Fetched
+    );
+
+    // Confirmed pixel-decode failure (`confirmed_invalid = true`): removes the
+    // file AND writes `.noproxy`, throttling immediate re-downloads.
+    invalidate_cached_stub_preview(&path, true);
+    assert!(!path.exists());
+    assert_eq!(
+        fetch_stub_preview(&s3, &bucket, previews.path(), &cid)
+            .await
+            .unwrap(),
+        PreviewFetch::Throttled
+    );
 }

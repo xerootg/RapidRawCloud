@@ -449,8 +449,16 @@ pub fn apply_profile(app: &tauri::AppHandle, settings: &AppSettings) {
         }
 
         // Wake parked thumbnail workers when Low-RAM mode is toggled off (or
-        // re-evaluate concurrency when toggled on).
-        state.thumbnail_manager.cvar.notify_all();
+        // re-evaluate concurrency when toggled on). Hold the queue mutex so the
+        // notification cannot land between a worker's enabled check and wait.
+        {
+            let _queue = state
+                .thumbnail_manager
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.thumbnail_manager.cvar.notify_all();
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -600,6 +608,7 @@ pub fn effective_decode_cancel_token(
 fn admit_video_frame(
     gate: &mut EditorSessionGate,
     epoch: &AtomicUsize,
+    photo_generation: &AtomicUsize,
     session_id: Option<u64>,
 ) -> Result<(), String> {
     let previous = gate.active;
@@ -608,6 +617,9 @@ fn admit_video_frame(
     }
     if gate.active != previous {
         epoch.fetch_add(1, Ordering::SeqCst);
+        // Cancel any in-flight photo download/develop from the previous session
+        // immediately rather than letting it run until this video frame installs.
+        photo_generation.fetch_add(1, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -629,9 +641,11 @@ pub fn begin_video_frame(app: &tauri::AppHandle, session_id: Option<u64>) -> Res
     let mut gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let state = app.state::<AppState>();
     admit_video_frame(
         &mut gate,
-        &app.state::<AppState>().image_load_epoch,
+        &state.image_load_epoch,
+        &state.load_image_generation,
         session_id,
     )?;
     Ok(crate::video::commands::current_load_epoch(app))
@@ -1117,24 +1131,29 @@ mod tests {
 
     #[test]
     fn video_frame_token_dies_with_its_session() {
-        // Stands in for `AppState::image_load_epoch`; `teardown` is what
-        // `clear_editor_buffers_locked` does to it.
+        // Stands in for `AppState::{image_load_epoch, load_image_generation}`;
+        // `teardown` is what `clear_editor_buffers_locked` does to them.
         let epoch = AtomicUsize::new(0);
+        let photo_gen = AtomicUsize::new(10);
         let teardown = |gate: &mut EditorSessionGate, sid: u64| {
             if leave_requires_teardown(gate, true, Some(sid)) {
                 epoch.fetch_add(1, Ordering::SeqCst);
+                photo_gen.fetch_add(1, Ordering::SeqCst);
             }
         };
         let mut gate = EditorSessionGate::default();
         // What `begin_video_frame` does: admit, then read the token.
         let admit = |gate: &mut EditorSessionGate, sid: Option<u64>| {
-            admit_video_frame(gate, &epoch, sid).map(|()| epoch.load(Ordering::SeqCst))
+            admit_video_frame(gate, &epoch, &photo_gen, sid).map(|()| epoch.load(Ordering::SeqCst))
         };
 
         // Two seeks of one session are both installable: commands of the
-        // active session do not cancel each other.
+        // active session do not cancel each other (and bump `photo_gen` only
+        // once, when session 1 takes over).
         let first = admit(&mut gate, Some(1)).unwrap();
+        assert_eq!(photo_gen.load(Ordering::SeqCst), 11);
         let second = admit(&mut gate, Some(1)).unwrap();
+        assert_eq!(photo_gen.load(Ordering::SeqCst), 11);
         assert!(video_frame_current(&epoch, first));
         assert!(video_frame_current(&epoch, second));
 

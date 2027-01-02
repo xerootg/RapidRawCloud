@@ -253,6 +253,10 @@ pub struct ProxyHandle {
     /// Optional RAII read lease protecting `dng_path` against concurrent
     /// preview-store eviction while the editor opens and reads the file.
     pub(crate) _read_lease: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Open file handle acquired while the engine + read lease were held, so
+    /// the decoder can still read the validated proxy bytes even if an Android
+    /// background handoff unlinks `dng_path` before decoding begins.
+    pub(crate) _open_file: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl PartialEq for ProxyHandle {
@@ -517,13 +521,21 @@ pub fn publish_loaded_image(
 /// Removes an unusable cached `.pxy.dng` file so a failed proxy read/decode is
 /// treated as a cache miss and falls back to the original load path.
 pub fn invalidate_proxy_handle(handle: &ProxyHandle) {
+    invalidate_proxy_handle_with(handle, false);
+}
+
+/// Removes an unusable cached `.pxy.dng` file and, when `confirmed_invalid` is
+/// `true` (confirmed pixel/header decode failure, not a transient file-read
+/// error), records its `.noproxy` negative-cache marker so editor opens and
+/// background prefetch do not immediately re-download the broken preview.
+pub fn invalidate_proxy_handle_with(handle: &ProxyHandle, confirmed_invalid: bool) {
     #[cfg(feature = "sync")]
     {
-        let _ = std::fs::remove_file(&handle.dng_path);
+        rrcloud_core::transfer::invalidate_cached_stub_preview(&handle.dng_path, confirmed_invalid);
     }
     #[cfg(not(feature = "sync"))]
     {
-        let _ = handle;
+        let _ = (handle, confirmed_invalid);
     }
 }
 
@@ -1151,6 +1163,11 @@ pub fn original_dims_for((width, height): (u32, u32), proxy_scale: f32) -> (u32,
 /// Android's low-memory killer reaps the foreground app for. When sync is
 /// off this is upstream's behaviour: always `true`.
 #[cfg(feature = "sync")]
+pub(crate) fn imp_resident_raw_exceeds_ram(path: &Path) -> bool {
+    imp::resident_raw_exceeds_available_ram(path)
+}
+
+#[cfg(feature = "sync")]
 pub(crate) fn imp_probe_header_pixels(path: &Path) -> Option<u64> {
     imp::probe_header_pixel_count(path)
 }
@@ -1379,7 +1396,7 @@ mod imp {
 
     /// True when `path` is a resident file whose full-resolution GPU RAW
     /// develop peak would exceed currently available system memory.
-    fn resident_raw_exceeds_available_ram(path: &Path) -> bool {
+    pub(crate) fn resident_raw_exceeds_available_ram(path: &Path) -> bool {
         if !crate::decode::formats::is_raw_file(path)
             || crate::library::file_ops::is_cloud_placeholder(path)
         {
@@ -1402,9 +1419,7 @@ mod imp {
         load: Option<&super::EditorLoadToken>,
     ) -> Option<super::ProxyHandle> {
         let mgr = global_manager()?;
-        let prefer_for_resident =
-            crate::sync::low_memory::is_active() || resident_raw_exceeds_available_ram(path);
-        mgr.editor_proxy_handle(path, prefer_for_resident, load)
+        mgr.editor_proxy_handle_auto(path, load)
     }
 
     pub fn stub_as_shot(path: &Path) -> Option<crate::decode::as_shot::AsShot> {

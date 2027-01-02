@@ -1210,11 +1210,39 @@ impl SyncManager {
         {
             self.configured()
                 .ok()
-                .and_then(|cfg| cfg.editor_proxy_handle(path, prefer_for_resident, load))
+                .and_then(|cfg| cfg.editor_proxy_handle_where(path, || prefer_for_resident, load))
         }
         #[cfg(not(feature = "sync"))]
         {
             let _ = (path, prefer_for_resident, load);
+            None
+        }
+    }
+
+    /// Like [`Self::editor_proxy_handle`], evaluating the resident-RAW RAM
+    /// probe lazily only after confirming this manager is configured and `path`
+    /// is a tracked resident RAW inside `sync_root`.
+    pub fn editor_proxy_handle_auto(
+        &self,
+        path: &Path,
+        load: Option<&super::hooks::EditorLoadToken>,
+    ) -> Option<super::hooks::ProxyHandle> {
+        #[cfg(feature = "sync")]
+        {
+            self.configured().ok().and_then(|cfg| {
+                cfg.editor_proxy_handle_where(
+                    path,
+                    || {
+                        crate::sync::low_memory::is_active()
+                            || crate::sync::hooks::imp_resident_raw_exceeds_ram(path)
+                    },
+                    load,
+                )
+            })
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            let _ = (path, load);
             None
         }
     }
@@ -3242,10 +3270,8 @@ mod imp {
             let (w, h) = self.resolve_record_dims(&rk, &record, &content_id)?;
             let previews = self.preview_store_dir();
             let lease = self.acquire_preview_lease(&content_id);
-            if !stub_preview_present(&previews, &content_id) {
-                return None;
-            }
             let dng_path = stub_preview_path(&previews, &content_id);
+            let file = std::fs::File::open(&dng_path).ok()?;
             let _ = rrcloud_core::mtime::set_mtime(&dng_path, std::time::SystemTime::now());
             let orig_long = w.max(h);
             let proxy_long_edge = orig_long.min(rrcloud_core::proxy::PROXY_LONG_EDGE);
@@ -3255,6 +3281,7 @@ mod imp {
                 orig_height: h,
                 proxy_long_edge,
                 _read_lease: Some(lease),
+                _open_file: Some(Arc::new(file)),
             })
         }
 
@@ -3276,10 +3303,10 @@ mod imp {
         /// (`fetch_stub_preview_cancellable`) if the load is superseded
         /// after. A superseded lookup returns `None` and leaves no marker
         /// and no partial file behind.
-        pub fn editor_proxy_handle(
+        pub fn editor_proxy_handle_where(
             &self,
             path: &Path,
-            prefer_for_resident: bool,
+            prefer_for_resident: impl FnOnce() -> bool,
             load: Option<&super::super::hooks::EditorLoadToken>,
         ) -> Option<super::super::hooks::ProxyHandle> {
             let rk = relkey(path, &self.sync_root).ok()?;
@@ -3287,28 +3314,30 @@ mod imp {
             if record.deleted || record.kind != Kind::Original {
                 return None;
             }
-            let eligible = Self::placeholder_state(record.state)
-                || (prefer_for_resident
-                    && matches!(record.state, ItemState::Hydrated | ItemState::Synced)
-                    && crate::decode::formats::is_raw_file(path));
-            if !eligible {
+            let is_placeholder = Self::placeholder_state(record.state);
+            let prefer_resident = !is_placeholder
+                && matches!(record.state, ItemState::Hydrated | ItemState::Synced)
+                && crate::decode::formats::is_raw_file(path)
+                && prefer_for_resident();
+            if !is_placeholder && !prefer_resident {
                 return None;
             }
             let content_id = tracked_content_id(&record)?;
-            if !Self::placeholder_state(record.state)
-                && !Self::resident_matches_record(path, &record, &content_id)
-            {
-                log::debug!(
-                    "smart preview not used for {}: local file differs from the tracked content",
-                    path.display()
-                );
-                return None;
-            }
             let (w, h) = self.resolve_record_dims(&rk, &record, &content_id)?;
             let previews = self.preview_store_dir();
             let dng_path = stub_preview_path(&previews, &content_id);
             let lease = self.acquire_preview_lease(&content_id);
             if !stub_preview_present(&previews, &content_id) {
+                // Pre-check resident identity on cache misses only so an
+                // overwritten local RAW never wastes an S3 GET, while cache
+                // hits pay `resident_matches_record` only once below.
+                if !is_placeholder && !Self::resident_matches_record(path, &record, &content_id) {
+                    log::debug!(
+                        "smart preview not used for {}: local file differs from the tracked content",
+                        path.display()
+                    );
+                    return None;
+                }
                 let fetched = {
                     let superseded = || load.is_some_and(|l| l.is_superseded());
                     let Some(_permit) = EDITOR_PREVIEW_FETCHES.acquire(&superseded) else {
@@ -3386,9 +3415,10 @@ mod imp {
             } else {
                 let _ = rrcloud_core::mtime::set_mtime(&dng_path, std::time::SystemTime::now());
             }
-            if !stub_preview_present(&previews, &content_id) {
-                return None;
-            }
+            // Open the file descriptor while `self` (`Configured`) and `lease`
+            // are still held, so an Android background handoff + WorkManager
+            // unlink before decoding starts still reads the complete inode.
+            let file = std::fs::File::open(&dng_path).ok()?;
             // Re-read the live record after any in-flight S3 fetch: a concurrent
             // sync cycle can delete or replace the item at `rk` (or an out-of-band
             // write can replace the resident file) without bumping the editor
@@ -3401,7 +3431,7 @@ mod imp {
                 return None;
             }
             let still_eligible = Self::placeholder_state(current.state)
-                || (prefer_for_resident
+                || (prefer_resident
                     && matches!(current.state, ItemState::Hydrated | ItemState::Synced)
                     && Self::resident_matches_record(path, &current, &content_id));
             if !still_eligible {
@@ -3415,6 +3445,7 @@ mod imp {
                 orig_height: h,
                 proxy_long_edge,
                 _read_lease: Some(lease),
+                _open_file: Some(Arc::new(file)),
             })
         }
 

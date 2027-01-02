@@ -38,11 +38,13 @@ const DEFAULT_SYNC: SyncSettings = {
  */
 export default function SyncSettingsSection() {
   const appSettings = useSettingsStore((s) => s.appSettings);
+  const setAppSettings = useSettingsStore((s) => s.setAppSettings);
   const handleSettingsChange = useSettingsStore((s) => s.handleSettingsChange);
   const status = useSyncStore((s) => s.status);
   const { refreshStatus, configure, setCredentials } = useSyncActions();
 
   const [form, setForm] = useState<SyncSettings>(appSettings?.sync ?? DEFAULT_SYNC);
+  const [lowMemError, setLowMemError] = useState('');
   const [accessKey, setAccessKey] = useState('');
   const [secretKey, setSecretKey] = useState('');
   const [savingCreds, setSavingCreds] = useState(false);
@@ -170,13 +172,25 @@ export default function SyncSettingsSection() {
 
   const onLowMemoryChange = async (raw: string) => {
     const lowMemoryMode = raw === 'on' ? true : raw === 'off' ? false : null;
-    setForm((f) => ({ ...f, lowMemoryMode }));
-    if (appSettings) {
-      const nextSavedSync: SyncSettings = { ...(appSettings.sync ?? DEFAULT_SYNC), lowMemoryMode };
-      ignoreSyncRef.current = nextSavedSync;
-      await handleSettingsChange({ ...appSettings, sync: nextSavedSync });
+    setLowMemError('');
+    if (!appSettings) {
+      setForm((f) => ({ ...f, lowMemoryMode }));
+      return;
     }
-    await refreshStatus();
+    const nextSavedSync: SyncSettings = { ...(appSettings.sync ?? DEFAULT_SYNC), lowMemoryMode };
+    const nextSettings = { ...appSettings, sync: nextSavedSync };
+    const { searchCriteria: _searchCriteria, ...settingsToSave } = nextSettings as typeof nextSettings & {
+      searchCriteria?: unknown;
+    };
+    try {
+      await invoke(Invokes.SaveSettings, { settings: settingsToSave });
+      ignoreSyncRef.current = nextSavedSync;
+      setAppSettings(nextSettings);
+      setForm((f) => ({ ...f, lowMemoryMode }));
+      await refreshStatus();
+    } catch (err) {
+      setLowMemError(String(err));
+    }
   };
 
   return (
@@ -195,6 +209,7 @@ export default function SyncSettingsSection() {
             <option value="off">Off</option>
           </select>
         </div>
+        {lowMemError && <p className="text-red-400 text-xs">Failed to save Low-RAM setting: {lowMemError}</p>}
         <p className="text-text-secondary text-sm">
           Edits 2560 px smart previews instead of full RAWs, disables background neighbor preloading, caps
           CPU/GPU/WebKit caches, and releases editor memory when returning to the library. Exports still render from

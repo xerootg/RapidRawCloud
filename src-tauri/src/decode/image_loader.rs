@@ -1308,14 +1308,18 @@ pub async fn load_image(
                 drop(_preload_guard);
                 return Ok(result);
             }
-            Err(err) if err == "Load cancelled" => return Err(err),
+            Err(crate::sync::proxy_load::ProxyLoadError::Cancelled) => {
+                return Err("Load cancelled".to_string());
+            }
             Err(err) => {
+                let confirmed_invalid =
+                    matches!(err, crate::sync::proxy_load::ProxyLoadError::InvalidData(_));
                 log::warn!(
                     "Smart preview read/decode failed for '{}' ({}); invalidating cached proxy and loading original",
                     source_path_str,
                     err
                 );
-                crate::sync::hooks::invalidate_proxy_handle(&handle);
+                crate::sync::hooks::invalidate_proxy_handle_with(&handle, confirmed_invalid);
             }
         }
         if state.load_image_generation.load(Ordering::SeqCst) != my_generation {

@@ -113,21 +113,55 @@ pub fn proxy_reported_dimensions(
     journal_dims
 }
 
-/// §4.4 proxy edit mode load. Decodes the smart preview DNG through
-/// [`crate::decode::image_loader::load_base_image_from_bytes`] (hitting the LinearRaw branch with the
-/// §4.1 clamp fix), registers `(orig_dims, proxy_scale)` on the decoded `Arc`
-/// via [`crate::sync::hooks::register_proxy_base`] — the scale measured from
-/// the decoded pixels by [`decoded_proxy_scale`], never the handle's nominal
-/// `proxy_long_edge` — sets
-/// `original_image`, and returns a [`LoadImageResult`] reporting the ORIGINAL
-/// (journal) dimensions via [`proxy_reported_dimensions`].
-///
-/// Reached when `SyncManager::proxy_handle` returns a handle — i.e. the original
-/// is an evicted stub with a present `.pxy.dng` proxy and journaled `(w,h)`.
-/// Otherwise `load_image` falls through to the §3.5 hydrate path. The stored
-/// `proxy_scale` (§4.4) is consumed by the render paths
-/// (`generate_transformed_preview` / `generate_thumbnail_data`) so
-/// original-pixel-space mask/crop geometry maps onto the proxy base.
+/// Outcome of a failed [`load_image_from_proxy`] attempt, distinguishing
+/// superseded cancellations, transient file-read errors (retryable), and
+/// confirmed invalid smart-preview payloads (throttled via `.noproxy`).
+#[derive(Debug)]
+pub enum ProxyLoadError {
+    Cancelled,
+    ReadIo(String),
+    InvalidData(String),
+}
+
+impl std::fmt::Display for ProxyLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Load cancelled"),
+            Self::ReadIo(msg) | Self::InvalidData(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn read_proxy_bytes(
+    open_file: Option<&std::fs::File>,
+    dng_path: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    if let Some(file) = open_file {
+        if let Ok(mmap) = unsafe { memmap2::Mmap::map(file) } {
+            return Ok(mmap.to_vec());
+        }
+        if let Ok(mut dup) = file.try_clone() {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut buf = Vec::new();
+            if dup.seek(SeekFrom::Start(0)).is_ok() && dup.read_to_end(&mut buf).is_ok() {
+                return Ok(buf);
+            }
+        }
+    }
+    match read_file_mapped(dng_path) {
+        Ok(mmap) => Ok(mmap.to_vec()),
+        Err(_) => fs::read(dng_path)
+            .map_err(|e| format!("Failed to read smart preview {}: {}", dng_path.display(), e)),
+    }
+}
+
+/// §4.4 proxy edit mode load. Decodes the smart preview DNG strictly through
+/// [`decode_proxy_dng_strict`], registers `(orig_dims, proxy_scale)` on the
+/// decoded `Arc` via [`crate::sync::hooks::register_proxy_base`] — the scale
+/// measured from the decoded pixels by [`decoded_proxy_scale`], never the
+/// handle's nominal `proxy_long_edge` — sets `original_image`, and returns a
+/// [`LoadImageResult`] reporting the ORIGINAL (journal) dimensions via
+/// [`proxy_reported_dimensions`].
 #[allow(clippy::needless_pass_by_value)]
 pub async fn load_image_from_proxy(
     path: String,
@@ -137,16 +171,10 @@ pub async fn load_image_from_proxy(
     state: &AppState,
     session_id: Option<u64>,
     my_generation: usize,
-) -> Result<LoadImageResult, String> {
+) -> Result<LoadImageResult, ProxyLoadError> {
     let generation_tracker = state.load_image_generation.clone();
     let cancel_token = Some((generation_tracker.clone(), my_generation));
 
-    // §4.1/§4.4: disable the loader's own color-NR so we can re-apply it
-    // scaled by `proxy_scale` (E2) rather than at the full-resolution amount.
-    // (The `linear_raw_mode` pin this path used to carry went with upstream's
-    // setting in the 2026-11-30 merge: LinearRaw data now develops one way.
-    // Upstream's capture sharpening is keyed on the original's develop dims,
-    // so it skips a proxy base on its own.)
     let orig_color_nr = settings.raw_preprocessing_color_nr.unwrap_or(0.5);
     let mut decode_settings = settings.clone();
     decode_settings.raw_preprocessing_color_nr = Some(0.0);
@@ -157,54 +185,50 @@ pub async fn load_image_from_proxy(
     let read_lease = handle.clone();
 
     let decoded = tokio::task::spawn_blocking(
-        move || -> Result<(DynamicImage, f32, HashMap<String, String>, crate::decode::as_shot::AsShot), String> {
-            let _keep_lease_until_read = read_lease;
+        move || -> Result<(DynamicImage, f32, HashMap<String, String>, crate::decode::as_shot::AsShot), ProxyLoadError> {
+            let keep_handle = read_lease;
             if generation_tracker.load(Ordering::SeqCst) != my_generation {
-                return Err("Load cancelled".to_string());
+                return Err(ProxyLoadError::Cancelled);
             }
-            let bytes = match read_file_mapped(dng_path.as_path()) {
-                Ok(mmap) => mmap.to_vec(),
-                Err(_) => fs::read(&dng_path).map_err(|e| {
-                    format!("Failed to read smart preview {}: {}", dng_path.display(), e)
-                })?,
-            };
-            drop(_keep_lease_until_read);
+            let bytes = read_proxy_bytes(keep_handle._open_file.as_deref(), dng_path.as_path())
+                .map_err(ProxyLoadError::ReadIo)?;
+            drop(keep_handle);
             if generation_tracker.load(Ordering::SeqCst) != my_generation {
-                return Err("Load cancelled".to_string());
+                return Err(ProxyLoadError::Cancelled);
             }
             #[cfg(feature = "sync")]
-            rrcloud_core::proxy::validate_proxy_dng(&bytes)
-                .map_err(|e| format!("Invalid smart preview {}: {e}", dng_path.display()))?;
-            let img = decode_proxy_dng_strict(&bytes, &decode_settings, cancel_token.clone())?;
-            // §4.4: proxy_scale = proxy_long_edge / orig_long_edge, with the
-            // proxy long edge read off the decoded base. Both share the
-            // §4.2-step-3 develop provenance, so this cannot misplace masks.
+            rrcloud_core::proxy::validate_proxy_dng(&bytes).map_err(|e| {
+                ProxyLoadError::InvalidData(format!(
+                    "Invalid smart preview {}: {e}",
+                    dng_path.display()
+                ))
+            })?;
+            let img = decode_proxy_dng_strict(&bytes, &decode_settings, cancel_token.clone())
+                .map_err(|e| {
+                    if e == "Load cancelled" || e.contains("Load cancelled") {
+                        ProxyLoadError::Cancelled
+                    } else {
+                        ProxyLoadError::InvalidData(e)
+                    }
+                })?;
             let proxy_scale = decoded_proxy_scale(journal_dims, img.dimensions());
-            // E2: the full-resolution enhance amount, scaled to the proxy
-            // resolution by the same measured scale the geometry uses.
             let color_nr_amount = orig_color_nr.clamp(0.0, 1.0) * proxy_scale;
             let img = crate::decode::develop::enhance(img, color_nr_amount);
             let exif = crate::metadata::sidecar::read_exif_data(&dng_path_str, &bytes);
-            // As-shot white balance and exposure are properties of the
-            // ORIGINAL raw; the proxy stands in for both (WB from the
-            // original's AsShotNeutral + matrices, exposure — incl. maker-note
-            // highlight preservation — from its as-shot record).
             let as_shot = crate::sync::hooks::proxy_as_shot(&bytes)
                 .unwrap_or_else(crate::decode::as_shot::AsShot::reference);
             Ok((img, proxy_scale, exif, as_shot))
         },
     )
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| ProxyLoadError::ReadIo(e.to_string()))??;
 
     let (proxy_img, proxy_scale, exif_data, as_shot) = decoded;
 
     if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
-        return Err("Load cancelled".to_string());
+        return Err(ProxyLoadError::Cancelled);
     }
 
-    // §4.4 (w,h) provenance: report the ORIGINAL (journal) dimensions, never
-    // the decoded proxy's reduced size — the latter only feeds `proxy_scale`.
     let (reported_width, reported_height) =
         proxy_reported_dimensions(journal_dims, proxy_img.dimensions());
 
@@ -220,14 +244,13 @@ pub async fn load_image_from_proxy(
             image,
             is_raw: true,
             as_shot,
-            // A smart preview carries no gain map and is never footage; the lens
-            // profile is looked up by the original's path.
             has_gain_map: false,
             source_time: None,
             footage: false,
             lens_source: None,
         },
-    )?;
+    )
+    .map_err(|_| ProxyLoadError::Cancelled)?;
 
     Ok(LoadImageResult {
         width: reported_width,
@@ -301,5 +324,20 @@ mod tests {
         // embedded JPEG preview.
         let truncated = &valid[..valid.len() / 2];
         assert!(decode_proxy_dng_strict(truncated, &AppSettings::default(), None).is_err());
+    }
+
+    #[test]
+    fn read_proxy_bytes_succeeds_from_open_file_after_path_is_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smart_preview.dng");
+        let payload = b"synthetic-proxy-inode-payload";
+        std::fs::write(&path, payload).unwrap();
+        let open = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+
+        let read = super::read_proxy_bytes(Some(&open), &path)
+            .expect("open file handle keeps unlinked smart preview readable");
+        assert_eq!(read, payload);
     }
 }

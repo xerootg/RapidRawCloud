@@ -16,6 +16,7 @@ import { AlbumItem, ImageFile } from '../types/library';
 import { INITIAL_ADJUSTMENTS } from '../utils/adjustments';
 import {
   closeEditorSession,
+  isEditorSessionOpen,
   leaveEditorSession,
   livePreviewUrls,
   loadImage,
@@ -368,14 +369,14 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
         loadImage(path, sessionId)
           .then((_result: any) => {
-            if (selectedImagePathRef.current !== path) return;
+            if (!isEditorSessionOpen(sessionId, path) || selectedImagePathRef.current !== path) return;
             isBackendReadyRef.current = true;
             currentResRef.current = 0;
             setEditor({ originalSize: { width: _result.width, height: _result.height } });
             notifyEmbeddedPreview(_result);
           })
           .catch((err: any) => {
-            if (selectedImagePathRef.current !== path) return;
+            if (!isEditorSessionOpen(sessionId, path) || selectedImagePathRef.current !== path) return;
             if (!String(err).includes('cancelled')) console.error('Background load_image failed on cache hit:', err);
             isBackendReadyRef.current = true;
             currentResRef.current = 0;
@@ -383,7 +384,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
         invoke(Invokes.LoadMetadata, { path })
           .then((metadata: any) => {
-            if (selectedImagePathRef.current !== path) return;
+            if (!isEditorSessionOpen(sessionId, path) || selectedImagePathRef.current !== path) return;
             const freshAdjustments = adjustmentsFromMetadata(metadata.adjustments);
             if (!isSliderDragging && !isSameValue(cached.adjustments, freshAdjustments)) {
               setEditor({ adjustments: freshAdjustments });

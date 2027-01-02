@@ -2428,25 +2428,28 @@ pub async fn fetch_stub_thumbs_with(
         thumbs_dir,
         content_id,
         true,
+        true,
         retry_after,
         &mut None,
     )
     .await
 }
 
-/// Fetches `_small.jpg` (always, when missing) and optionally `_medium.jpg`
-/// (`include_medium`, subject to `medium_budget_remaining` when `Some`) for
-/// `content_id` into `thumbs_dir`.
+/// Fetches selected thumbnail tiers (`include_small`, `include_medium`; the
+/// latter subject to `medium_budget_remaining` when `Some`) for `content_id`
+/// into `thumbs_dir`.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_stub_thumbs_selected(
     s3: &impl S3Api,
     bucket: &str,
     thumbs_dir: &Path,
     content_id: &ContentId,
+    include_small: bool,
     include_medium: bool,
     retry_after: std::time::Duration,
     medium_budget_remaining: &mut Option<u64>,
 ) -> Result<ThumbFetch, TransferError> {
-    let want_small = !stub_small_thumb_present(thumbs_dir, content_id);
+    let want_small = include_small && !stub_small_thumb_present(thumbs_dir, content_id);
     let want_medium = include_medium
         && !stub_thumb_path(thumbs_dir, content_id, ThumbSize::Medium).is_file()
         && medium_budget_remaining.is_none_or(|rem| rem > 0);
@@ -2460,10 +2463,11 @@ async fn fetch_stub_thumbs_selected(
     std::fs::create_dir_all(thumbs_dir).map_err(|e| io_err(thumbs_dir, e))?;
 
     let mut fetched_any = false;
-    let sizes: &[ThumbSize] = if include_medium {
-        &[ThumbSize::Small, ThumbSize::Medium]
-    } else {
-        &[ThumbSize::Small]
+    let sizes: &[ThumbSize] = match (include_small, include_medium) {
+        (true, true) => &[ThumbSize::Small, ThumbSize::Medium],
+        (true, false) => &[ThumbSize::Small],
+        (false, true) => &[ThumbSize::Medium],
+        (false, false) => &[],
     };
     for &size in sizes {
         let dest = stub_thumb_path(thumbs_dir, content_id, size);
@@ -2562,6 +2566,7 @@ pub async fn fetch_stub_small_thumb(
         bucket,
         thumbs_dir,
         content_id,
+        true,
         false,
         STUB_THUMB_RETRY_AFTER,
         &mut None,
@@ -2757,7 +2762,9 @@ pub async fn pump_stub_thumbs_budgeted(
             continue;
         }
         let mtime_unix = record.mtime_unix_ns.div_euclid(1_000_000_000);
-        let has_small = stub_small_thumb_present(thumbs_dir, &cid);
+        let has_small = stub_small_thumb_present(thumbs_dir, &cid)
+            || preview_budget
+                .is_some_and(|(previews_dir, _)| stub_small_thumb_present(previews_dir, &cid));
         let has_medium = stub_thumb_path(thumbs_dir, &cid, ThumbSize::Medium).is_file()
             || preview_budget.is_some_and(|(previews_dir, _)| {
                 stub_thumb_path(previews_dir, &cid, ThumbSize::Medium).is_file()
@@ -2860,6 +2867,7 @@ pub async fn pump_stub_thumbs_budgeted(
                 bucket,
                 thumbs_dir,
                 &cid,
+                false,
                 true,
                 STUB_THUMB_RETRY_AFTER,
                 &mut unlimited,
@@ -2887,6 +2895,7 @@ pub async fn pump_stub_thumbs_budgeted(
                 bucket,
                 thumbs_dir,
                 &cid,
+                false,
                 true,
                 STUB_THUMB_RETRY_AFTER,
                 &mut remaining_budget,
@@ -3056,6 +3065,26 @@ pub async fn fetch_stub_preview_cancellable_with(
         PreviewAttempt::Done(outcome) => Ok(outcome),
         // Unreachable without a budget; read as "nothing installed".
         PreviewAttempt::OverBudget => Ok(PreviewFetch::Throttled),
+    }
+}
+
+/// Removes a cached `.pxy.dng` file at `dng_path` and, when `confirmed_invalid`
+/// is `true` (pixel/strip decode failed on an already-fetched preview), records
+/// its sibling `<content_id>.noproxy` negative-cache marker so neither the next
+/// editor open nor background prefetch re-downloads the broken object for
+/// [`STUB_THUMB_RETRY_AFTER`]. Transient file-read errors pass `false` so the
+/// preview stays immediately retryable.
+pub fn invalidate_cached_stub_preview(dng_path: &Path, confirmed_invalid: bool) {
+    let _ = std::fs::remove_file(dng_path);
+    if confirmed_invalid {
+        if let (Some(dir), Some(name)) = (
+            dng_path.parent(),
+            dng_path.file_name().and_then(|n| n.to_str()),
+        ) {
+            if let Some(stem) = name.strip_suffix(PROXY_FILE_SUFFIX) {
+                touch_marker(&dir.join(format!("{stem}.noproxy")));
+            }
+        }
     }
 }
 

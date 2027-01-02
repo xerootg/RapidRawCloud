@@ -18,7 +18,7 @@ import { Invokes } from '../types/invokes';
 import { Panel } from '../types/ui';
 import { debouncedSave, getOriginalAdjustments } from './useEditorActions';
 import { globalImageCache, releasePreviewUrl } from '../utils/ImageLRUCache';
-import { prepareAdjustmentsPayload } from '../utils/backendPayload';
+import { currentEditorSessionId, isEditorSessionOpen, prepareAdjustmentsPayload } from '../utils/backendPayload';
 import { calculateTargetResolution, getVisibleImageRegion } from '../utils/previewResolution';
 import { getDevicePixelRatio } from '../utils/displayScale';
 
@@ -134,6 +134,8 @@ export function useImageProcessing(
       ]);
       if (key === originalRequestKeyRef.current) return;
       originalRequestKeyRef.current = key;
+      const targetPath = image.path;
+      const sessionId = currentEditorSessionId(targetPath);
 
       const { payload, markSent } = prepareAdjustmentsPayload(originalAdjustments);
       try {
@@ -149,12 +151,23 @@ export function useImageProcessing(
         });
         markSent();
 
-        if (key !== originalRequestKeyRef.current || !buffer || buffer.byteLength === 0) return;
+        const liveEditor = useEditorStore.getState();
+        if (
+          key !== originalRequestKeyRef.current ||
+          !buffer ||
+          buffer.byteLength === 0 ||
+          useUIStore.getState().activeView !== 'editor' ||
+          liveEditor.compareView === 'off' ||
+          liveEditor.selectedImage?.path !== targetPath ||
+          (sessionId !== null && !isEditorSessionOpen(sessionId, targetPath))
+        ) {
+          return;
+        }
 
         const url = isWgpuRender(buffer) ? null : URL.createObjectURL(new Blob([buffer], { type: 'image/jpeg' }));
         setEditor((state) => {
           releasePreviewUrl(state.originalPreview?.url);
-          return { originalPreview: { path: image.path, url } };
+          return { originalPreview: { path: targetPath, url } };
         });
       } catch {
         if (key === originalRequestKeyRef.current) originalRequestKeyRef.current = null;

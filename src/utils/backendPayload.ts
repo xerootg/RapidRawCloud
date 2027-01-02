@@ -98,6 +98,9 @@ export const openEditorSession = (path: string): number => {
 export const editorSessionFor = (path: string): number =>
   openSession?.path === path ? openSession.id : openEditorSession(path);
 
+export const currentEditorSessionId = (path: string): number | null =>
+  openSession?.path === path ? openSession.id : null;
+
 export const isEditorSessionOpen = (id: number, path: string): boolean =>
   openSession !== null && openSession.id === id && openSession.path === path;
 
