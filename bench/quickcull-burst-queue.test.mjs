@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   MAX_BURST_FRAMES,
+  MAX_BURST_REQUEST,
   MAX_OVERRIDES,
   SOLO,
   adoptLateGroups,
@@ -17,15 +18,21 @@ import {
   dissolve,
   entryFrame,
   focusCursor,
+  itemPaths,
+  mergeBurstAnswers,
   mergeItems,
   newestFirst,
   nextUndecidedFrame,
   parseOverrides,
+  partitionBurstRequests,
   recordDecision,
   recordLeave,
   recordRegroup,
+  revisionOf,
+  showsAnother,
   splitAt,
   takeOut,
+  touch,
   undoLastStep,
   undoPins,
 } from '../src/components/quickcull/burstQueue.ts';
@@ -245,6 +252,141 @@ test('adoptLateGroups: a late detection answer regroups only the cards ahead of 
   assert.deepEqual(adoptLateGroups({ ...session(timeline), index: 7 }, late), {});
   assert.deepEqual(adoptLateGroups(s, []), {});
   assert.deepEqual(adoptLateGroups(session(timeline, late), late), {});
+});
+
+test('adoptLateGroups: cards the undo stack still points at are protected, also ahead of the cursor', () => {
+  // Focus-compare: "g" and "f" were pinned (cursor moved on to "e"), both were decided on the pins, then the
+  // decision on "g" was undone, which put the cursor back on card 0 with the step for "f" (card 1) still to undo.
+  const timeline = tl('g', 'f', 'e', 'd');
+  let s = { ...session(timeline), index: 2 };
+  s = apply(s, recordDecision(s, 'f', 'keep', UNRATED, { index: 2, frame: 0 }, true));
+  s = apply(s, recordDecision(s, 'g', 'keep', UNRATED, { index: 2, frame: 0 }, true));
+  s = apply(s, undoLastStep(s).patch);
+  assert.deepEqual([s.index, s.undo.length, s.undo[0].at.index], [0, 1, 1]);
+
+  s = apply(s, adoptLateGroups(s, [{ paths: ['d', 'e', 'f'], verified: true }]));
+  // "f" stays the single photo on card 1; only the frames beyond it are grouped.
+  assert.deepEqual(s.items, [single('g'), single('f'), burst(['d', 'e'])]);
+  const { patch, step } = undoLastStep(s);
+  assert.equal(itemPaths(s.items[patch.index])[patch.frame], step.path, 'undo lands on the photo it restores');
+
+  // A regroup still on the stack: undoing it goes back to the cards as they were under the earlier marks, so the
+  // cards reachable there are protected too. "c" and "b" were grouped by hand on card 1, then the burst was left.
+  let r = { ...session(tl('d', 'c', 'b', 'a')), index: 1 };
+  r = apply(r, recordRegroup(r, mergeItems(r.overrides, ['c'], ['b']), ['c', 'b'], 'c'));
+  assert.deepEqual(r.items, [single('d'), burst(['b', 'c'], true, true), single('a')]);
+  r = apply(r, adoptLateGroups(r, [{ paths: ['a', 'b', 'c'], verified: true }]));
+  // Nothing left to adopt ("b" and "c" are on a protected card, "a" alone is no burst): the session is unchanged.
+  assert.deepEqual(r.autoGroups, []);
+  r = apply(r, undoLastStep(r).patch);
+  assert.deepEqual(r.items, [single('d'), single('c'), single('b'), single('a')]);
+  assert.deepEqual([r.index, r.frame], [1, 0]);
+
+  // With a longer tail the frames beyond the protected cards still group, before and after that undo.
+  let t = { ...session(tl('e', 'd', 'c', 'b', 'a')), index: 1 };
+  t = apply(t, recordLeave(t, { index: 2, frame: 0 }));
+  t = apply(t, recordRegroup(t, takeOut(t.overrides, 'c'), ['c'], 'c'));
+  t = apply(t, adoptLateGroups(t, [{ paths: ['a', 'b', 'c', 'd'], verified: true }]));
+  assert.deepEqual(t.items, [single('e'), single('d'), single('c'), burst(['a', 'b'])]);
+  t = apply(t, undoLastStep(t).patch);
+  assert.deepEqual(t.items, [single('e'), single('d'), single('c'), burst(['a', 'b'])]);
+  t = apply(t, undoLastStep(t).patch);
+  assert.deepEqual([t.index, itemPaths(t.items[t.index])[t.frame]], [1, 'd']);
+});
+
+test('revisions: a swipe is dropped when its photo was acted on after the finger lifted', () => {
+  const revs = new Map();
+  const atPointerUp = revisionOf(revs, 'a');
+  assert.equal(atPointerUp, revisionOf(revs, 'a'), 'nothing happened in between: the swipe lands');
+  touch(revs, 'b'); // another photo decided meanwhile
+  assert.equal(atPointerUp, revisionOf(revs, 'a'));
+  touch(revs, 'a'); // Keep pressed on the same frame during the fly-off
+  assert.notEqual(atPointerUp, revisionOf(revs, 'a'));
+  const afterKeep = revisionOf(revs, 'a');
+  touch(revs, 'a'); // ...or its step undone
+  assert.notEqual(afterKeep, revisionOf(revs, 'a'));
+  touch(revs, null);
+  assert.equal(revs.size, 2);
+});
+
+test('showsAnother: a decision waits only while the card still shows a different frame', () => {
+  assert.equal(showsAnother({ card: 'burst-1', path: 'a' }, 'burst-1', 'b'), true);
+  assert.equal(showsAnother({ card: 'burst-1', path: 'b' }, 'burst-1', 'b'), false);
+  // The file name standing in for the picture counts as showing the photo; the name of another frame does not.
+  assert.equal(showsAnother({ card: 'burst-1', path: 'b', named: true }, 'burst-1', 'b'), false);
+  assert.equal(showsAnother({ card: 'burst-1', path: 'a', named: true }, 'burst-1', 'b'), true);
+  // Nothing shown yet, or what was shown belongs to another card: nothing misleading is on screen.
+  assert.equal(showsAnother(null, 'burst-1', 'b'), false);
+  assert.equal(showsAnother({ card: 'burst-0', path: 'a' }, 'burst-1', 'b'), false);
+});
+
+test('partitionBurstRequests: requests stay within the cap and never cut a series', () => {
+  const names = (folder, prefix, n, ext = 'NEF') =>
+    Array.from({ length: n }, (_, i) => `${folder}/${prefix}${String(i + 1).padStart(4, '0')}.${ext}`);
+  assert.equal(MAX_BURST_REQUEST, 20000);
+  assert.deepEqual(partitionBurstRequests([]), []);
+  // The usual case: everything in one request, in the order given.
+  const small = [...names('/a', 'DSC_', 3), ...names('/b', 'DSC_', 2)];
+  assert.deepEqual(partitionBurstRequests(small), [small]);
+
+  // Folders are packed whole, in first-seen order, also when their photos arrive interleaved.
+  const a = names('/a', 'DSC_', 3);
+  const b = names('C:\\shots\\b', 'DSC_', 3);
+  const c = names('/c', 'DSC_', 2);
+  assert.deepEqual(partitionBurstRequests([a[0], b[0], a[1], c[0], b[1], a[2], b[2], c[1]], 5), [a, [...b, ...c]]);
+
+  // A folder over the cap is divided by series: prefix and extension, digits aside, extension case aside.
+  const big = [
+    ...names('/big', 'DSC_', 3),
+    ...names('/big', 'IMG_', 2),
+    '/big/DSC_0004.nef',
+    ...names('/big', 'DSC_', 2, 'JPG'),
+    '/big/notes',
+  ];
+  const parts = partitionBurstRequests(big, 4);
+  assert.deepEqual(parts, [
+    ['/big/DSC_0001.NEF', '/big/DSC_0002.NEF', '/big/DSC_0003.NEF', '/big/DSC_0004.nef'],
+    ['/big/IMG_0001.NEF', '/big/IMG_0002.NEF', '/big/DSC_0001.JPG', '/big/DSC_0002.JPG'],
+    ['/big/notes'],
+  ]);
+  assert.deepEqual(parts.flat().sort(), [...big].sort(), 'every path is asked about exactly once');
+
+  // The stated limit: one series over the cap is cut every `cap` photos.
+  assert.deepEqual(
+    partitionBurstRequests(names('/a', 'DSC_', 5), 2).map((r) => r.length),
+    [2, 2, 1],
+  );
+  // ...in capture order, not list order: each request is one stretch of the shoot, so a burst is cut at most in
+  // two, never dealt out frame by frame across requests. Time first, then name (numeric) for frames of one second.
+  const shot = names('/a', 'DSC_', 6);
+  const when = Object.fromEntries(shot.map((p, i) => [p, 100 + Math.floor(i / 2)]));
+  const shuffled = [shot[4], shot[0], shot[3], shot[5], shot[1], shot[2]];
+  assert.deepEqual(
+    partitionBurstRequests(shuffled, 4, (p) => when[p]),
+    [shot.slice(0, 4), shot.slice(4)],
+  );
+  // With no times to go by, name order still keeps neighbours together.
+  assert.deepEqual(partitionBurstRequests(shuffled, 4), [shot.slice(0, 4), shot.slice(4)]);
+  // A series within the cap is left in the order given, also in a folder that is over it.
+  assert.deepEqual(partitionBurstRequests([shot[1], '/a/IMG_0002.NEF', shot[0], '/a/IMG_0001.NEF'], 2), [
+    [shot[1], shot[0]],
+    ['/a/IMG_0002.NEF', '/a/IMG_0001.NEF'],
+  ]);
+});
+
+test("mergeBurstAnswers: several answers read as one, ordered by each burst's first frame, oldest first", () => {
+  const times = { '/b/DSC_1.NEF': 10, '/a/DSC_7.NEF': 20, '/a/DSC_9.NEF': 20, '/a/DSC_10.NEF': 20 };
+  const modified = (p) => times[p] ?? 0;
+  const g = (...paths) => ({ paths, verified: true });
+  const one = [g('/a/DSC_9.NEF', 'x'), g('/b/DSC_1.NEF', 'y')];
+  assert.equal(mergeBurstAnswers([one], modified), one, 'a single answer keeps the backend order untouched');
+  assert.deepEqual(mergeBurstAnswers([], modified), []);
+  assert.deepEqual(
+    mergeBurstAnswers([[g('/a/DSC_10.NEF', 'x'), g('/a/DSC_9.NEF', 'y')], [], [g('/b/DSC_1.NEF', 'z')]], modified).map(
+      (b) => b.paths[0],
+    ),
+    ['/b/DSC_1.NEF', '/a/DSC_9.NEF', '/a/DSC_10.NEF'],
+  );
 });
 
 test('undo: decisions, re-decisions, leaving and regrouping all unwind on one stack', () => {

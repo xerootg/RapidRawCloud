@@ -37,6 +37,8 @@ import {
   Cursor,
   MAX_BURST_FRAMES,
   Overrides,
+  Revisions,
+  Shown,
   dissolve,
   entryFrame,
   itemPaths,
@@ -45,8 +47,11 @@ import {
   recordDecision,
   recordLeave,
   recordRegroup,
+  revisionOf,
+  showsAnother,
   splitAt,
   takeOut,
+  touch,
   undoLastStep,
   undoPins,
 } from './burstQueue';
@@ -109,6 +114,25 @@ const leadPath = (item: CullItem) => (item.kind === 'single' ? item.path : item.
 const BURST_SWIPE_GUARD_MS = 350;
 /** Filmstrip thumbnails are requested for this many frames either side of the shown one. */
 const STRIP_WINDOW = 20;
+/**
+ * How long a burst card may go on showing the previous frame while the selected one loads. Past this the stage
+ * shows the selected frame's file name instead, so what is on screen is the photo a decision would be written to.
+ */
+const FRAME_LAG_MS = 800;
+/** How long the "nothing was changed" note stays up after a keep or archive was held back. */
+const HELD_NOTE_MS = 2500;
+
+/** The card key the stage's `<img>` is mounted under: one per burst card, one per photo otherwise. */
+const burstCardKey = (index: number) => `burst-${index}`;
+
+/** A decision's photo and queue position, plus the two checks that it is still the decision the user made. */
+interface Target extends Cursor {
+  path: string;
+  /** The photo's action count when the decision was made (`Revisions`). */
+  rev: number;
+  /** The stage was still showing another frame of the burst. */
+  lagging: boolean;
+}
 
 const isStub = (image?: ImageFile) => !!image && (image.is_cloud_placeholder || image.sync_state === 'stub');
 
@@ -124,6 +148,18 @@ export default function QuickCullOverlay() {
   const [hint, setHint] = useState(false);
   const pointerPos = useRef({ x: 0, y: 0 });
   const swipeLockUntil = useRef(0);
+  const revisions = useRef<Revisions>(new Map());
+  // What the stage shows. The ref is what a decision checks (a key can arrive before React has rendered the frame
+  // it selected); the state copy is what rendering reads.
+  const shownRef = useRef<Shown | null>(null);
+  const [shown, setShown] = useState<Shown | null>(null);
+  const markShown = useCallback((next: Shown | null) => {
+    shownRef.current = next;
+    setShown(next);
+  }, []);
+  // The frame a keep or archive was last held back on, for the "still loading" note. A new object each time, so
+  // a repeated attempt restarts the note's clock.
+  const [held, setHeld] = useState<{ path: string } | null>(null);
 
   const comparing = pinned.length >= 2;
   const item = items[index];
@@ -193,13 +229,16 @@ export default function QuickCullOverlay() {
   }, [isOpen, items, index, burst, shownFrame]);
 
   /** The photo an action is about and where it sits in the queue, as it stood when the action was made. */
-  const targetNow = useCallback((): (Cursor & { path: string }) | null => {
+  const targetNow = useCallback((): Target | null => {
     const s = useQuickCullStore.getState();
+    const inCompare = s.pinned.length >= 2;
     const current = s.items[s.index];
     const frame = current?.kind === 'burst' ? Math.min(s.frame, current.paths.length - 1) : 0;
-    const path =
-      s.pinned.length >= 2 ? s.pinned[s.compareIndex % s.pinned.length] : (itemPaths(current)[frame] ?? null);
-    return path ? { path, index: s.index, frame } : null;
+    const path = inCompare ? s.pinned[s.compareIndex % s.pinned.length] : (itemPaths(current)[frame] ?? null);
+    if (!path) return null;
+    const lagging =
+      !inCompare && current?.kind === 'burst' && showsAnother(shownRef.current, burstCardKey(s.index), path);
+    return { path, index: s.index, frame, rev: revisionOf(revisions.current, path), lagging };
   }, []);
 
   const decide = useCallback(
@@ -212,12 +251,25 @@ export default function QuickCullOverlay() {
       // A swipe's target was fixed when the finger lifted, a moment before this runs. It still holds if the photo
       // is where it was and the queue is still on its card (flipping to another frame or pin in between changes
       // nothing). If the queue changed or moved on under it, the swipe is dropped rather than applied to a
-      // different photo, or a second time to one that a key or another swipe decided during the fly-off.
+      // different photo, or a second time to one that a key or another swipe decided during the fly-off. Position
+      // cannot see everything: Keep on a burst frame stays on the frame, so the photo's action count is checked
+      // too, and a swipe overtaken by a newer keep, archive or undo of the same photo is dropped.
       if (
-        inCompare ? !s.pinned.includes(path) : target.index !== s.index || itemPaths(current)[target.frame] !== path
+        (inCompare
+          ? !s.pinned.includes(path)
+          : target.index !== s.index || itemPaths(current)[target.frame] !== path) ||
+        target.rev !== revisionOf(revisions.current, path)
       ) {
         return;
       }
+      // The picture on screen was still the previous frame of the burst: a keep or archive would be written to a
+      // photo the user was not looking at. Hold it back and say so; leaving the burst writes nothing and goes ahead.
+      if (target.lagging && decision !== 'skip') {
+        setHeld({ path });
+        return;
+      }
+      setHeld(null);
+      touch(revisions.current, path);
       const onBurst = !inCompare && current?.kind === 'burst' ? current : null;
       const pins = s.pinned.filter((p) => p !== path);
       const unpin = { pinned: pins, compareIndex: pins.length ? s.compareIndex % pins.length : 0, sheet: false };
@@ -281,6 +333,9 @@ export default function QuickCullOverlay() {
     }
     // In compare the screen shows a pin, not the cursor's card: bring the photo undo came back to on screen.
     const back = itemPaths((patch.items ?? s.items)[patch.index ?? s.index])[patch.frame ?? s.frame];
+    // A swipe still flying off must not land on a photo whose last step has just been taken back.
+    if (step.kind === 'decide') touch(revisions.current, step.path);
+    touch(revisions.current, back);
     set({ ...patch, ...undoPins(s.pinned, step, back, MAX_PINS), sheet: false });
   }, [set]);
 
@@ -389,10 +444,39 @@ export default function QuickCullOverlay() {
 
   // New card: back to fit — except in compare, where the shared zoom point is the point. A burst is one card, so
   // moving between its frames keeps the zoom and pan (`rescaleView` in the image's onLoad holds the spot).
-  const cardKey = burst ? `burst-${index}` : (currentPath ?? '');
+  const cardKey = burst ? burstCardKey(index) : (currentPath ?? '');
   useEffect(() => {
     if (!comparing) reset();
   }, [cardKey, comparing, reset]);
+
+  // What the stage shows, kept in step with the card. A photo with no preview shows its file name, and so does a
+  // card already showing names: both count as showing the photo. A new card starts with nothing shown.
+  const named = !src || (shown?.named === true && shown.card === cardKey);
+  const lagging = !!currentPath && !named && showsAnother(shown, cardKey, currentPath);
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      if (shownRef.current) markShown(null);
+      return;
+    }
+    if (!currentPath) return;
+    if (named) markShown({ card: cardKey, path: currentPath, named: true });
+    else if (shownRef.current && shownRef.current.card !== cardKey) markShown(null);
+  }, [isOpen, cardKey, currentPath, named, markShown]);
+  // The note for a held-back decision does not wait on `lagging`: a swipe is judged when the finger lifts and
+  // reported after the fly-off, by which time the frame may have loaded. It stays up for a fixed time, and goes
+  // when the frame changes or a decision goes through, so it never turns up later with nothing pressed.
+  useEffect(() => setHeld(null), [currentPath]);
+  useEffect(() => {
+    if (!held) return;
+    const timer = window.setTimeout(() => setHeld(null), HELD_NOTE_MS);
+    return () => window.clearTimeout(timer);
+  }, [held]);
+  // The selected frame is taking long: stop showing the previous one and name the selected one instead.
+  useEffect(() => {
+    if (!lagging || !currentPath) return;
+    const timer = window.setTimeout(() => markShown({ card: cardKey, path: currentPath, named: true }), FRAME_LAG_MS);
+    return () => window.clearTimeout(timer);
+  }, [lagging, cardKey, currentPath, markShown]);
 
   // A burst card has just appeared: hold off swipes briefly, and show the one-time hint the first time ever.
   const onBurstCard = isOpen && !!burst;
@@ -622,7 +706,7 @@ export default function QuickCullOverlay() {
               transition: swipe.animating ? 'transform 170ms ease-out' : 'none',
             }}
           >
-            {src ? (
+            {src && (
               <img
                 // One element for a whole burst: the frame on screen stays up until the next one has decoded, so
                 // flipping does not flash.
@@ -631,23 +715,34 @@ export default function QuickCullOverlay() {
                 alt=""
                 draggable={false}
                 onLoad={(e) => {
+                  // A load reported for a source that has since been replaced is not this photo's picture: the
+                  // element still holds (and shows) the one before until the new source is ready.
+                  const el = e.currentTarget;
+                  if (currentPath && (!el.currentSrc || el.currentSrc === el.src)) {
+                    markShown({ card: cardKey, path: currentPath });
+                  }
                   // Hold the zoomed spot when this source fits the stage at another size than the last one.
                   const next = { w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight };
                   gestures.setView((v) => (v.s > ZOOM_EPS ? rescaleView(v, fit, fitSize(next, stage), stage) : v));
                   setNatural(next);
                 }}
+                // A picture that cannot be decoded gives way to the file name rather than to the frame before it.
+                onError={() => currentPath && markShown({ card: cardKey, path: currentPath, named: true })}
                 className="absolute left-1/2 top-1/2 max-w-none pointer-events-none"
                 style={{
+                  // Hidden, not unmounted, while the file name stands in for it: it has to go on loading.
+                  visibility: named ? 'hidden' : 'visible',
                   width: fit.w,
                   height: fit.h,
                   transform: `translate(-50%, -50%) translate(${view.tx}px, ${view.ty}px) scale(${view.s})`,
                   imageRendering: view.s > 3 ? 'pixelated' : 'auto',
                 }}
               />
-            ) : (
+            )}
+            {named && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
                 {fileName && <p className="text-sm font-medium text-white/80 break-all">{fileName}</p>}
-                {settled && !loading ? (
+                {!src && settled && !loading ? (
                   <>
                     <p className="text-xs text-white/50">
                       {stub ? 'No cloud preview published for this file yet' : 'No local preview available'}
@@ -747,6 +842,14 @@ export default function QuickCullOverlay() {
               </div>
             )}
           </>
+        )}
+        {held?.path === currentPath && (
+          <div
+            className="absolute top-3 left-1/2 -translate-x-1/2 rounded-md bg-black/70 px-3 py-1 text-sm whitespace-nowrap pointer-events-none"
+            role="status"
+          >
+            This frame was still loading. Nothing was changed.
+          </div>
         )}
         {loading && <div className="absolute bottom-3 left-1/2 -translate-x-1/2 text-xs text-white/70">Loading…</div>}
       </div>

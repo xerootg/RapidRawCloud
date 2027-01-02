@@ -325,22 +325,41 @@ const sameItem = (a: CullItem | undefined, b: CullItem | undefined) =>
   !!a && !!b && a.kind === b.kind && itemPaths(a).join('\n') === itemPaths(b).join('\n');
 
 /**
- * Burst detection answered after Quick Cull had already opened with single photos. The cards up to and including
- * the one on screen stay exactly as they are (so the cursor and every undo step remain valid); only the cards still
- * ahead are regrouped. A detected burst loses any frame the user has already been shown as a single photo.
- * Returns an empty patch when there is nothing to adopt or the cards behind the cursor would not come out the same.
+ * Burst detection answered after Quick Cull had already opened with single photos. Every card the session can still
+ * come back to stays exactly as it is; only the cards beyond are regrouped. "Can come back to" is more than the
+ * cards up to the cursor: undo returns to the card a step was made on, and that card can lie ahead of the cursor
+ * (a decision on a compare pin leaves the cursor where it was going, and undoing a later one moves it back). So the
+ * session is walked through each state undo can still reach (now, and the marks before each regroup still on the
+ * stack), and in each the cards up to the furthest one the cursor or a step points at are protected: a detected
+ * burst loses their frames. Returns an empty patch when there is nothing to adopt, or a protected card would not
+ * come out the same.
  */
 export const adoptLateGroups = (s: Session, groups: CullBurst[]): Partial<Session> => {
   if (s.autoGroups.length > 0) return {};
-  const shown = Math.min(s.index + 1, s.items.length);
-  const seen = new Set(s.items.slice(0, shown).flatMap(itemPaths));
+  const states = [{ overrides: s.overrides, items: s.items, reach: s.index }];
+  for (let i = s.undo.length - 1; i >= 0; i--) {
+    const step = s.undo[i];
+    if (step.kind === 'regroup') {
+      // Its `at` is the cursor under the marks it replaced, which is the state undoing it goes back to.
+      states.push({ overrides: step.before, items: buildItems(s.timeline, [], step.before), reach: step.at.index });
+    } else {
+      const state = states[states.length - 1];
+      state.reach = Math.max(state.reach, step.at.index);
+    }
+  }
+  const seen = new Set(states.flatMap((state) => state.items.slice(0, state.reach + 1).flatMap(itemPaths)));
   const autoGroups = groups
     .map((g) => ({ verified: g.verified, paths: g.paths.filter((p) => !seen.has(p)) }))
     .filter((g) => g.paths.length >= 2);
   if (autoGroups.length === 0) return {};
-  const items = buildItems(s.timeline, autoGroups, s.overrides);
-  for (let i = 0; i < shown; i++) if (!sameItem(items[i], s.items[i])) return {};
-  return { autoGroups, items };
+  let adopted: CullItem[] = s.items;
+  for (const [n, state] of states.entries()) {
+    const items = buildItems(s.timeline, autoGroups, state.overrides);
+    const kept = Math.min(state.reach + 1, state.items.length);
+    for (let i = 0; i < kept; i++) if (!sameItem(items[i], state.items[i])) return {};
+    if (n === 0) adopted = items;
+  }
+  return { autoGroups, items: adopted };
 };
 
 /**
@@ -386,4 +405,121 @@ export const undoPins = (
     return { pinned: [...pinned, path], compareIndex: pinned.length };
   }
   return pinned.length >= 2 ? { pinned: [], compareIndex: 0 } : null;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Guards on a decision: is it still the one the user made, and was it made looking at the right picture
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * How many times each photo has been acted on (kept, archived, skipped, or had a step undone). A swipe notes its
+ * photo's count when the finger lifts and lands after the fly-off; if the count moved in between, something newer
+ * (a Keep press, an undo) has spoken for that photo and the swipe is dropped. The queue position alone cannot tell:
+ * Keep on a burst frame stays on the frame.
+ */
+export type Revisions = Map<string, number>;
+export const revisionOf = (revs: Revisions, path: string): number => revs.get(path) ?? 0;
+export const touch = (revs: Revisions, path: string | null | undefined) => {
+  if (path) revs.set(path, revisionOf(revs, path) + 1);
+};
+
+/**
+ * What the stage is showing: the photo `path` on the card `card`. `named` when it shows that photo's file name
+ * instead of a picture (no preview, or one that is taking long), which counts as showing it.
+ */
+export interface Shown {
+  card: string;
+  path: string;
+  named?: boolean;
+}
+
+/**
+ * True while the card's picture is still another photo's. A burst is one `<img>` and keeps the frame it had up
+ * until the next one has decoded, so for a moment the frame selected and the frame seen differ; a keep or archive
+ * made then would be written to a photo the user is not looking at. A card that has shown nothing yet is not
+ * "another photo": nothing misleading is on screen.
+ */
+export const showsAnother = (shown: Shown | null, card: string, path: string): boolean =>
+  !!shown && shown.card === card && shown.path !== path;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Burst detection requests
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Most paths one `cull_bursts` call accepts (`MAX_BURST_PATHS` in `src-tauri/src/sync/cull_burst.rs`). */
+export const MAX_BURST_REQUEST = 20_000;
+
+const bucket = (paths: string[], keyOf: (path: string) => string): string[][] => {
+  const buckets = new Map<string, string[]>();
+  for (const p of paths) {
+    const key = keyOf(p);
+    const b = buckets.get(key);
+    if (b) b.push(p);
+    else buckets.set(key, [p]);
+  }
+  return [...buckets.values()];
+};
+
+const folderEnd = (path: string) => Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1;
+const folderOf = (path: string) => path.slice(0, folderEnd(path));
+
+/** The backend's series within a folder (`parse_name`): the name without its trailing digits, and the extension. */
+const seriesOf = (path: string) => {
+  const name = path.slice(folderEnd(path));
+  const dot = name.lastIndexOf('.');
+  const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot + 1)] : [name, ''];
+  return `${stem.replace(/\d+$/, '')}\n${extension.toLowerCase()}`;
+};
+
+/**
+ * Splits a library view into `cull_bursts` requests of at most `cap` paths. The backend only ever groups frames of
+ * one series (same folder, name prefix and extension), so a series must not be cut across two requests:
+ * - folders are kept whole and packed into requests in the order they first appear;
+ * - a folder larger than `cap` is divided by series instead;
+ * - **the one limit:** a single series larger than `cap` is put in capture order (the library's `modified` time,
+ *   then name, the order `newestFirst` reverses) and cut every `cap` photos. Sorting first matters: cut in list
+ *   order, each request would hold a scattered subset of the series and the backend, which links neighbours up to
+ *   a few counter steps apart, would answer with interleaved bursts. Sorted, each request is one stretch of the
+ *   shoot, so a burst that happens to straddle a cut comes back as two cards, which "Add next photo" joins.
+ */
+export const partitionBurstRequests = (
+  paths: string[],
+  cap = MAX_BURST_REQUEST,
+  modified: (path: string) => number = () => 0,
+): string[][] => {
+  const units: string[][] = [];
+  for (const folder of bucket(paths, folderOf)) {
+    if (folder.length <= cap) units.push(folder);
+    else {
+      for (const series of bucket(folder, seriesOf)) {
+        if (series.length <= cap) {
+          units.push(series);
+          continue;
+        }
+        const oldestFirst = series
+          .map((path) => ({ path, modified: modified(path) }))
+          .sort((a, b) => newestFirst(b, a))
+          .map((e) => e.path);
+        for (let i = 0; i < oldestFirst.length; i += cap) units.push(oldestFirst.slice(i, i + cap));
+      }
+    }
+  }
+  const requests: string[][] = [];
+  for (const unit of units) {
+    const open = requests[requests.length - 1];
+    if (open && open.length + unit.length <= cap) for (const p of unit) open.push(p);
+    else requests.push([...unit]);
+  }
+  return requests;
+};
+
+/**
+ * The answers to those requests as one list, in the order a single call gives: by each burst's first frame, oldest
+ * first. `modified` is the library's own time for a path, the same clock `newestFirst` orders the queue by. One
+ * answer is passed through untouched.
+ */
+export const mergeBurstAnswers = (answers: CullBurst[][], modified: (path: string) => number): CullBurst[] => {
+  if (answers.length <= 1) return answers[0] ?? [];
+  const first = (g: CullBurst) => ({ path: g.paths[0] ?? '', modified: modified(g.paths[0] ?? '') });
+  return answers.flat().sort((a, b) => newestFirst(first(b), first(a)));
 };

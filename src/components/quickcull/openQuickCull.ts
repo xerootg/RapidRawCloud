@@ -2,7 +2,16 @@ import { invoke } from '@tauri-apps/api/core';
 import { useLibraryStore } from '../../store/useLibraryStore';
 import { useQuickCullStore } from '../../store/useQuickCullStore';
 import { CullBurst, QuickCullInvokes, isUndecided } from '../../types/quickCull';
-import { Overrides, TimelineEntry, adoptLateGroups, newestFirst, parseOverrides } from './burstQueue';
+import {
+  MAX_BURST_REQUEST,
+  Overrides,
+  TimelineEntry,
+  adoptLateGroups,
+  mergeBurstAnswers,
+  newestFirst,
+  parseOverrides,
+  partitionBurstRequests,
+} from './burstQueue';
 
 /**
  * Opening Quick Cull: snapshot the library view into a timeline, ask the backend for bursts (briefly), load the
@@ -48,17 +57,38 @@ export const saveOverrides = (overrides: Overrides) => savePrefs({ ...loadPrefs(
 export const markHintSeen = () => savePrefs({ ...loadPrefs(), hintSeen: true });
 
 /**
+ * Every burst in `paths`, asked for in as many `cull_bursts` calls as the backend's per-call cap needs (one, for
+ * all but very large libraries), one after the other so a phone is not asked to hash several folders at once. A
+ * call that fails costs only its own photos their burst cards.
+ */
+const requestBursts = async (paths: string[], modified: (path: string) => number): Promise<CullBurst[]> => {
+  const answers: CullBurst[][] = [];
+  for (const request of partitionBurstRequests(paths, MAX_BURST_REQUEST, modified)) {
+    try {
+      const answer = await invoke<CullBurst[]>(QuickCullInvokes.Bursts, { paths: request });
+      if (Array.isArray(answer)) answers.push(answer);
+    } catch (e) {
+      console.warn('quick cull: burst detection failed; those photos stay single:', e);
+    }
+  }
+  return mergeBurstAnswers(answers, modified);
+};
+
+/**
  * Burst detection is a nicety, never a gate: a failure, or an answer slower than `BURST_WAIT_MS`, opens Quick Cull
  * with single photos only. Logged, no toast. On a slow answer `late` is the call still running: the first open on a
  * large library is expected to overrun, and its answer is used for the cards not yet reached (see `openQuickCull`).
  */
-const detectBursts = async (paths: string[]): Promise<{ groups: CullBurst[]; late: Promise<CullBurst[]> | null }> => {
+const detectBursts = async (
+  paths: string[],
+  modified: (path: string) => number,
+): Promise<{ groups: CullBurst[]; late: Promise<CullBurst[]> | null }> => {
   if (paths.length < 2) return { groups: [], late: null };
   let timer = 0;
   const timeout = new Promise<'timeout'>((resolve) => {
     timer = window.setTimeout(() => resolve('timeout'), BURST_WAIT_MS);
   });
-  const call = invoke<CullBurst[]>(QuickCullInvokes.Bursts, { paths }).then((r) => (Array.isArray(r) ? r : []));
+  const call = requestBursts(paths, modified);
   try {
     const result = await Promise.race([call, timeout]);
     if (result === 'timeout') {
@@ -75,11 +105,12 @@ const detectBursts = async (paths: string[]): Promise<{ groups: CullBurst[]; lat
 };
 
 export async function openQuickCull() {
-  const candidates = useLibraryStore
-    .getState()
-    .imageList.filter((i) => !i.is_video)
-    .map((i) => i.path);
-  const { groups: autoGroups, late } = await detectBursts(candidates);
+  const candidates = useLibraryStore.getState().imageList.filter((i) => !i.is_video);
+  const modifiedAt = new Map(candidates.map((i) => [i.path, i.modified]));
+  const { groups: autoGroups, late } = await detectBursts(
+    candidates.map((i) => i.path),
+    (path) => modifiedAt.get(path) ?? 0,
+  );
 
   // Read the library again: it may have changed while detection ran.
   const { imageList, imageRatings } = useLibraryStore.getState();
