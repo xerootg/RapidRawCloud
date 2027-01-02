@@ -33,6 +33,7 @@ const Row = ({
 }) => (
   <button
     type="button"
+    data-row
     className="w-full min-h-[60px] flex items-center gap-3 px-4 py-2 rounded-xl bg-white/10 text-left disabled:opacity-40"
     onClick={onClick}
     disabled={disabled}
@@ -58,7 +59,7 @@ export default function BurstFixSheet({
   const first = frameNumber <= 1;
   // Opened from the keyboard (G) it must be usable from the keyboard: start focus inside the sheet.
   const rows = useRef<HTMLDivElement>(null);
-  useEffect(() => rows.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus(), []);
+  useEffect(() => rows.current?.querySelector<HTMLButtonElement>('button[data-row]:not(:disabled)')?.focus(), []);
   return (
     <div className="absolute inset-0 z-10 flex flex-col justify-end" role="dialog" aria-label="Fix group">
       <button type="button" className="flex-1 bg-black/60" onClick={onClose} aria-label="Close" />

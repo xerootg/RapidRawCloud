@@ -707,7 +707,7 @@ export default function QuickCullOverlay() {
             )}
             {hint && (
               <div
-                className="absolute inset-x-2 bottom-10 flex items-center gap-2 rounded-xl bg-neutral-800/95 pl-3 pr-1 py-1 text-sm"
+                className="absolute inset-x-2 bottom-10 mx-auto max-w-md flex items-center gap-2 rounded-xl bg-neutral-800/95 pl-3 pr-1 py-1 text-sm"
                 onPointerDown={(e) => e.stopPropagation()}
               >
                 <span className="flex-1">Burst: similar shots together. Swipe right on the ones to keep.</span>
