@@ -1377,6 +1377,54 @@ pub fn synthetic_proxy_dng_with_dims(
     .expect("write synthetic proxy")
 }
 
+/// Synthetic DNG original carrying an explicit `BaselineExposure` SRATIONAL tag
+/// (used by tests covering legacy zero-baseline `AsShotExposure` reconciliation).
+#[doc(hidden)]
+pub fn synthetic_dng_with_baseline_exposure(
+    w: usize,
+    h: usize,
+    baseline_ev: (i32, i32),
+) -> Vec<u8> {
+    let pix = PixU16::new_with(vec![1000u16; w * h * 3], w * 3, h);
+    let mut raw = RawImage::new(
+        rawler::decoders::Camera::default(),
+        pix,
+        3,
+        [1.0, 1.0, 1.0, f32::NAN],
+        RawPhotometricInterpretation::LinearRaw,
+        Some(BlackLevel::new(&[0u32, 0, 0], 1, 1, 3)),
+        Some(WhiteLevel(vec![PROXY_WHITE_LEVEL as u32; 3])),
+        false,
+    );
+    raw.bps = 16;
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_6).expect("dng writer");
+        let compression = CompressionParams::default();
+        {
+            let mut sub = dng.subframe(0);
+            sub.raw_image(
+                &raw,
+                CropMode::None,
+                DngCompression::Lossless,
+                DngPhotometricConversion::Original,
+                &compression,
+            )
+            .expect("write subframe");
+            sub.finalize().expect("finalize subframe");
+        }
+        dng.load_base_tags(&raw).expect("load base tags");
+        dng.root_ifd_mut()
+            .add_tag(ExifTag::Orientation, Orientation::Normal.to_u16());
+        dng.root_ifd_mut().add_tag(
+            DngTag::BaselineExposure,
+            rawler::formats::tiff::SRational::new(baseline_ev.0, baseline_ev.1),
+        );
+        dng.close().expect("close dng");
+    }
+    buf.into_inner()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

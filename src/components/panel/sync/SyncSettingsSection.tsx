@@ -8,7 +8,13 @@ import { useSyncStore } from '../../../store/useSyncStore';
 import { useSyncActions } from '../../../hooks/useSyncActions';
 import { Invokes } from '../../../types/invokes';
 import { SyncSettings } from '../../../types/sync';
-import { enqueueSettingsTask, stripSearchCriteria } from '../../../utils/settingsQueue';
+import {
+  commitSyncSettings,
+  enqueueSettingsTask,
+  getCommittedAppSettings,
+  setCommittedAppSettings,
+  stripSearchCriteria,
+} from '../../../utils/settingsQueue';
 import DeviceManagementPanel from './DeviceManagementPanel';
 import RecentlyDeletedView from './RecentlyDeletedView';
 import DiagnosticsSection from './DiagnosticsSection';
@@ -39,12 +45,12 @@ const DEFAULT_SYNC: SyncSettings = {
  */
 export default function SyncSettingsSection() {
   const appSettings = useSettingsStore((s) => s.appSettings);
-  const setAppSettings = useSettingsStore((s) => s.setAppSettings);
   const status = useSyncStore((s) => s.status);
   const { refreshStatus, configure, setCredentials } = useSyncActions();
 
   const [form, setForm] = useState<SyncSettings>(appSettings?.sync ?? DEFAULT_SYNC);
   const [lowMemError, setLowMemError] = useState('');
+  const [reconfigError, setReconfigError] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const [accessKey, setAccessKey] = useState('');
   const [secretKey, setSecretKey] = useState('');
@@ -78,18 +84,26 @@ export default function SyncSettingsSection() {
     });
   };
 
-  const persistSyncSettings = async (nextSync: SyncSettings) => {
-    const latest = useSettingsStore.getState().appSettings;
-    if (!latest) return;
-    if (latest.theme && latest.theme !== useSettingsStore.getState().theme) {
-      useSettingsStore.getState().setTheme(latest.theme);
+  const publishReconciledSync = (nextSync: SyncSettings) => {
+    const fallback = useSettingsStore.getState().appSettings;
+    const reconciled =
+      commitSyncSettings(nextSync) ?? (fallback ? setCommittedAppSettings({ ...fallback, sync: nextSync }) : null);
+    if (reconciled) {
+      ignoreSyncRef.current = reconciled.sync ?? nextSync;
+      const prevTheme = useSettingsStore.getState().theme;
+      useSettingsStore.setState({
+        appSettings: reconciled,
+        ...(reconciled.theme && reconciled.theme !== prevTheme ? { theme: reconciled.theme } : {}),
+      });
     }
-    const nextSettings = { ...latest, sync: nextSync };
-    await invoke(Invokes.SaveSettings, { settings: stripSearchCriteria(nextSettings) });
-    const current = useSettingsStore.getState().appSettings ?? latest;
-    const committed = { ...current, sync: nextSync };
-    ignoreSyncRef.current = nextSync;
-    setAppSettings(committed);
+  };
+
+  const persistSyncSettings = async (nextSync: SyncSettings) => {
+    const diskBase = getCommittedAppSettings() ?? useSettingsStore.getState().appSettings;
+    if (!diskBase) return;
+    const nextDiskSettings = { ...diskBase, sync: nextSync };
+    await invoke(Invokes.SaveSettings, { settings: stripSearchCriteria(nextDiskSettings) });
+    publishReconciledSync(nextSync);
   };
 
   useEffect(() => {
@@ -109,11 +123,8 @@ export default function SyncSettingsSection() {
             callbackUrl: event.payload,
           });
           updateForm(applied);
-          const latest = useSettingsStore.getState().appSettings;
-          if (latest) {
-            ignoreSyncRef.current = applied;
-            setAppSettings({ ...latest, sync: applied });
-          }
+          setReconfigError('');
+          publishReconciledSync(applied);
           setPairState('done');
           setPairMessage('Paired! Cloud sync is configured.');
           await refreshStatus();
@@ -126,7 +137,7 @@ export default function SyncSettingsSection() {
     return () => {
       void un.then((f) => f());
     };
-  }, [refreshStatus, setAppSettings]);
+  }, [refreshStatus]);
 
   const beginPair = async () => {
     setPairState('waiting');
@@ -154,15 +165,21 @@ export default function SyncSettingsSection() {
 
   const persist = () =>
     enqueueSave(async () => {
-      setLowMemError('');
+      setReconfigError('');
       const snapshot = formRef.current;
       try {
         await persistSyncSettings(snapshot);
       } catch (err) {
-        setLowMemError(String(err));
+        setReconfigError(`Failed to save sync settings: ${String(err)}`);
         return;
       }
-      await configure(snapshot);
+      try {
+        await configure(snapshot);
+      } catch (err) {
+        await refreshStatus();
+        setReconfigError(`Settings saved, but engine reconfiguration failed: ${String(err)}`);
+        return;
+      }
       await refreshStatus();
     });
 
@@ -220,7 +237,7 @@ export default function SyncSettingsSection() {
     const lowMemoryMode = raw === 'on' ? true : raw === 'off' ? false : null;
     setLowMemError('');
     return enqueueSave(async () => {
-      const latest = useSettingsStore.getState().appSettings;
+      const latest = getCommittedAppSettings() ?? useSettingsStore.getState().appSettings;
       if (!latest) {
         updateForm((f) => ({ ...f, lowMemoryMode }));
         return;
@@ -404,6 +421,7 @@ export default function SyncSettingsSection() {
         >
           Save & reconfigure
         </button>
+        {reconfigError && <p className="text-red-400 text-xs">{reconfigError}</p>}
       </section>
 
       <section className="flex flex-col gap-3">

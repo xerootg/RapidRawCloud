@@ -930,7 +930,7 @@ pub fn generate_single_thumbnail_and_cache(
         )
     {
         let _ = fs::write(&small_path, &small_data);
-        let _ = fs::write(&medium_path, &medium_data);
+        crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_data);
         crate::app::storage::record_thumbnail_write((small_data.len() + medium_data.len()) as u64);
         return Some((
             small_path.to_string_lossy().into_owned(),

@@ -890,9 +890,28 @@ fn clear_editor_buffers_locked(state: &AppState) -> Option<Weak<DynamicImage>> {
     closed
 }
 
+fn clear_wgpu_display_frame(display: &mut crate::render::gpu::display::WgpuDisplay) {
+    display.drop_pending_frame();
+    display.original_texture = None;
+    display.edited_view = None;
+    display.frame = None;
+    display.current_bind_group = None;
+    display.content_key = None;
+    display.rect_key = None;
+    display.pending_rect = None;
+}
+
+fn reset_viewer_session_for_teardown(session: &mut crate::app::state::ViewerSession) {
+    session.frame = None;
+    session.shown = None;
+    session.source = None;
+}
+
 /// Drops everything a preview render writes: the per-target `CachedPreview` /
 /// `GpuImageCache` slots, mask and stage caches, the compute processor, the
-/// patch cache, and the WgpuDisplay textures. Shared by the teardown and by
+/// patch cache, both main and secondary Viewer `WgpuDisplay` textures, and the
+/// secondary Viewer's last-shown frame state so reopening the same photo
+/// requests a fresh Viewer frame. Shared by the teardown and by
 /// [`sweep_after_preview_job`].
 fn clear_render_buffers(state: &AppState) {
     crate::render::cache_utils::clear_source_caches(state);
@@ -911,21 +930,28 @@ fn clear_render_buffers(state: &AppState) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        && let Some(display) = context
+    {
+        if let Some(display) = context
             .display
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-    {
-        display.drop_pending_frame();
-        display.original_texture = None;
-        display.edited_view = None;
-        display.frame = None;
-        display.current_bind_group = None;
-        display.content_key = None;
-        display.rect_key = None;
-        display.pending_rect = None;
+        {
+            clear_wgpu_display_frame(display);
+        }
+        if let Some(viewer_display) = context
+            .viewer_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            viewer_display.clear_video(&context.device, &context.queue);
+            clear_wgpu_display_frame(viewer_display);
+            viewer_display.flush(&context.device, &context.queue);
+        }
     }
+    let mut viewer = state.viewer.lock().unwrap_or_else(|e| e.into_inner());
+    reset_viewer_session_for_teardown(&mut viewer.session);
 }
 
 /// Whether the editor is still in the torn-down state left by the most recent
@@ -1639,6 +1665,53 @@ mod tests {
         assert!(
             gate.try_enter(Some(reloaded_first)) && gate.can_publish(Some(reloaded_first)),
             "first session after reload must be admitted immediately"
+        );
+    }
+
+    #[test]
+    fn teardown_resets_viewer_last_shown_frame_while_preserving_window_target() {
+        use crate::app::settings::AppSettings;
+        use crate::app::state::{
+            FrameContent, ShownFrame, ViewerImage, ViewerSession, ViewerSource,
+        };
+        use crate::render::options::resolve_render_options;
+
+        let content = FrameContent {
+            job_hash: 7,
+            patch_hash: 42,
+            render: resolve_render_options(&AppSettings::default(), true),
+        };
+        let mut session = ViewerSession {
+            frame: Some(vec![1, 2, 3, 4]),
+            shown: Some(ShownFrame {
+                content,
+                resolution: 1280,
+            }),
+            source: Some(ViewerSource {
+                path: "/lib/photo.nef".to_string(),
+                adjustments: serde_json::json!({}),
+                content,
+                interactive: false,
+            }),
+            image: Some(ViewerImage {
+                path: "/lib/photo.nef".to_string(),
+                width: 6000,
+                height: 4000,
+            }),
+            target_resolution: Some(2560),
+        };
+
+        reset_viewer_session_for_teardown(&mut session);
+        assert!(session.frame.is_none(), "fallback JPEG bytes must drop");
+        assert!(
+            session.shown.is_none(),
+            "clearing `shown` ensures reopening the same photo accepts a fresh frame"
+        );
+        assert!(session.source.is_none());
+        assert_eq!(session.target_resolution, Some(2560));
+        assert_eq!(
+            session.image.as_ref().map(|i| i.path.as_str()),
+            Some("/lib/photo.nef")
         );
     }
 }

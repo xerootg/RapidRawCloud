@@ -6,10 +6,12 @@ import { SupportedTypes } from '../types/library';
 import { Invokes } from '../types/invokes';
 import { DEFAULT_THEME_ID } from '../utils/themes';
 import {
-  computeSettingsPatch,
   enqueueSettingsTask,
+  setCommittedAppSettings,
   SettingsUpdater,
+  stageSettingsUpdate,
   stampSettingsSnapshot,
+  stripSearchCriteria,
 } from '../utils/settingsQueue';
 
 interface SettingsState {
@@ -41,7 +43,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   setAppSettings: (settings) => {
-    set({ appSettings: stampSettingsSnapshot(settings) });
+    set({ appSettings: setCommittedAppSettings(stampSettingsSnapshot(settings)) });
   },
 
   setTheme: (theme) => set({ theme }),
@@ -54,27 +56,44 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       return;
     }
 
-    const applyPatch = computeSettingsPatch(get().appSettings, update);
-    const optimistic = stampSettingsSnapshot(applyPatch(get().appSettings));
-    if (optimistic) {
-      if (optimistic.theme && optimistic.theme !== get().theme) {
-        set({ theme: optimistic.theme });
+    const staged = stageSettingsUpdate(get().appSettings, update);
+    if (!staged) return;
+
+    if (staged.optimistic) {
+      if (staged.optimistic.theme && staged.optimistic.theme !== get().theme) {
+        set({ theme: staged.optimistic.theme });
       }
-      set({ appSettings: optimistic });
+      set({ appSettings: staged.optimistic });
     }
 
     await enqueueSettingsTask(async () => {
-      const merged = stampSettingsSnapshot(applyPatch(get().appSettings));
-      if (!merged) return;
-      if (merged.theme && merged.theme !== get().theme) {
-        set({ theme: merged.theme });
+      const nextCommitted = staged.computeNextCommitted();
+      if (!nextCommitted) {
+        const reconciled = staged.discardPending();
+        if (reconciled) {
+          set({ appSettings: reconciled });
+        }
+        return;
       }
-      set({ appSettings: merged });
-      const { searchCriteria: _searchCriteria, ...settingsToSave } = merged as any;
+      const settingsToSave = stripSearchCriteria(nextCommitted) as any;
       try {
         await invoke(Invokes.SaveSettings, { settings: settingsToSave });
+        const reconciled = staged.markCommitted(nextCommitted);
+        if (reconciled) {
+          if (reconciled.theme && reconciled.theme !== get().theme) {
+            set({ theme: reconciled.theme });
+          }
+          set({ appSettings: reconciled });
+        }
       } catch (err) {
         console.error('Failed to save settings:', err);
+        const reconciled = staged.discardPending();
+        if (reconciled) {
+          if (reconciled.theme && reconciled.theme !== get().theme) {
+            set({ theme: reconciled.theme });
+          }
+          set({ appSettings: reconciled });
+        }
       }
     });
   },

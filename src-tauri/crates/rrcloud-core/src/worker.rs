@@ -1408,6 +1408,7 @@ async fn backfill_known_previews(
             .unwrap_or_else(|| ContentId::from_blake3(&expected_blake3));
 
         let mut budget_admitted = false;
+        let mut prefetched_original: Option<Bytes> = None;
 
         if have.contains(&content_id) {
             // If this worker already advertised `(w, h)` for `content_id` (or
@@ -1437,11 +1438,13 @@ async fn backfill_known_previews(
             // already exists in the bucket from an older worker build whose
             // `Kind::Preview` entry carried `w: None, h: None`. Validate the
             // existing preview object first; only when it is a valid
-            // `RapidRawCloud/pxy1` proxy within `PROXY_LONG_EDGE` do we
+            // `RapidRawCloud/pxy1` proxy within `PROXY_LONG_EDGE` carrying a
+            // fresh as-shot exposure record (checking ambiguous legacy zero-
+            // baseline records against the hash-verified original) do we
             // measure/reuse `(orig_w, orig_h)` and re-advertise it. An
-            // unreadable-because-corrupt, oversized, or untagged object is NOT
-            // marked reconciled and instead falls straight through to budgeted
-            // regeneration from the verified original below.
+            // unreadable-because-corrupt, oversized, untagged, or exposure-
+            // stale object is NOT marked reconciled and instead falls straight
+            // through to budgeted regeneration from the verified original.
             let content_key = DerivationKey::Content(content_id.clone());
             let source_key = DerivationKey::Source(relkey.clone());
             let subject = Some(expected_blake3.as_str().to_string());
@@ -1458,9 +1461,9 @@ async fn backfill_known_previews(
 
             // Every reconciliation item does network work — at least the
             // GET + validation of the existing preview, and the original's
-            // fetch when its dimensions are unknown or regeneration is needed —
-            // so it is admitted against the cycle's derivation budget BEFORE
-            // either.
+            // fetch when its dimensions are unknown, exposure is ambiguous, or
+            // regeneration is needed — so it is admitted against the cycle's
+            // derivation budget BEFORE either.
             if !budget.admit(report) {
                 break;
             }
@@ -1468,7 +1471,7 @@ async fn backfill_known_previews(
 
             let pkey = preview_key(&content_id);
             enum ExistingPreviewCheck {
-                Valid(Bytes),
+                Valid(Bytes, crate::as_shot::AsShotExposure),
                 Regenerate,
                 Transient(String),
             }
@@ -1479,15 +1482,15 @@ async fn backfill_known_previews(
                     .await
                 {
                     Ok(b) => match crate::proxy::validate_proxy_dng_decodable(&b) {
-                        Ok(_) if crate::proxy::read_as_shot_exposure(&b).is_some() => {
-                            ExistingPreviewCheck::Valid(b)
-                        }
-                        Ok(_) => {
-                            log::warn!(
-                                "rrcloud-worker: {pkey}: existing preview lacks as-shot exposure record; regenerating"
-                            );
-                            ExistingPreviewCheck::Regenerate
-                        }
+                        Ok(_) => match crate::proxy::read_as_shot_exposure(&b) {
+                            Some(exposure) => ExistingPreviewCheck::Valid(b, exposure),
+                            None => {
+                                log::warn!(
+                                    "rrcloud-worker: {pkey}: existing preview lacks as-shot exposure record; regenerating"
+                                );
+                                ExistingPreviewCheck::Regenerate
+                            }
+                        },
                         Err(e) => {
                             log::warn!(
                                 "rrcloud-worker: {pkey}: invalid existing preview ({e}); regenerating"
@@ -1515,7 +1518,7 @@ async fn backfill_known_previews(
             };
 
             let existing_preview = match check {
-                ExistingPreviewCheck::Valid(b) => Some(b),
+                ExistingPreviewCheck::Valid(b, exposure) => Some((b, exposure)),
                 ExistingPreviewCheck::Regenerate => None,
                 ExistingPreviewCheck::Transient(reason) => {
                     log::warn!("rrcloud-worker: {pkey}: {reason}");
@@ -1530,106 +1533,136 @@ async fn backfill_known_previews(
                 }
             };
 
-            if let Some(existing_preview) = existing_preview {
-                let (orig_w, orig_h) = match (record.w, record.h) {
-                    (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
-                    _ => {
-                        let key = library_key(&relkey);
-                        let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
-                            Ok(b) => b,
-                            Err(e) => {
-                                let row = transient_outcome(
-                                    fault.as_ref(),
-                                    subject.clone(),
-                                    format!("fetch failed: {e}"),
-                                    clock.now_server(),
-                                );
-                                db.put_derivation_outcome(&source_key, &row)?;
-                                continue;
-                            }
-                        };
-                        let fetched_blake3 = Blake3Hex::from_bytes(&bytes);
-                        if fetched_blake3 != expected_blake3 {
+            if let Some((existing_preview, existing_exposure)) = existing_preview {
+                let known_dims = match (record.w, record.h) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+                    _ => None,
+                };
+                let is_dng = std::path::Path::new(relkey.as_str())
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
+                let verified_orig = if known_dims.is_none()
+                    || (is_dng && existing_exposure.is_ambiguous_legacy())
+                {
+                    let key = library_key(&relkey);
+                    let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
+                        Ok(b) => b,
+                        Err(e) => {
                             let row = transient_outcome(
                                 fault.as_ref(),
                                 subject.clone(),
-                                "object blake3 does not match the journal-known head".into(),
+                                format!("fetch failed: {e}"),
                                 clock.now_server(),
                             );
                             db.put_derivation_outcome(&source_key, &row)?;
                             continue;
                         }
-                        match crate::proxy::measure_original_dimensions(&bytes) {
-                            Ok(dims) => dims,
-                            Err(e) => {
-                                db.put_derivation_outcome(
-                                    &content_key,
-                                    &DerivationOutcome {
-                                        epoch: PROXY_GENERATOR_EPOCH,
-                                        failure: DerivationFailure::Unsupported,
-                                        reason: e.to_string(),
-                                        attempts: verdict
-                                            .as_ref()
-                                            .map_or(1, |p| p.attempts.saturating_add(1)),
-                                        not_before: now_ts,
-                                        subject: None,
-                                    },
-                                )?;
-                                if fault.is_some() {
-                                    db.remove_derivation_outcome(&source_key)?;
-                                }
-                                report.previews_unsupported.push(relkey);
-                                continue;
-                            }
-                        }
+                    };
+                    let fetched_blake3 = Blake3Hex::from_bytes(&bytes);
+                    if fetched_blake3 != expected_blake3 {
+                        let row = transient_outcome(
+                            fault.as_ref(),
+                            subject.clone(),
+                            "object blake3 does not match the journal-known head".into(),
+                            clock.now_server(),
+                        );
+                        db.put_derivation_outcome(&source_key, &row)?;
+                        continue;
                     }
+                    Some(bytes)
+                } else {
+                    None
                 };
 
-                let preview_hash = Blake3Hex::from_bytes(&existing_preview);
-                let preview_len = existing_preview.len() as u64;
-                let put_preview = JournalEntry {
-                    v: JOURNAL_VERSION,
-                    seq: 0,
-                    ts: now_ts,
-                    device: device.clone(),
-                    op: Op::Put,
-                    kind: Kind::Preview,
-                    key: pkey,
-                    vv: record.vv.clone(),
-                    size: Some(preview_len),
-                    blake3: Some(preview_hash),
-                    sem_hash: None,
-                    rating: None,
-                    color_label: None,
-                    content_id: Some(content_id.clone()),
-                    w: Some(orig_w),
-                    h: Some(orig_h),
-                    mtime: None,
-                    from_key: None,
+                let exposure_stale = match verified_orig.as_ref() {
+                    Some(bytes) => crate::as_shot::record_is_stale(Some(existing_exposure), || {
+                        crate::as_shot::AsShotExposure::from_original_bytes(bytes)
+                    }),
+                    None => false,
                 };
-                let mut updated = record.clone();
-                if updated.w.is_none() {
-                    updated.w = Some(orig_w);
+
+                if exposure_stale {
+                    log::warn!(
+                        "rrcloud-worker: {pkey}: existing preview has stale ambiguous exposure record; regenerating"
+                    );
+                    prefetched_original = verified_orig;
+                } else {
+                    let (orig_w, orig_h) = match known_dims {
+                        Some(dims) => dims,
+                        None => {
+                            let bytes = verified_orig.as_ref().expect("fetched for missing dims");
+                            match crate::proxy::measure_original_dimensions(bytes) {
+                                Ok(dims) => dims,
+                                Err(e) => {
+                                    db.put_derivation_outcome(
+                                        &content_key,
+                                        &DerivationOutcome {
+                                            epoch: PROXY_GENERATOR_EPOCH,
+                                            failure: DerivationFailure::Unsupported,
+                                            reason: e.to_string(),
+                                            attempts: verdict
+                                                .as_ref()
+                                                .map_or(1, |p| p.attempts.saturating_add(1)),
+                                            not_before: now_ts,
+                                            subject: None,
+                                        },
+                                    )?;
+                                    if fault.is_some() {
+                                        db.remove_derivation_outcome(&source_key)?;
+                                    }
+                                    report.previews_unsupported.push(relkey);
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+
+                    let preview_hash = Blake3Hex::from_bytes(&existing_preview);
+                    let preview_len = existing_preview.len() as u64;
+                    let put_preview = JournalEntry {
+                        v: JOURNAL_VERSION,
+                        seq: 0,
+                        ts: now_ts,
+                        device: device.clone(),
+                        op: Op::Put,
+                        kind: Kind::Preview,
+                        key: pkey,
+                        vv: record.vv.clone(),
+                        size: Some(preview_len),
+                        blake3: Some(preview_hash),
+                        sem_hash: None,
+                        rating: None,
+                        color_label: None,
+                        content_id: Some(content_id.clone()),
+                        w: Some(orig_w),
+                        h: Some(orig_h),
+                        mtime: None,
+                        from_key: None,
+                    };
+                    let mut updated = record.clone();
+                    if updated.w.is_none() {
+                        updated.w = Some(orig_w);
+                    }
+                    if updated.h.is_none() {
+                        updated.h = Some(orig_h);
+                    }
+                    if updated.content_id.is_none() {
+                        updated.content_id = Some(content_id.clone());
+                    }
+                    db.with_txn_err::<(), WorkerError>(|t| {
+                        enqueue_entry_in(t, &device, &put_preview)?;
+                        t.set_preview_dims(&content_id, (orig_w, orig_h))?;
+                        t.replay_put_item(&relkey, &updated)?;
+                        Ok(())
+                    })?;
+                    if verdict.is_some() {
+                        db.remove_derivation_outcome(&content_key)?;
+                    }
+                    if fault.is_some() {
+                        db.remove_derivation_outcome(&source_key)?;
+                    }
+                    continue;
                 }
-                if updated.h.is_none() {
-                    updated.h = Some(orig_h);
-                }
-                if updated.content_id.is_none() {
-                    updated.content_id = Some(content_id.clone());
-                }
-                db.with_txn_err::<(), WorkerError>(|t| {
-                    enqueue_entry_in(t, &device, &put_preview)?;
-                    t.set_preview_dims(&content_id, (orig_w, orig_h))?;
-                    t.replay_put_item(&relkey, &updated)?;
-                    Ok(())
-                })?;
-                if verdict.is_some() {
-                    db.remove_derivation_outcome(&content_key)?;
-                }
-                if fault.is_some() {
-                    db.remove_derivation_outcome(&source_key)?;
-                }
-                continue;
             }
         }
 
@@ -1659,45 +1692,51 @@ async fn backfill_known_previews(
         }
 
         let key = library_key(&relkey);
-        let bytes = match fetch_foreign_original(s3, bucket, &key, cap).await {
-            Ok(b) => b,
-            Err(e) => {
-                let row = transient_outcome(
-                    fault.as_ref(),
-                    subject.clone(),
-                    format!("fetch failed: {e}"),
-                    clock.now_server(),
-                );
-                eprintln!(
-                    "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying \
-                     after server time {}): fetch failed: {e}",
-                    row.attempts, row.not_before
-                );
-                db.put_derivation_outcome(&source_key, &row)?;
-                continue;
+        let bytes = match prefetched_original {
+            Some(b) => b,
+            None => {
+                let fetched = match fetch_foreign_original(s3, bucket, &key, cap).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let row = transient_outcome(
+                            fault.as_ref(),
+                            subject.clone(),
+                            format!("fetch failed: {e}"),
+                            clock.now_server(),
+                        );
+                        eprintln!(
+                            "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying \
+                             after server time {}): fetch failed: {e}",
+                            row.attempts, row.not_before
+                        );
+                        db.put_derivation_outcome(&source_key, &row)?;
+                        continue;
+                    }
+                };
+                // The journal head names the bytes this preview must render. A
+                // mismatch means the object was replaced/corrupted relative to the
+                // merged head — backfilling from it would journal a preview for
+                // content the head does not describe. Transient: a newer head (or a
+                // repaired object) may settle it.
+                let fetched_blake3 = Blake3Hex::from_bytes(&fetched);
+                if record.blake3.as_ref() != Some(&fetched_blake3) {
+                    let row = transient_outcome(
+                        fault.as_ref(),
+                        subject.clone(),
+                        "object blake3 does not match the journal-known head".into(),
+                        clock.now_server(),
+                    );
+                    eprintln!(
+                        "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying after \
+                         server time {}): {}",
+                        row.attempts, row.not_before, row.reason
+                    );
+                    db.put_derivation_outcome(&source_key, &row)?;
+                    continue;
+                }
+                fetched
             }
         };
-        // The journal head names the bytes this preview must render. A
-        // mismatch means the object was replaced/corrupted relative to the
-        // merged head — backfilling from it would journal a preview for
-        // content the head does not describe. Transient: a newer head (or a
-        // repaired object) may settle it.
-        let fetched_blake3 = Blake3Hex::from_bytes(&bytes);
-        if record.blake3.as_ref() != Some(&fetched_blake3) {
-            let row = transient_outcome(
-                fault.as_ref(),
-                subject.clone(),
-                "object blake3 does not match the journal-known head".into(),
-                clock.now_server(),
-            );
-            eprintln!(
-                "rrcloud-worker: preview backfill of {key} failed (attempt {}, retrying after \
-                 server time {}): {}",
-                row.attempts, row.not_before, row.reason
-            );
-            db.put_derivation_outcome(&source_key, &row)?;
-            continue;
-        }
 
         let proxy = match generate_proxy_with(&bytes, &opts.proxy) {
             Ok(p) => p,

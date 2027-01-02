@@ -664,9 +664,12 @@ async fn worker_backfills_blake3_only_dock_original_and_reconciles_existing_prev
             .await
             .unwrap();
         if pre_seed_preview {
-            // Plant a sentinel valid `.pxy.dng` already in S3 so we can assert the worker
-            // does NOT regenerate or overwrite it when reconciling dimensions.
-            let pre_existing = valid_proxy_bytes();
+            // Plant a sentinel valid `.pxy.dng` (8x6, matching `orig_upgraded`'s
+            // exposure) already in S3 so we can assert the worker does NOT
+            // regenerate or overwrite it when reconciling dimensions.
+            let pre_existing = synthetic_proxy_dng(
+                &AsShotExposure::from_original_bytes(bytes).expect("exposure from orig_upgraded"),
+            );
             s3.put_object(
                 &bucket,
                 &preview_key(&cid),
@@ -751,7 +754,14 @@ async fn worker_backfills_blake3_only_dock_original_and_reconciles_existing_prev
         .collect_capped(1024 * 1024)
         .await
         .unwrap();
-    assert_eq!(stored_upgraded_pxy.as_ref(), valid_proxy_bytes().as_slice());
+    assert_eq!(
+        stored_upgraded_pxy.as_ref(),
+        synthetic_proxy_dng(
+            &AsShotExposure::from_original_bytes(&orig_upgraded)
+                .expect("exposure from orig_upgraded")
+        )
+        .as_slice()
+    );
 
     // Client polls again -> BOTH stubs now carry measured `(w, h)` and derived `content_id`!
     {
@@ -3230,4 +3240,111 @@ async fn worker_reconciliation_regenerates_legacy_preview_without_as_shot_record
         drained.iter().any(|e| e.alias_path == alias_med),
         "eviction notification log must record the unlinked alias"
     );
+
+    // Verify ambiguous legacy zero-baseline DNG exposure reconciliation even
+    // when `(w, h)` were already recorded on the journaled original, plus
+    // targeted `prune_medium_aliases_for_stems` under `with_medium_alias_lock`.
+    let zero_baseline_dng =
+        rrcloud_core::proxy::synthetic_dng_with_baseline_exposure(36, 24, (0, 1));
+    assert_eq!(
+        AsShotExposure::from_original_bytes(&zero_baseline_dng),
+        Some(AsShotExposure {
+            scene_referred: true,
+            dng_baseline: Some(0.0),
+            highlight_preservation: 0.0,
+        })
+    );
+    let (zb_b3, zb_cid) = cid_of(&zero_baseline_dng);
+    let zb_rk = rel("2026/explicit_zero_baseline.dng");
+    let zb_local = root.path().join("2026/explicit_zero_baseline.dng");
+    std::fs::write(&zb_local, &zero_baseline_dng).unwrap();
+    let mut zb_rec = h::item_record(
+        Kind::Original,
+        ItemState::Dirty,
+        zero_baseline_dng.len() as u64,
+        1_760_000_200 * 1_000_000_000,
+        db_a.device_id(),
+    );
+    zb_rec.content_id = Some(zb_cid.clone());
+    zb_rec.blake3 = Some(zb_b3);
+    zb_rec.w = Some(36);
+    zb_rec.h = Some(24);
+    assert!(db_a.insert_item(&zb_rk, &zb_rec).unwrap());
+    rrcloud_core::engine::admit_pending(&db_a, |_, _| true).unwrap();
+    let up2 = rrcloud_core::transfer::pump_uploads(&db_a, &s3, &cfg, 1, &CancelFlag::new())
+        .await
+        .unwrap();
+    assert_eq!(up2.completed, vec![zb_rk.clone()]);
+    publish_pending(&db_a, &s3, &bucket).await.unwrap();
+
+    // Seed an existing `.pxy.dng` carrying the ambiguous legacy record
+    // (`dng_baseline: None`, written before `FLAG_ZERO_BASELINE` existed).
+    let ambiguous_legacy_proxy = synthetic_proxy_dng(&AsShotExposure {
+        scene_referred: true,
+        dng_baseline: None,
+        highlight_preservation: 0.0,
+    });
+    assert!(
+        rrcloud_core::proxy::read_as_shot_exposure(&ambiguous_legacy_proxy)
+            .unwrap()
+            .is_ambiguous_legacy()
+    );
+    s3.put_object(
+        &bucket,
+        &preview_key(&zb_cid),
+        Bytes::from(ambiguous_legacy_proxy),
+        &PutObjectOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let report2 = worker::run_cycle(&worker, &CycleOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        report2.previews_backfilled,
+        vec![zb_rk],
+        "worker must regenerate legacy previews whose ambiguous exposure mismatches explicit 0 EV DNG baseline"
+    );
+    assert_eq!(report2.previews_put, 1);
+    let repaired_zb = s3
+        .get_object(&bucket, &preview_key(&zb_cid), None)
+        .await
+        .unwrap()
+        .body
+        .collect_capped(MAX_STUB_PREVIEW_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(
+        rrcloud_core::proxy::read_as_shot_exposure(&repaired_zb).map(|e| e.dng_baseline),
+        Some(Some(0.0)),
+        "regenerated preview must carry FLAG_ZERO_BASELINE (Some(0.0))"
+    );
+
+    // Targeted stem pruning only touches aliases of the evicted stem and
+    // respects `with_medium_alias_lock` if a replacement is installed first.
+    let alias_keep = webview_cache.path().join("keep_medium.jpg");
+    let alias_evict = webview_cache.path().join("evict_medium.jpg");
+    let durable_zb = thumbs_dir
+        .path()
+        .join(format!("{}_medium.jpg", zb_cid.as_str()));
+    std::fs::write(&durable_zb, vec![5u8; 1024]).unwrap();
+    std::fs::write(&alias_keep, vec![5u8; 1024]).unwrap();
+    std::fs::write(&alias_evict, vec![6u8; 1024]).unwrap();
+    rrcloud_core::transfer::record_seeded_medium_alias(thumbs_dir.path(), &zb_cid, &alias_keep);
+    rrcloud_core::transfer::record_seeded_medium_alias(thumbs_dir.path(), &cid, &alias_evict);
+
+    let targeted = rrcloud_core::transfer::prune_medium_aliases_for_stems(
+        thumbs_dir.path(),
+        previews_dir.path(),
+        &[cid.as_str().to_owned()],
+    );
+    assert_eq!(targeted.len(), 1);
+    assert_eq!(targeted[0].alias_path, alias_evict);
+    assert!(!alias_evict.exists());
+    assert!(
+        alias_keep.is_file(),
+        "targeted stem pruning must leave unrelated aliases untouched"
+    );
+    let _ = rrcloud_core::transfer::drain_evicted_medium_aliases(thumbs_dir.path());
 }

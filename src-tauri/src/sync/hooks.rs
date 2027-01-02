@@ -531,11 +531,21 @@ pub fn invalidate_proxy_handle(handle: &ProxyHandle) {
 pub fn invalidate_proxy_handle_with(handle: &ProxyHandle, confirmed_invalid: bool) {
     #[cfg(feature = "sync")]
     {
-        let _ = rrcloud_core::transfer::invalidate_cached_stub_preview_version(
+        let prev_len = handle
+            ._open_file
+            .as_deref()
+            .and_then(|f| f.metadata().ok())
+            .or_else(|| std::fs::metadata(&handle.dng_path).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if rrcloud_core::transfer::invalidate_cached_stub_preview_version(
             &handle.dng_path,
             handle._open_file.as_deref(),
             confirmed_invalid,
-        );
+        ) && let Some(mgr) = super::global_manager()
+        {
+            mgr.note_cached_preview_removed(prev_len);
+        }
     }
     #[cfg(not(feature = "sync"))]
     {
@@ -872,6 +882,21 @@ pub fn touch_stub_medium_thumb(image_path: &Path) {
     #[cfg(not(feature = "sync"))]
     {
         let _ = image_path;
+    }
+}
+
+/// Writes a locally rendered `$APPCACHE/thumbnails/<hash>_medium.jpg` under the
+/// per-alias lock so writing a hydrated/local medium thumbnail never truncates
+/// an old hardlink in place or races an eviction pass, and clears any old
+/// stub-alias ownership record for `medium_path`.
+pub fn write_local_medium_thumbnail(medium_path: &Path, medium_data: &[u8]) {
+    #[cfg(feature = "sync")]
+    {
+        imp::write_local_medium_thumbnail(medium_path, medium_data);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = std::fs::write(medium_path, medium_data);
     }
 }
 
@@ -1636,6 +1661,18 @@ mod imp {
         if let Some(mgr) = global_manager() {
             mgr.touch_stub_medium_thumb(image_path);
         }
+    }
+
+    pub fn write_local_medium_thumbnail(medium_path: &Path, medium_data: &[u8]) {
+        rrcloud_core::transfer::with_medium_alias_lock(medium_path, || {
+            let _ = std::fs::remove_file(medium_path);
+            let _ = std::fs::write(medium_path, medium_data);
+            if let Some(mgr) = global_manager() {
+                mgr.clear_seeded_medium_alias_locked(medium_path);
+            } else {
+                rrcloud_core::transfer::clear_seeded_medium_alias_locked(None, medium_path);
+            }
+        });
     }
 
     pub fn stub_medium_thumb_bytes(image_path: &Path) -> Option<Vec<u8>> {

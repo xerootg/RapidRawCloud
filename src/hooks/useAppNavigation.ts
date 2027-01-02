@@ -272,7 +272,8 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
       // exit, a rename) would commit an editor occupant and load its buffers
       // while the Library is showing, with no leave to follow. Its callers
       // move the Library selection themselves, so nothing else is lost.
-      if (!openInEditor && useUIStore.getState().activeView !== 'editor' && lowMemoryActive()) return;
+      const lowMem = lowMemoryActive();
+      if (!openInEditor && useUIStore.getState().activeView !== 'editor' && lowMem) return;
       if (routeLibraryOpen(path, openInEditor)) return;
       const generation = ++imageSelectGeneration;
       const { selectedImage, isSliderDragging, resetHistory, stashHistory, setEditor } = useEditorStore.getState();
@@ -290,14 +291,14 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
       // §3.7: flush hint for the image we are switching away from.
       if (selectedImage?.path) invoke(Invokes.SyncFlushPath, { path: selectedImage.path }).catch(() => {});
 
-      if (selectedImage?.path && cachedEditStateRef.current) {
+      if (!lowMem && selectedImage?.path && cachedEditStateRef.current) {
         globalImageCache.set(selectedImage.path, cachedEditStateRef.current);
       }
 
       const cachedThumb = useProcessStore.getState().thumbnails[path];
       const cachedMedium = useProcessStore.getState().mediumThumbnails[path] || cachedThumb;
 
-      const cached = globalImageCache.get(path);
+      const cached = lowMem ? undefined : globalImageCache.get(path);
       const isFrontendCached = Boolean(cached && cached.selectedImage?.isReady);
       const canKeepWgpuLive =
         useSettingsStore.getState().appSettings?.useWgpuRenderer !== false &&
@@ -315,6 +316,13 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         await decodeImage((isFrontendCached && cached?.finalPreviewUrl) || cachedMedium);
         if (generation !== imageSelectGeneration) return;
         setEditor({ wgpuPhase: 'hidden' });
+      }
+
+      const commitLowMem = lowMem || lowMemoryActive();
+      const previousPreviewUrls = commitLowMem ? livePreviewUrls() : [];
+      if (commitLowMem) {
+        globalImageCache.clear();
+        cachedEditStateRef.current = null;
       }
 
       stashHistory();
@@ -346,7 +354,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         compactEditorPanelHeightOverride: null,
       });
 
-      if (isFrontendCached && cached) {
+      if (!commitLowMem && isFrontendCached && cached) {
         setEditor({
           selectedImage: {
             ...cached.selectedImage,
@@ -437,26 +445,37 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         histogram: null,
         waveform: null,
         uncroppedAdjustedPreviewUrl: null,
+        ...(commitLowMem
+          ? {
+              finalPreviewUrl: null,
+              originalPreview: null,
+              interactivePatch: null,
+            }
+          : {}),
       });
 
       setLibrary({ isViewLoading: true });
 
-      setEditor((state) => {
-        const prev = state.finalPreviewUrl;
-        if (prev?.startsWith('blob:') && !globalImageCache.isProtected(prev)) {
-          setTimeout(() => {
-            if (!globalImageCache.isProtected(prev)) {
-              URL.revokeObjectURL(prev);
-            }
-          }, 250);
-        }
-        return { finalPreviewUrl: null };
-      });
+      if (commitLowMem) {
+        previousPreviewUrls.forEach(releasePreviewUrl);
+      } else {
+        setEditor((state) => {
+          const prev = state.finalPreviewUrl;
+          if (prev?.startsWith('blob:') && !globalImageCache.isProtected(prev)) {
+            setTimeout(() => {
+              if (!globalImageCache.isProtected(prev)) {
+                URL.revokeObjectURL(prev);
+              }
+            }, 250);
+          }
+          return { finalPreviewUrl: null };
+        });
 
-      setEditor((state) => {
-        if (state.interactivePatch?.url) URL.revokeObjectURL(state.interactivePatch.url);
-        return { interactivePatch: null };
-      });
+        setEditor((state) => {
+          if (state.interactivePatch?.url) URL.revokeObjectURL(state.interactivePatch.url);
+          return { interactivePatch: null };
+        });
+      }
     },
     [refs],
   );

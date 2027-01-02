@@ -3918,6 +3918,7 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                         });
                         let mut removed_paths: std::collections::HashSet<PathBuf> =
                             std::collections::HashSet::new();
+                        let mut evicted_this_step: Vec<String> = Vec::new();
                         for idx in evict_indices {
                             if used_bytes <= budget_bytes {
                                 break;
@@ -3929,6 +3930,7 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                                     let hint = if entry.is_proxy {
                                         previews_dir.join(format!("{}.pxysize", entry.stem))
                                     } else {
+                                        evicted_this_step.push(entry.stem.clone());
                                         summary.evicted_medium_stems.push(entry.stem.clone());
                                         thumbs_dir.join(format!("{}.medsize", entry.stem))
                                     };
@@ -3937,6 +3939,7 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                                 }
                                 Ok(UnlinkOutcome::NotFound) => {
                                     if !entry.is_proxy {
+                                        evicted_this_step.push(entry.stem.clone());
                                         summary.evicted_medium_stems.push(entry.stem.clone());
                                     }
                                     used_bytes = used_bytes.saturating_sub(entry.len);
@@ -3950,7 +3953,13 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                         }
                         if !removed_paths.is_empty() {
                             files.retain(|e| !removed_paths.contains(&e.path));
-                            let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
+                            if !evicted_this_step.is_empty() {
+                                let _ = prune_medium_aliases_for_stems(
+                                    thumbs_dir,
+                                    previews_dir,
+                                    &evicted_this_step,
+                                );
+                            }
                         }
                     }
                     *index = BudgetIndex::build(
@@ -4172,11 +4181,20 @@ pub fn evict_preview_store(
 /// Lease-synchronized [`evict_preview_store`]: re-checks live reader leases in
 /// `leases` under the lease mutex right across `remove_file` so a newly
 /// acquired editor lease can never lose its `.pxy.dng` mid-open.
-type MediumAliasMap = std::collections::HashMap<PathBuf, (String, Option<PathBuf>)>;
+#[derive(Default)]
+struct MediumAliasRegistry {
+    by_alias: std::collections::HashMap<PathBuf, (String, Option<PathBuf>)>,
+    by_cid: std::collections::HashMap<String, std::collections::HashSet<PathBuf>>,
+}
 
 const MEDIUM_ALIAS_DIR: &str = ".medium_aliases";
+const MEDIUM_BY_CID_DIR: &str = ".medium_by_cid";
 const EVICTED_MEDIUM_ALIASES_LOG: &str = ".evicted_medium_aliases.jsonl";
-static MEDIUM_ALIAS_CACHE: std::sync::OnceLock<std::sync::Mutex<MediumAliasMap>> =
+const MEDIUM_ALIAS_LOCK_STRIPES: usize = 64;
+
+static MEDIUM_ALIAS_CACHE: std::sync::OnceLock<std::sync::Mutex<MediumAliasRegistry>> =
+    std::sync::OnceLock::new();
+static MEDIUM_ALIAS_LOCKS: std::sync::OnceLock<[std::sync::Mutex<()>; MEDIUM_ALIAS_LOCK_STRIPES]> =
     std::sync::OnceLock::new();
 static MEDIUM_ALIAS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EVICTED_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4189,6 +4207,19 @@ pub struct EvictedMediumAlias {
     pub image_path: Option<PathBuf>,
 }
 
+/// Summary returned by [`evict_preview_store_reporting_with_leases`] and
+/// [`enforce_preview_store_budget_reporting_with_leases`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewEvictionReport {
+    /// Total resident bytes remaining in `previews_dir` + `thumbs_dir` after
+    /// the pass.
+    pub used_bytes_after: u64,
+    /// Bytes reclaimed by unlinking unpinned, unleased files.
+    pub reclaimed_bytes: u64,
+    /// Content-ID stems of `_medium.jpg` files removed during this pass.
+    pub evicted_medium_stems: Vec<String>,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct MediumAliasRecord {
     cid: String,
@@ -4196,8 +4227,27 @@ struct MediumAliasRecord {
     image_path: Option<PathBuf>,
 }
 
-fn medium_alias_cache() -> &'static std::sync::Mutex<MediumAliasMap> {
-    MEDIUM_ALIAS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn medium_alias_cache() -> &'static std::sync::Mutex<MediumAliasRegistry> {
+    MEDIUM_ALIAS_CACHE.get_or_init(|| std::sync::Mutex::new(MediumAliasRegistry::default()))
+}
+
+fn medium_alias_lock(alias_path: &Path) -> &'static std::sync::Mutex<()> {
+    use std::hash::{Hash, Hasher};
+    let locks =
+        MEDIUM_ALIAS_LOCKS.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(())));
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    alias_path.hash(&mut hasher);
+    &locks[(hasher.finish() as usize) % MEDIUM_ALIAS_LOCK_STRIPES]
+}
+
+/// Serializes alias installation, local-thumbnail replacement, and eviction
+/// pruning for `alias_path` under a striped per-path mutex so an eviction pass
+/// can never unlink a replacement installed concurrently by a thumbnail worker.
+pub fn with_medium_alias_lock<R>(alias_path: &Path, f: impl FnOnce() -> R) -> R {
+    let _guard = medium_alias_lock(alias_path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    f()
 }
 
 fn medium_alias_record_key(alias_path: &Path) -> String {
@@ -4210,45 +4260,95 @@ fn durable_medium_file_present(thumbs_dir: &Path, previews_dir: &Path, stem: &st
         || previews_dir.join(format!("{stem}_medium.jpg")).is_file()
 }
 
-/// Records the single current owning `ContentId` for a seeded webview
-/// `$APPCACHE/thumbnails/<hash>_medium.jpg` alias as an individual `O(1)` record
-/// under `<thumbs_dir>/.medium_aliases/<hash>.json` (skipping disk I/O when the
-/// in-memory cache already maps `alias_path` to `cid`).
-pub fn record_seeded_medium_alias(thumbs_dir: &Path, cid: &ContentId, alias_path: &Path) {
-    record_seeded_medium_alias_for_image(thumbs_dir, cid, alias_path, None);
+fn remove_cid_reverse_marker(thumbs_dir: &Path, stem: &str, key: &str) {
+    let cid_dir = thumbs_dir.join(MEDIUM_BY_CID_DIR).join(stem);
+    let _ = std::fs::remove_file(cid_dir.join(key));
+    let _ = std::fs::remove_dir(&cid_dir);
 }
 
-/// Same as [`record_seeded_medium_alias`], also recording the library
-/// `image_path` so webview `mediumThumbnails[image_path]` state can drop the
-/// stale URL immediately when `alias_path` is unlinked.
-pub fn record_seeded_medium_alias_for_image(
+fn write_cid_reverse_marker(thumbs_dir: &Path, stem: &str, key: &str) {
+    let cid_dir = thumbs_dir.join(MEDIUM_BY_CID_DIR).join(stem);
+    if std::fs::create_dir_all(&cid_dir).is_ok() {
+        let _ = std::fs::write(cid_dir.join(key), b"");
+    }
+}
+
+fn remove_alias_from_registry(reg: &mut MediumAliasRegistry, alias_path: &Path) -> Option<String> {
+    let prev = reg.by_alias.remove(alias_path);
+    if let Some((ref prev_cid, _)) = prev {
+        let mut empty = false;
+        if let Some(set) = reg.by_cid.get_mut(prev_cid) {
+            set.remove(alias_path);
+            empty = set.is_empty();
+        }
+        if empty {
+            reg.by_cid.remove(prev_cid);
+        }
+    }
+    prev.map(|(cid, _)| cid)
+}
+
+/// Records the single current owning `ContentId` for a seeded webview
+/// `$APPCACHE/thumbnails/<hash>_medium.jpg` alias while the caller already
+/// holds [`with_medium_alias_lock`] for `alias_path`.
+pub fn record_seeded_medium_alias_locked(
     thumbs_dir: &Path,
     cid: &ContentId,
     alias_path: &Path,
     image_path: Option<&Path>,
 ) {
     let img_owned = image_path.map(Path::to_path_buf);
+    let key = medium_alias_record_key(alias_path);
+    let dir = thumbs_dir.join(MEDIUM_ALIAS_DIR);
+    let record_path = dir.join(format!("{key}.json"));
+    let marker_path = thumbs_dir
+        .join(MEDIUM_BY_CID_DIR)
+        .join(cid.as_str())
+        .join(&key);
+
+    let mut prev_cids_to_clean: Vec<String> = Vec::new();
     {
-        let mut cache = medium_alias_cache()
+        let mut reg = medium_alias_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((existing_cid, existing_img)) = cache.get(alias_path) {
-            if existing_cid == cid.as_str() && (img_owned.is_none() || *existing_img == img_owned) {
+        if let Some((existing_cid, existing_img)) = reg.by_alias.get(alias_path) {
+            if existing_cid == cid.as_str()
+                && (img_owned.is_none() || *existing_img == img_owned)
+                && record_path.is_file()
+                && marker_path.is_file()
+            {
                 return;
             }
         }
-        cache.insert(
+        if let Some(prev_cid) = remove_alias_from_registry(&mut reg, alias_path) {
+            if prev_cid != cid.as_str() {
+                prev_cids_to_clean.push(prev_cid);
+            }
+        }
+        reg.by_alias.insert(
             alias_path.to_path_buf(),
             (cid.as_str().to_owned(), img_owned.clone()),
         );
+        reg.by_cid
+            .entry(cid.as_str().to_owned())
+            .or_default()
+            .insert(alias_path.to_path_buf());
     }
 
-    let dir = thumbs_dir.join(MEDIUM_ALIAS_DIR);
+    if let Ok(old_raw) = std::fs::read(&record_path) {
+        if let Ok(old_rec) = serde_json::from_slice::<MediumAliasRecord>(&old_raw) {
+            if old_rec.cid != cid.as_str() && !prev_cids_to_clean.contains(&old_rec.cid) {
+                prev_cids_to_clean.push(old_rec.cid);
+            }
+        }
+    }
+    for prev_cid in prev_cids_to_clean {
+        remove_cid_reverse_marker(thumbs_dir, &prev_cid, &key);
+    }
+
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let key = medium_alias_record_key(alias_path);
-    let record_path = dir.join(format!("{key}.json"));
     let rec = MediumAliasRecord {
         cid: cid.as_str().to_owned(),
         alias_path: alias_path.to_path_buf(),
@@ -4262,6 +4362,57 @@ pub fn record_seeded_medium_alias_for_image(
     if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &record_path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    write_cid_reverse_marker(thumbs_dir, cid.as_str(), &key);
+}
+
+/// Clears any stub-alias ownership record for `alias_path` while the caller
+/// already holds [`with_medium_alias_lock`] (called when a thumbnail worker
+/// renders a fresh local medium thumbnail at `alias_path` from a resident
+/// original).
+pub fn clear_seeded_medium_alias_locked(thumbs_dir: Option<&Path>, alias_path: &Path) {
+    let prev_mem_cid = {
+        let mut reg = medium_alias_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        remove_alias_from_registry(&mut reg, alias_path)
+    };
+    if let Some(thumbs_dir) = thumbs_dir {
+        let key = medium_alias_record_key(alias_path);
+        let record_path = thumbs_dir
+            .join(MEDIUM_ALIAS_DIR)
+            .join(format!("{key}.json"));
+        if let Ok(old_raw) = std::fs::read(&record_path) {
+            if let Ok(old_rec) = serde_json::from_slice::<MediumAliasRecord>(&old_raw) {
+                remove_cid_reverse_marker(thumbs_dir, &old_rec.cid, &key);
+            }
+        }
+        let _ = std::fs::remove_file(&record_path);
+        if let Some(prev_cid) = prev_mem_cid {
+            remove_cid_reverse_marker(thumbs_dir, &prev_cid, &key);
+        }
+    }
+}
+
+/// Records the single current owning `ContentId` for a seeded webview
+/// `$APPCACHE/thumbnails/<hash>_medium.jpg` alias as an individual `O(1)` record
+/// under `<thumbs_dir>/.medium_aliases/<hash>.json` and reverse index
+/// `<thumbs_dir>/.medium_by_cid/<cid>/<hash>`.
+pub fn record_seeded_medium_alias(thumbs_dir: &Path, cid: &ContentId, alias_path: &Path) {
+    record_seeded_medium_alias_for_image(thumbs_dir, cid, alias_path, None);
+}
+
+/// Same as [`record_seeded_medium_alias`], also recording the library
+/// `image_path` so webview `mediumThumbnails[image_path]` state can drop the
+/// stale URL immediately when `alias_path` is unlinked.
+pub fn record_seeded_medium_alias_for_image(
+    thumbs_dir: &Path,
+    cid: &ContentId,
+    alias_path: &Path,
+    image_path: Option<&Path>,
+) {
+    with_medium_alias_lock(alias_path, || {
+        record_seeded_medium_alias_locked(thumbs_dir, cid, alias_path, image_path);
+    });
 }
 
 fn append_evicted_medium_aliases(thumbs_dir: &Path, evicted: &[EvictedMediumAlias]) {
@@ -4303,10 +4454,201 @@ pub fn drain_evicted_medium_aliases(thumbs_dir: &Path) -> Vec<EvictedMediumAlias
         .collect()
 }
 
-/// Unlinks any recorded webview `$APPCACHE/thumbnails/<hash>_medium.jpg` alias
-/// whose current owning durable `<cid>_medium.jpg` is no longer present in
-/// `thumbs_dir` or `previews_dir`, even when the durable store is already
-/// within budget.
+fn prune_alias_candidate(
+    thumbs_dir: &Path,
+    previews_dir: &Path,
+    key: &str,
+    known_alias_path: Option<PathBuf>,
+    hinted_stem: Option<&str>,
+) -> Option<EvictedMediumAlias> {
+    let rec_path = thumbs_dir
+        .join(MEDIUM_ALIAS_DIR)
+        .join(format!("{key}.json"));
+    let target_alias = match known_alias_path {
+        Some(p) => p,
+        None => match std::fs::read(&rec_path) {
+            Ok(raw) => match serde_json::from_slice::<MediumAliasRecord>(&raw) {
+                Ok(rec) => rec.alias_path,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&rec_path);
+                    if let Some(stem) = hinted_stem {
+                        remove_cid_reverse_marker(thumbs_dir, stem, key);
+                    }
+                    return None;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(stem) = hinted_stem {
+                    remove_cid_reverse_marker(thumbs_dir, stem, key);
+                }
+                return None;
+            }
+            Err(_) => return None,
+        },
+    };
+
+    with_medium_alias_lock(&target_alias, || {
+        // Re-read both the in-memory registry and on-disk record INSIDE the
+        // per-alias lock so any replacement installed (or local thumbnail
+        // cleared) while we waited for the lock is observed atomically with the
+        // unlink below.
+        let disk_rec = match std::fs::read(&rec_path) {
+            Ok(raw) => match serde_json::from_slice::<MediumAliasRecord>(&raw) {
+                Ok(rec) => Some(rec),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&rec_path);
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+
+        let mem_owner = {
+            let reg = medium_alias_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.by_alias.get(&target_alias).cloned()
+        };
+
+        let (owner_cid, owner_img) = match (mem_owner, &disk_rec) {
+            (Some((cid, img)), _) => (cid, img),
+            (None, Some(rec)) => (rec.cid.clone(), rec.image_path.clone()),
+            (None, None) => {
+                if let Some(stem) = hinted_stem {
+                    remove_cid_reverse_marker(thumbs_dir, stem, key);
+                }
+                return None;
+            }
+        };
+
+        if let Some(stem) = hinted_stem {
+            if stem != owner_cid {
+                remove_cid_reverse_marker(thumbs_dir, stem, key);
+            }
+        }
+        if let Some(ref rec) = disk_rec {
+            if rec.cid != owner_cid {
+                remove_cid_reverse_marker(thumbs_dir, &rec.cid, key);
+            }
+        }
+
+        if durable_medium_file_present(thumbs_dir, previews_dir, &owner_cid) {
+            if !target_alias.is_file() {
+                {
+                    let mut reg = medium_alias_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _ = remove_alias_from_registry(&mut reg, &target_alias);
+                }
+                let _ = std::fs::remove_file(&rec_path);
+                remove_cid_reverse_marker(thumbs_dir, &owner_cid, key);
+            } else {
+                {
+                    let mut reg = medium_alias_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !reg.by_alias.contains_key(&target_alias) {
+                        reg.by_alias
+                            .insert(target_alias.clone(), (owner_cid.clone(), owner_img.clone()));
+                        reg.by_cid
+                            .entry(owner_cid.clone())
+                            .or_default()
+                            .insert(target_alias.clone());
+                    }
+                }
+                write_cid_reverse_marker(thumbs_dir, &owner_cid, key);
+            }
+            return None;
+        }
+
+        let was_file = target_alias.is_file();
+        let unlinked = std::fs::remove_file(&target_alias).is_ok() || was_file;
+        let _ = std::fs::remove_file(&rec_path);
+        remove_cid_reverse_marker(thumbs_dir, &owner_cid, key);
+        if let Some(stem) = hinted_stem {
+            if stem != owner_cid {
+                remove_cid_reverse_marker(thumbs_dir, stem, key);
+            }
+        }
+        {
+            let mut reg = medium_alias_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = remove_alias_from_registry(&mut reg, &target_alias);
+        }
+        if unlinked {
+            Some(EvictedMediumAlias {
+                alias_path: target_alias.clone(),
+                image_path: owner_img,
+            })
+        } else {
+            None
+        }
+    })
+}
+
+/// Unlinks recorded webview `$APPCACHE/thumbnails/<hash>_medium.jpg` aliases
+/// owned specifically by `evicted_stems` in `O(affected aliases)` via the
+/// per-content-ID reverse index, without scanning all saved alias records.
+pub fn prune_medium_aliases_for_stems(
+    thumbs_dir: &Path,
+    previews_dir: &Path,
+    evicted_stems: &[String],
+) -> Vec<EvictedMediumAlias> {
+    if evicted_stems.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(String, Option<PathBuf>, String)> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for stem in evicted_stems {
+        let mem_paths: Vec<PathBuf> = {
+            let reg = medium_alias_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.by_cid
+                .get(stem)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        for alias_path in mem_paths {
+            let key = medium_alias_record_key(&alias_path);
+            if seen_keys.insert(key.clone()) {
+                candidates.push((key, Some(alias_path), stem.clone()));
+            }
+        }
+        let cid_dir = thumbs_dir.join(MEDIUM_BY_CID_DIR).join(stem);
+        if let Ok(entries) = std::fs::read_dir(&cid_dir) {
+            for entry in entries.flatten() {
+                if let Some(key) = entry.file_name().to_str().map(str::to_owned) {
+                    if seen_keys.insert(key.clone()) {
+                        candidates.push((key, None, stem.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut removed = Vec::new();
+    for (key, known_path, stem) in candidates {
+        if let Some(evicted) =
+            prune_alias_candidate(thumbs_dir, previews_dir, &key, known_path, Some(&stem))
+        {
+            removed.push(evicted);
+        }
+    }
+    if !removed.is_empty() {
+        append_evicted_medium_aliases(thumbs_dir, &removed);
+    }
+    removed
+}
+
+/// Full background reconciliation pass: inspects `<thumbs_dir>/.medium_aliases`
+/// and unlinks any recorded webview `$APPCACHE/thumbnails/<hash>_medium.jpg`
+/// alias whose current owning durable `<cid>_medium.jpg` is no longer present in
+/// `thumbs_dir` or `previews_dir` (and backfills `.medium_by_cid` reverse
+/// markers for surviving records).
 pub fn prune_orphaned_medium_aliases(
     thumbs_dir: &Path,
     previews_dir: &Path,
@@ -4321,66 +4663,11 @@ pub fn prune_orphaned_medium_aliases(
         if rec_path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(raw) = std::fs::read(&rec_path) else {
+        let Some(key) = rec_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(rec) = serde_json::from_slice::<MediumAliasRecord>(&raw) else {
-            let _ = std::fs::remove_file(&rec_path);
-            continue;
-        };
-        // Re-verify against the live in-memory single-owner map in case a newer
-        // owner replaced `rec.alias_path` concurrently.
-        let current_owner = {
-            let cache = medium_alias_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache
-                .get(&rec.alias_path)
-                .map(|(cid, _)| cid.clone())
-                .unwrap_or_else(|| rec.cid.clone())
-        };
-        if durable_medium_file_present(thumbs_dir, previews_dir, &current_owner) {
-            if !rec.alias_path.is_file() {
-                let mut cache = medium_alias_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if cache
-                    .get(&rec.alias_path)
-                    .is_some_and(|(cid, _)| cid == &rec.cid)
-                {
-                    cache.remove(&rec.alias_path);
-                }
-                let _ = std::fs::remove_file(&rec_path);
-            }
-            continue;
-        }
-
-        // Only unlink `alias_path` if `current_owner` still matches `rec.cid`
-        // (i.e. no newer resident content ID claimed `alias_path`).
-        let mut should_unlink = false;
-        {
-            let mut cache = medium_alias_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match cache.get(&rec.alias_path) {
-                Some((owner_cid, _))
-                    if durable_medium_file_present(thumbs_dir, previews_dir, owner_cid) => {}
-                _ => {
-                    cache.remove(&rec.alias_path);
-                    should_unlink = true;
-                }
-            }
-        }
-        if should_unlink {
-            let was_file = rec.alias_path.is_file();
-            let unlinked = std::fs::remove_file(&rec.alias_path).is_ok() || was_file;
-            let _ = std::fs::remove_file(&rec_path);
-            if unlinked {
-                removed.push(EvictedMediumAlias {
-                    alias_path: rec.alias_path,
-                    image_path: rec.image_path,
-                });
-            }
+        if let Some(evicted) = prune_alias_candidate(thumbs_dir, previews_dir, key, None, None) {
+            removed.push(evicted);
         }
     }
     if !removed.is_empty() {
@@ -4389,19 +4676,21 @@ pub fn prune_orphaned_medium_aliases(
     removed
 }
 
-pub fn evict_preview_store_with_leases(
+fn evict_collected_preview_store_files(
+    mut entries: Vec<PreviewStoreFile>,
     previews_dir: &Path,
     thumbs_dir: &Path,
     budget_bytes: u64,
     protected: &std::collections::HashSet<ContentId>,
     leases: Option<&PreviewLeaseSet>,
-) -> std::io::Result<u64> {
-    let mut entries = collect_preview_store_files(previews_dir, thumbs_dir)?;
-
+) -> std::io::Result<PreviewEvictionReport> {
     let mut total: u64 = entries.iter().map(|e| e.len).sum();
     if total <= budget_bytes {
-        let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
-        return Ok(0);
+        return Ok(PreviewEvictionReport {
+            used_bytes_after: total,
+            reclaimed_bytes: 0,
+            evicted_medium_stems: Vec::new(),
+        });
     }
 
     let leased_snapshot = leases.map_or_else(
@@ -4420,6 +4709,7 @@ pub fn evict_preview_store_with_leases(
     });
 
     let mut reclaimed = 0u64;
+    let mut evicted_medium_stems = Vec::new();
     for entry in entries {
         if total <= budget_bytes {
             break;
@@ -4431,18 +4721,67 @@ pub fn evict_preview_store_with_leases(
                 let hint = if entry.is_proxy {
                     previews_dir.join(format!("{}.pxysize", entry.stem))
                 } else {
+                    evicted_medium_stems.push(entry.stem.clone());
                     thumbs_dir.join(format!("{}.medsize", entry.stem))
                 };
                 write_size_hint(&hint, entry.len);
             }
             UnlinkOutcome::NotFound => {
+                if !entry.is_proxy {
+                    evicted_medium_stems.push(entry.stem);
+                }
                 total = total.saturating_sub(entry.len);
             }
             UnlinkOutcome::Leased => {}
         }
     }
+    if !evicted_medium_stems.is_empty() {
+        let _ = prune_medium_aliases_for_stems(thumbs_dir, previews_dir, &evicted_medium_stems);
+    }
+    Ok(PreviewEvictionReport {
+        used_bytes_after: total,
+        reclaimed_bytes: reclaimed,
+        evicted_medium_stems,
+    })
+}
+
+/// Evicts unpinned, unleased preview-store files down to `budget_bytes` and
+/// cleans up **only** webview medium aliases belonging to `_medium.jpg` stems
+/// actually evicted during this call (no full `.medium_aliases` directory scan).
+pub fn evict_preview_store_reporting_with_leases(
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    budget_bytes: u64,
+    protected: &std::collections::HashSet<ContentId>,
+    leases: Option<&PreviewLeaseSet>,
+) -> std::io::Result<PreviewEvictionReport> {
+    let entries = collect_preview_store_files(previews_dir, thumbs_dir)?;
+    evict_collected_preview_store_files(
+        entries,
+        previews_dir,
+        thumbs_dir,
+        budget_bytes,
+        protected,
+        leases,
+    )
+}
+
+pub fn evict_preview_store_with_leases(
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    budget_bytes: u64,
+    protected: &std::collections::HashSet<ContentId>,
+    leases: Option<&PreviewLeaseSet>,
+) -> std::io::Result<u64> {
+    let report = evict_preview_store_reporting_with_leases(
+        previews_dir,
+        thumbs_dir,
+        budget_bytes,
+        protected,
+        leases,
+    )?;
     let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
-    Ok(reclaimed)
+    Ok(report.reclaimed_bytes)
 }
 
 /// Pin-aware [`evict_preview_store`] driven directly from `db` (shared by the
@@ -4467,18 +4806,30 @@ pub fn enforce_preview_store_budget(
     )
 }
 
-/// Lease-synchronized [`enforce_preview_store_budget`].
-pub fn enforce_preview_store_budget_with_leases(
+/// Interactive/targeted budget enforcement: scans `previews_dir` + `thumbs_dir`
+/// once, evicts down to `budget_bytes` when over budget, and prunes only
+/// medium aliases belonging to `_medium.jpg` files actually evicted.
+pub fn enforce_preview_store_budget_reporting_with_leases(
     db: &SyncDb,
     previews_dir: &Path,
     thumbs_dir: &Path,
     budget_bytes: u64,
     extra_protected: &std::collections::HashSet<ContentId>,
     leases: Option<&PreviewLeaseSet>,
-) -> Result<u64, TransferError> {
-    if preview_store_usage_bytes(previews_dir, thumbs_dir).is_ok_and(|used| used <= budget_bytes) {
-        let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
-        return Ok(0);
+) -> Result<PreviewEvictionReport, TransferError> {
+    let entries = collect_preview_store_files(previews_dir, thumbs_dir).map_err(|source| {
+        TransferError::Io {
+            path: previews_dir.to_path_buf(),
+            source,
+        }
+    })?;
+    let used: u64 = entries.iter().map(|e| e.len).sum();
+    if used <= budget_bytes {
+        return Ok(PreviewEvictionReport {
+            used_bytes_after: used,
+            reclaimed_bytes: 0,
+            evicted_medium_stems: Vec::new(),
+        });
     }
     let mut protected = extra_protected.clone();
     for (_, record) in db.iter_items()? {
@@ -4488,11 +4839,40 @@ pub fn enforce_preview_store_budget_with_leases(
             }
         }
     }
-    evict_preview_store_with_leases(previews_dir, thumbs_dir, budget_bytes, &protected, leases)
-        .map_err(|source| TransferError::Io {
-            path: previews_dir.to_path_buf(),
-            source,
-        })
+    evict_collected_preview_store_files(
+        entries,
+        previews_dir,
+        thumbs_dir,
+        budget_bytes,
+        &protected,
+        leases,
+    )
+    .map_err(|source| TransferError::Io {
+        path: previews_dir.to_path_buf(),
+        source,
+    })
+}
+
+/// Lease-synchronized [`enforce_preview_store_budget`] for background sync
+/// cycles (also reconciles any orphaned webview medium aliases).
+pub fn enforce_preview_store_budget_with_leases(
+    db: &SyncDb,
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    budget_bytes: u64,
+    extra_protected: &std::collections::HashSet<ContentId>,
+    leases: Option<&PreviewLeaseSet>,
+) -> Result<u64, TransferError> {
+    let report = enforce_preview_store_budget_reporting_with_leases(
+        db,
+        previews_dir,
+        thumbs_dir,
+        budget_bytes,
+        extra_protected,
+        leases,
+    )?;
+    let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
+    Ok(report.reclaimed_bytes)
 }
 
 /// The §3.5 temp file a download streams into: `.rr.part-<name>` next to
