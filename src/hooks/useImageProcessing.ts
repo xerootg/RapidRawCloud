@@ -185,6 +185,7 @@ export function useImageProcessing(
       const currentPath = selectedImage?.path;
       if (!currentPath) return;
 
+      const sessionId = currentEditorSessionId(currentPath);
       const { payload, markSent } = prepareAdjustmentsPayload(currentAdjustments);
 
       const jobId = ++previewJobIdRef.current;
@@ -206,7 +207,12 @@ export function useImageProcessing(
 
         markSent();
 
-        if (currentPath !== selectedImagePathRef.current) return;
+        if (
+          currentPath !== selectedImagePathRef.current ||
+          (sessionId !== null && !isEditorSessionOpen(sessionId, currentPath))
+        ) {
+          return;
+        }
 
         if (buffer && buffer.byteLength > 0 && jobId >= latestRenderedJobIdRef.current) {
           latestRenderedJobIdRef.current = jobId;
@@ -250,7 +256,11 @@ export function useImageProcessing(
             const blob = new Blob([buffer], { type: 'image/jpeg' });
             const url = URL.createObjectURL(blob);
 
-            if (currentPath !== selectedImagePathRef.current || jobId < latestRenderedJobIdRef.current) {
+            if (
+              currentPath !== selectedImagePathRef.current ||
+              jobId < latestRenderedJobIdRef.current ||
+              (sessionId !== null && !isEditorSessionOpen(sessionId, currentPath))
+            ) {
               URL.revokeObjectURL(url);
               return;
             }
@@ -330,19 +340,27 @@ export function useImageProcessing(
         (adj: Adjustments, targetResolution: number) => {
           const requestedImage = useEditorStore.getState().selectedImage;
           if (!requestedImage?.isReady || editorFramePending()) return;
+          const sessionId = currentEditorSessionId(requestedImage.path);
           const jobId = ++uncroppedJobIdRef.current;
           const { payload, markSent } = prepareAdjustmentsPayload(adj);
           invoke<ArrayBuffer>(Invokes.GenerateUncroppedPreview, { jsAdjustments: payload, targetResolution })
             .then(async (buffer) => {
               markSent();
-              if (!buffer || buffer.byteLength === 0) return;
+              if (
+                !buffer ||
+                buffer.byteLength === 0 ||
+                (sessionId !== null && !isEditorSessionOpen(sessionId, requestedImage.path))
+              ) {
+                return;
+              }
               const url = URL.createObjectURL(new Blob([buffer], { type: 'image/jpeg' }));
               const image = new Image();
               image.src = url;
               await image.decode().catch(() => {});
               if (
                 jobId < latestUncroppedJobIdRef.current ||
-                useEditorStore.getState().selectedImage?.path !== requestedImage.path
+                useEditorStore.getState().selectedImage?.path !== requestedImage.path ||
+                (sessionId !== null && !isEditorSessionOpen(sessionId, requestedImage.path))
               ) {
                 URL.revokeObjectURL(url);
                 return;

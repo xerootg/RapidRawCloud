@@ -836,8 +836,9 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
         !proxy_a.exists(),
         "confirmed stale cached preview is invalidated"
     );
-    let missing_marker = previews.join(format!("{cid_a}.pxy.dng.missing"));
-    let _ = std::fs::remove_file(&missing_marker);
+    let noproxy_marker = previews.join(format!("{cid_a}.noproxy"));
+    std::fs::remove_file(&noproxy_marker)
+        .expect("invalidation must record <cid>.noproxy before retry");
     assert!(
         mgr.editor_proxy_handle(&original, true, Some(&live_load()))
             .is_none(),
@@ -855,7 +856,8 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
         0,
         "original evicts cleanly once no stale local preview blocks it"
     );
-    let _ = std::fs::remove_file(&missing_marker);
+    std::fs::remove_file(&noproxy_marker)
+        .expect("retry on resident file must re-record <cid>.noproxy before stub retry");
     assert!(
         mgr.editor_proxy_handle(&original, true, Some(&live_load()))
             .is_none(),

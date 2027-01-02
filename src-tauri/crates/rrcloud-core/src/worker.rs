@@ -1479,7 +1479,15 @@ async fn backfill_known_previews(
                     .await
                 {
                     Ok(b) => match crate::proxy::validate_proxy_dng_decodable(&b) {
-                        Ok(_) => ExistingPreviewCheck::Valid(b),
+                        Ok(_) if crate::proxy::read_as_shot_exposure(&b).is_some() => {
+                            ExistingPreviewCheck::Valid(b)
+                        }
+                        Ok(_) => {
+                            log::warn!(
+                                "rrcloud-worker: {pkey}: existing preview lacks as-shot exposure record; regenerating"
+                            );
+                            ExistingPreviewCheck::Regenerate
+                        }
                         Err(e) => {
                             log::warn!(
                                 "rrcloud-worker: {pkey}: invalid existing preview ({e}); regenerating"

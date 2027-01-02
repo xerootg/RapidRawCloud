@@ -5,7 +5,12 @@ import { AppSettings } from '../types/settings';
 import { SupportedTypes } from '../types/library';
 import { Invokes } from '../types/invokes';
 import { DEFAULT_THEME_ID } from '../utils/themes';
-import { computeSettingsPatch, enqueueSettingsTask } from '../utils/settingsQueue';
+import {
+  computeSettingsPatch,
+  enqueueSettingsTask,
+  recordSettingsSnapshot,
+  SettingsUpdater,
+} from '../utils/settingsQueue';
 
 interface SettingsState {
   appSettings: AppSettings | null;
@@ -18,7 +23,7 @@ interface SettingsState {
   setAppSettings: (settings: AppSettings | null) => void;
   setTheme: (theme: string) => void;
   setSupportedTypes: (types: SupportedTypes | null) => void;
-  handleSettingsChange: (newSettings: AppSettings) => Promise<void>;
+  handleSettingsChange: (update: SettingsUpdater) => Promise<void>;
 }
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
@@ -35,29 +40,38 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
-  setAppSettings: (settings) => set({ appSettings: settings }),
+  setAppSettings: (settings) => {
+    recordSettingsSnapshot(settings);
+    set({ appSettings: settings });
+  },
 
   setTheme: (theme) => set({ theme }),
 
   setSupportedTypes: (types) => set({ supportedTypes: types }),
 
-  handleSettingsChange: async (newSettings: AppSettings) => {
-    if (!newSettings) {
+  handleSettingsChange: async (update: SettingsUpdater) => {
+    if (!update) {
       console.error('handleSettingsChange was called with null settings. Aborting save operation.');
       return;
     }
 
-    const applyPatch = computeSettingsPatch(get().appSettings, newSettings);
-    if (newSettings.theme && newSettings.theme !== get().theme) {
-      set({ theme: newSettings.theme });
+    const applyPatch = computeSettingsPatch(get().appSettings, update);
+    const optimistic = applyPatch(get().appSettings);
+    if (optimistic) {
+      if (optimistic.theme && optimistic.theme !== get().theme) {
+        set({ theme: optimistic.theme });
+      }
+      recordSettingsSnapshot(optimistic);
+      set({ appSettings: optimistic });
     }
-    set({ appSettings: newSettings });
 
     await enqueueSettingsTask(async () => {
       const merged = applyPatch(get().appSettings);
+      if (!merged) return;
       if (merged.theme && merged.theme !== get().theme) {
         set({ theme: merged.theme });
       }
+      recordSettingsSnapshot(merged);
       set({ appSettings: merged });
       const { searchCriteria: _searchCriteria, ...settingsToSave } = merged as any;
       try {

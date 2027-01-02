@@ -2180,7 +2180,7 @@ mod imp {
     enum ProxyExposureCheck {
         Fresh,
         ConfirmedStale,
-        UnverifiedLowMem,
+        UnverifiedIo,
     }
 
     /// The live engine handle populated by `configure`: the redb state
@@ -2365,6 +2365,11 @@ mod imp {
                     meta_pending.insert(kind, bytes);
                 }
             }
+
+            let _ = rrcloud_core::transfer::prune_orphaned_medium_aliases(
+                &state_dir.join("thumbs"),
+                &state_dir.join("previews"),
+            );
 
             Ok(Configured {
                 bucket: settings.bucket.clone(),
@@ -3334,9 +3339,9 @@ mod imp {
             let lease = self.acquire_preview_lease(&content_id);
             let dng_path = stub_preview_path(&previews, &content_id);
             let file = std::fs::File::open(&dng_path).ok()?;
-            match std::fs::read(&dng_path) {
-                Ok(b) if rrcloud_core::proxy::read_as_shot_exposure(&b).is_some() => {}
-                Ok(_) => {
+            match rrcloud_core::proxy::read_as_shot_exposure_from_path(&dng_path) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
                     let _ = rrcloud_core::transfer::invalidate_cached_stub_preview_version(
                         &dng_path,
                         Some(&file),
@@ -3515,23 +3520,16 @@ mod imp {
                 return None;
             }
             let still_eligible = if Self::placeholder_state(current.state) {
-                match std::fs::read(&dng_path) {
-                    Ok(b) if rrcloud_core::proxy::read_as_shot_exposure(&b).is_some() => true,
-                    Ok(_) => {
-                        let _ = rrcloud_core::transfer::invalidate_cached_stub_preview_version(
-                            &dng_path,
-                            Some(&file),
-                            true,
-                        );
-                        false
-                    }
-                    Err(_) => false,
-                }
+                // `load_image_from_proxy` checks `read_as_shot_exposure` on the
+                // single open-file buffer it decodes (avoiding a duplicate full
+                // read on the Low-RAM path), and `fetch_stub_preview` rejects
+                // remote payloads without a record before writing to disk.
+                true
             } else {
                 prefer_resident
                     && matches!(current.state, ItemState::Hydrated | ItemState::Synced)
                     && Self::resident_matches_record_cancellable(path, &current, &content_id, load)
-                    && match Self::check_proxy_exposure(&dng_path, path, current.size) {
+                    && match Self::check_proxy_exposure(&dng_path, path) {
                         ProxyExposureCheck::Fresh => true,
                         ProxyExposureCheck::ConfirmedStale => {
                             let _ = rrcloud_core::transfer::invalidate_cached_stub_preview_version(
@@ -3541,7 +3539,7 @@ mod imp {
                             );
                             false
                         }
-                        ProxyExposureCheck::UnverifiedLowMem => false,
+                        ProxyExposureCheck::UnverifiedIo => false,
                     }
             };
             if !still_eligible {
@@ -3644,6 +3642,11 @@ mod imp {
                     list.push(alias_path.to_path_buf());
                 }
             }
+            rrcloud_core::transfer::record_seeded_medium_alias(
+                &self.thumb_store_dir(),
+                cid,
+                alias_path,
+            );
         }
 
         fn durable_medium_present(thumbs_dir: &Path, previews_dir: &Path, stem: &str) -> bool {
@@ -3686,6 +3689,7 @@ mod imp {
             previews_dir: &Path,
             #[cfg(unix)] pre_inodes: &std::collections::HashMap<(u64, u64), String>,
         ) {
+            let _ = rrcloud_core::transfer::prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
             if let Ok(mut map) = self.seeded_medium_aliases.lock() {
                 map.retain(|cid, paths| {
                     if Self::durable_medium_present(thumbs_dir, previews_dir, cid.as_str()) {
@@ -3739,6 +3743,10 @@ mod imp {
             if preview_store_usage_bytes(&previews_dir, &thumbs_dir)
                 .is_ok_and(|used| used <= budget_bytes)
             {
+                let _ = rrcloud_core::transfer::prune_orphaned_medium_aliases(
+                    &thumbs_dir,
+                    &previews_dir,
+                );
                 return;
             }
             #[cfg(unix)]
@@ -3763,22 +3771,24 @@ mod imp {
                         &pre_inodes,
                     );
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    let _ = rrcloud_core::transfer::prune_orphaned_medium_aliases(
+                        &thumbs_dir,
+                        &previews_dir,
+                    );
+                }
                 Err(e) => {
                     log::warn!("preview store eviction: {e}");
                 }
             }
         }
 
-        fn check_proxy_exposure(
-            dng_path: &Path,
-            image_path: &Path,
-            orig_size: u64,
-        ) -> ProxyExposureCheck {
-            let Ok(proxy_bytes) = std::fs::read(dng_path) else {
-                return ProxyExposureCheck::UnverifiedLowMem;
+        fn check_proxy_exposure(dng_path: &Path, image_path: &Path) -> ProxyExposureCheck {
+            let Ok(existing_exposure) =
+                rrcloud_core::proxy::read_as_shot_exposure_from_path(dng_path)
+            else {
+                return ProxyExposureCheck::UnverifiedIo;
             };
-            let existing_exposure = rrcloud_core::proxy::read_as_shot_exposure(&proxy_bytes);
             let is_dng = image_path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
@@ -3795,15 +3805,8 @@ mod imp {
             if !exposure.is_ambiguous_legacy() {
                 return ProxyExposureCheck::Fresh;
             }
-            if crate::sync::low_memory::is_active()
-                && orig_size > rrcloud_core::transfer::MAX_STUB_PREVIEW_BYTES as u64
-            {
-                return ProxyExposureCheck::UnverifiedLowMem;
-            }
             if rrcloud_core::as_shot::record_is_stale(Some(exposure), || {
-                std::fs::read(image_path)
-                    .ok()
-                    .and_then(|o| rrcloud_core::as_shot::AsShotExposure::from_original_bytes(&o))
+                rrcloud_core::as_shot::AsShotExposure::from_original_path(image_path)
             }) {
                 ProxyExposureCheck::ConfirmedStale
             } else {
@@ -3813,9 +3816,9 @@ mod imp {
 
         /// Returns `true` when `dng_path` lacks a valid, up-to-date as-shot
         /// exposure record for the resident original at `image_path` (§4.4).
-        fn proxy_exposure_is_stale(dng_path: &Path, image_path: &Path, orig_size: u64) -> bool {
+        fn proxy_exposure_is_stale(dng_path: &Path, image_path: &Path) -> bool {
             !matches!(
-                Self::check_proxy_exposure(dng_path, image_path, orig_size),
+                Self::check_proxy_exposure(dng_path, image_path),
                 ProxyExposureCheck::Fresh
             )
         }
@@ -3872,7 +3875,7 @@ mod imp {
                 if !refresh_stale {
                     return Ok(true);
                 }
-                if !Self::proxy_exposure_is_stale(&dng_path, image_path, record.size) {
+                if !Self::proxy_exposure_is_stale(&dng_path, image_path) {
                     return Ok(true);
                 }
                 // The cached preview predates the current exposure record:
@@ -5677,6 +5680,9 @@ mod imp {
                 } else {
                     STUB_PREVIEWS_PER_CYCLE
                 };
+                #[cfg(unix)]
+                let pre_pump_inodes = Self::snapshot_medium_inodes(&thumbs_dir, &previews_dir);
+                let mut pump_evicted_mediums = false;
                 match pump_stub_previews_budgeted_with_leases(
                     &self.db,
                     self.s3.as_ref(),
@@ -5692,6 +5698,7 @@ mod imp {
                 .await
                 {
                     Ok(summary) => {
+                        pump_evicted_mediums = !summary.evicted_medium_stems.is_empty();
                         if !summary.fetched.is_empty() || summary.not_published > 0 {
                             log::info!(
                                 "stub previews: prefetched {} proxy(s), {} not published yet",
@@ -5704,6 +5711,14 @@ mod imp {
                         }
                     }
                     Err(e) => log::warn!("stub previews: {e}"),
+                }
+                if pump_evicted_mediums {
+                    self.prune_evicted_medium_aliases(
+                        &thumbs_dir,
+                        &previews_dir,
+                        #[cfg(unix)]
+                        &pre_pump_inodes,
+                    );
                 }
                 self.enforce_preview_budget(None);
             }

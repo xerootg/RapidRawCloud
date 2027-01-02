@@ -3400,7 +3400,9 @@ async fn fetch_stub_preview_admitted(
     if cancel.is_cancelled() {
         return Err(TransferError::Cancelled);
     }
-    if crate::proxy::validate_proxy_dng(&bytes).is_err() {
+    if crate::proxy::validate_proxy_dng(&bytes).is_err()
+        || crate::proxy::read_as_shot_exposure(&bytes).is_none()
+    {
         touch_marker(&marker);
         return Err(TransferError::PreviewInvalid {
             content_id: content_id.clone(),
@@ -3431,6 +3433,8 @@ pub struct StubPreviewSummary {
     pub not_published: usize,
     /// Stubs whose fetch failed with a transport/I/O/validation error.
     pub failed: Vec<(RelKey, TransferError)>,
+    /// Durable `_medium.jpg` content stems evicted during budget admission.
+    pub evicted_medium_stems: Vec<String>,
     /// `true` when the pass stopped early on the [`CancelFlag`].
     pub cancelled: bool,
 }
@@ -3925,12 +3929,16 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                                     let hint = if entry.is_proxy {
                                         previews_dir.join(format!("{}.pxysize", entry.stem))
                                     } else {
+                                        summary.evicted_medium_stems.push(entry.stem.clone());
                                         thumbs_dir.join(format!("{}.medsize", entry.stem))
                                     };
                                     write_size_hint(&hint, entry.len);
                                     removed_paths.insert(entry.path.clone());
                                 }
                                 Ok(UnlinkOutcome::NotFound) => {
+                                    if !entry.is_proxy {
+                                        summary.evicted_medium_stems.push(entry.stem.clone());
+                                    }
                                     used_bytes = used_bytes.saturating_sub(entry.len);
                                     removed_paths.insert(entry.path.clone());
                                 }
@@ -3942,6 +3950,7 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                         }
                         if !removed_paths.is_empty() {
                             files.retain(|e| !removed_paths.contains(&e.path));
+                            let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
                         }
                     }
                     *index = BudgetIndex::build(
@@ -4163,6 +4172,97 @@ pub fn evict_preview_store(
 /// Lease-synchronized [`evict_preview_store`]: re-checks live reader leases in
 /// `leases` under the lease mutex right across `remove_file` so a newly
 /// acquired editor lease can never lose its `.pxy.dng` mid-open.
+static MEDIUM_ALIAS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const MEDIUM_ALIAS_MANIFEST: &str = ".seeded_medium_aliases.json";
+
+fn durable_medium_file_present(thumbs_dir: &Path, previews_dir: &Path, stem: &str) -> bool {
+    thumbs_dir.join(format!("{stem}_medium.jpg")).is_file()
+        || previews_dir.join(format!("{stem}_medium.jpg")).is_file()
+}
+
+fn write_medium_alias_manifest(
+    manifest_path: &Path,
+    map: &std::collections::BTreeMap<String, Vec<PathBuf>>,
+) {
+    if map.is_empty() {
+        let _ = std::fs::remove_file(manifest_path);
+        return;
+    }
+    let Some(parent) = manifest_path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(map) else {
+        return;
+    };
+    let tmp = parent.join(".seeded_medium_aliases.json.tmp");
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, manifest_path);
+    }
+}
+
+/// Records a seeded webview `$APPCACHE/thumbnails/<hash>_medium.jpg` alias (or
+/// copy on Android) in `<thumbs_dir>/.seeded_medium_aliases.json` so both
+/// foreground and Android background evictions (and foreground resumes) can
+/// unlink orphaned webview cache files whenever their durable `_medium.jpg` is
+/// evicted.
+pub fn record_seeded_medium_alias(thumbs_dir: &Path, cid: &ContentId, alias_path: &Path) {
+    let _guard = MEDIUM_ALIAS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let manifest_path = thumbs_dir.join(MEDIUM_ALIAS_MANIFEST);
+    let mut map: std::collections::BTreeMap<String, Vec<PathBuf>> = std::fs::read(&manifest_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let list = map.entry(cid.as_str().to_owned()).or_default();
+    if list.iter().any(|p| p == alias_path) {
+        return;
+    }
+    list.push(alias_path.to_path_buf());
+    write_medium_alias_manifest(&manifest_path, &map);
+}
+
+/// Unlinks any recorded webview `$APPCACHE/thumbnails/<hash>_medium.jpg` alias
+/// whose durable `<cid>_medium.jpg` is no longer present in `thumbs_dir` or
+/// `previews_dir`, even when the durable store is already within budget.
+pub fn prune_orphaned_medium_aliases(thumbs_dir: &Path, previews_dir: &Path) -> usize {
+    let _guard = MEDIUM_ALIAS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let manifest_path = thumbs_dir.join(MEDIUM_ALIAS_MANIFEST);
+    let Ok(raw) = std::fs::read(&manifest_path) else {
+        return 0;
+    };
+    let Ok(mut map) =
+        serde_json::from_slice::<std::collections::BTreeMap<String, Vec<PathBuf>>>(&raw)
+    else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let mut dirty = false;
+    map.retain(|stem, paths| {
+        if durable_medium_file_present(thumbs_dir, previews_dir, stem) {
+            let before = paths.len();
+            paths.retain(|p| p.is_file());
+            if paths.len() != before {
+                dirty = true;
+            }
+            !paths.is_empty()
+        } else {
+            for p in paths.iter() {
+                if std::fs::remove_file(p).is_ok() {
+                    removed += 1;
+                }
+            }
+            dirty = true;
+            false
+        }
+    });
+    if dirty {
+        write_medium_alias_manifest(&manifest_path, &map);
+    }
+    removed
+}
+
 pub fn evict_preview_store_with_leases(
     previews_dir: &Path,
     thumbs_dir: &Path,
@@ -4174,6 +4274,7 @@ pub fn evict_preview_store_with_leases(
 
     let mut total: u64 = entries.iter().map(|e| e.len).sum();
     if total <= budget_bytes {
+        let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
         return Ok(0);
     }
 
@@ -4214,6 +4315,7 @@ pub fn evict_preview_store_with_leases(
             UnlinkOutcome::Leased => {}
         }
     }
+    let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
     Ok(reclaimed)
 }
 
@@ -4249,6 +4351,7 @@ pub fn enforce_preview_store_budget_with_leases(
     leases: Option<&PreviewLeaseSet>,
 ) -> Result<u64, TransferError> {
     if preview_store_usage_bytes(previews_dir, thumbs_dir).is_ok_and(|used| used <= budget_bytes) {
+        let _ = prune_orphaned_medium_aliases(thumbs_dir, previews_dir);
         return Ok(0);
     }
     let mut protected = extra_protected.clone();

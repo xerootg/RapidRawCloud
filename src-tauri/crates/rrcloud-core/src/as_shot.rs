@@ -129,6 +129,46 @@ impl AsShotExposure {
         Some(Self::from_original(decoder.as_ref(), raw_bytes, &raw_image))
     }
 
+    /// [`Self::from_original`] from a file on disk using a lazy mapping
+    /// (`RawSource::new_lazy`: no populate, no full-file heap buffer), parsing
+    /// metadata only. For DNG originals only IFD0 metadata pages are touched,
+    /// so even `> 64 MiB` DNGs can verify an ambiguous legacy exposure record
+    /// under Low-RAM mode without reading the entire file.
+    pub fn from_original_path(path: &std::path::Path) -> Option<Self> {
+        use rawler::decoders::{FormatHint, RawDecodeParams, WellKnownIFD};
+        use rawler::tags::DngTag;
+
+        std::panic::catch_unwind(|| {
+            let source = rawler::rawsource::RawSource::new_lazy(path).ok()?;
+            let decoder = rawler::get_decoder(&source).ok()?;
+            let params = RawDecodeParams::default();
+            let raw_image = decoder.raw_image(&source, &params, true).ok()?;
+            let is_monochrome = raw_image.cpp == 1
+                && !matches!(raw_image.photometric, RawPhotometricInterpretation::Cfa(_));
+            if matches!(decoder.format_hint(), FormatHint::DNG) {
+                let dng_baseline = decoder
+                    .ifd(&source, &params, WellKnownIFD::Root)
+                    .ok()
+                    .flatten()
+                    .and_then(|tags| {
+                        [DngTag::BaselineExposure, DngTag::BaselineExposureOffset]
+                            .into_iter()
+                            .filter_map(|tag| tags.get_entry(tag)?.value.get_f32(0).ok().flatten())
+                            .reduce(|total, value| total + value)
+                    });
+                return Some(AsShotExposure {
+                    scene_referred: !is_monochrome,
+                    dng_baseline,
+                    highlight_preservation: 0.0,
+                });
+            }
+            let bytes = source.as_vec().ok()?;
+            Some(Self::from_original(decoder.as_ref(), &bytes, &raw_image))
+        })
+        .ok()
+        .flatten()
+    }
+
     /// A record that means "no DNG baseline tag" on a scene-referred
     /// original is byte-identical to a record written before upstream made
     /// the baseline optional for an original whose tag was present and

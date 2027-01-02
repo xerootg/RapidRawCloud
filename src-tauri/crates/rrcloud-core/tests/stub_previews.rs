@@ -3067,3 +3067,139 @@ async fn preview_pump_prefetches_eligible_item_via_preview_dims_table_when_recor
     assert_eq!(summary.fetched, vec![rk]);
     assert!(stub_preview_present(previews.path(), &cid));
 }
+
+#[tokio::test]
+async fn worker_reconciliation_regenerates_legacy_preview_without_as_shot_record_and_prunes_medium_aliases(
+) {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("reconcile-legacy-as-shot");
+    let s3 = g.client();
+    let root = tempfile::tempdir().unwrap();
+    let worker_state = tempfile::tempdir().unwrap();
+    let dev_a = dev(DEV_A);
+    let (_da, _pa, db_a) = open_db(&dev_a);
+
+    let raw = proxy_bytes_with_dims(40, 30);
+    let (b3, cid) = cid_of(&raw);
+    let rk = rel("2026/legacy_exposure.dng");
+    let local_path = root.path().join("2026/legacy_exposure.dng");
+    std::fs::create_dir_all(local_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_path, &raw).unwrap();
+    let mut rec = h::item_record(
+        Kind::Original,
+        ItemState::Dirty,
+        raw.len() as u64,
+        1_760_000_000 * 1_000_000_000,
+        db_a.device_id(),
+    );
+    rec.content_id = Some(cid.clone());
+    rec.blake3 = Some(b3);
+    assert!(db_a.insert_item(&rk, &rec).unwrap());
+    rrcloud_core::engine::admit_pending(&db_a, |_, _| true).unwrap();
+    let cfg = rrcloud_core::transfer::TransferConfig::new(
+        bucket.clone(),
+        root.path().to_path_buf(),
+        rrcloud_core::transfer::BackendProfile {
+            digest_rejection_works: true,
+        },
+    );
+    let up = rrcloud_core::transfer::pump_uploads(&db_a, &s3, &cfg, 1, &CancelFlag::new())
+        .await
+        .unwrap();
+    assert_eq!(up.completed, vec![rk.clone()]);
+    publish_pending(&db_a, &s3, &bucket).await.unwrap();
+    put_device_entry(
+        &db_a,
+        &s3,
+        &bucket,
+        &DeviceProfile {
+            name: "dev-a".into(),
+            platform: "linux".into(),
+            created: 1_750_000_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Seed a tagged, pixel-decodable legacy `.pxy.dng` whose `AsShotExposure`
+    // record is missing.
+    let mut legacy = rrcloud_core::proxy::generate_proxy(&raw).unwrap().dng;
+    let creator = b"RapidRawCloud\0";
+    let pos = legacy
+        .windows(creator.len())
+        .position(|w| w == creator)
+        .unwrap();
+    legacy[pos] = b'X';
+    assert!(rrcloud_core::proxy::validate_proxy_dng_decodable(&legacy).is_ok());
+    assert!(rrcloud_core::proxy::read_as_shot_exposure(&legacy).is_none());
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid),
+        Bytes::from(legacy),
+        &PutObjectOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let s3_cfg = g.s3_config();
+    let worker = Worker::open(&WorkerConfig {
+        state_dir: Some(worker_state.path().to_path_buf()),
+        endpoint: s3_cfg.endpoint,
+        bucket: bucket.clone(),
+        region: s3_cfg.region,
+        access_key_id: s3_cfg.access_key_id,
+        secret_access_key: s3_cfg.secret_access_key,
+    })
+    .unwrap();
+    let report = worker::run_cycle(&worker, &CycleOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.previews_backfilled, vec![rk]);
+    assert_eq!(report.previews_put, 1);
+
+    let out = s3
+        .get_object(&bucket, &preview_key(&cid), None)
+        .await
+        .unwrap();
+    let repaired = out
+        .body
+        .collect_capped(MAX_STUB_PREVIEW_BYTES)
+        .await
+        .unwrap();
+    assert!(
+        rrcloud_core::proxy::read_as_shot_exposure(&repaired).is_some(),
+        "worker reconciliation must regenerate decodable legacy previews lacking as-shot exposure"
+    );
+
+    // Also verify durable seeded medium alias cleanup across eviction and
+    // below-budget reconciliation (Android background handoff + pump eviction).
+    let thumbs_dir = tempfile::tempdir().unwrap();
+    let previews_dir = tempfile::tempdir().unwrap();
+    let webview_cache = tempfile::tempdir().unwrap();
+    let durable_med = thumbs_dir
+        .path()
+        .join(format!("{}_medium.jpg", cid.as_str()));
+    let alias_med = webview_cache.path().join("abc123_medium.jpg");
+    std::fs::write(&durable_med, vec![7u8; 2048]).unwrap();
+    std::fs::write(&alias_med, vec![7u8; 2048]).unwrap();
+    rrcloud_core::transfer::record_seeded_medium_alias(thumbs_dir.path(), &cid, &alias_med);
+    assert!(alias_med.is_file());
+
+    // Simulate background eviction of `durable_med` putting store below budget,
+    // then verify `enforce_preview_store_budget` still prunes `alias_med`.
+    std::fs::remove_file(&durable_med).unwrap();
+    rrcloud_core::transfer::enforce_preview_store_budget(
+        &db_a,
+        previews_dir.path(),
+        thumbs_dir.path(),
+        64 << 20,
+        &std::collections::HashSet::new(),
+    )
+    .unwrap();
+    assert!(
+        !alias_med.exists(),
+        "below-budget reconciliation must unlink orphaned webview medium aliases"
+    );
+}

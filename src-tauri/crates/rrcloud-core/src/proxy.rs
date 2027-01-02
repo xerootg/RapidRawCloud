@@ -1253,6 +1253,92 @@ pub fn read_as_shot_exposure(dng_bytes: &[u8]) -> Option<AsShotExposure> {
     }
 }
 
+/// Reads the IFD0 `DNGPrivateData` [`AsShotExposure`] record directly from
+/// `dng_path` by seeking only through the TIFF header and root IFD table
+/// (at most `MAX_TIFF_IFD_ENTRIES` 12-byte entries + 24 payload bytes),
+/// avoiding a full-file heap read while distinguishing `Err(io_err)` from a
+/// readable file that lacks a valid record (`Ok(None)`).
+pub fn read_as_shot_exposure_from_path(
+    dng_path: &std::path::Path,
+) -> std::io::Result<Option<AsShotExposure>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const DNG_PRIVATE_DATA_TAG: u16 = 50740;
+    const RECORD_BYTES: u32 = 24;
+    const MAX_ROOT_IFD_ENTRIES: usize = 4_096;
+
+    let mut file = std::fs::File::open(dng_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 8 {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr)?;
+    let le = match (&hdr[0..2], &hdr[2..4]) {
+        (b"II", [0x2A, 0x00]) => true,
+        (b"MM", [0x00, 0x2A]) => false,
+        _ => return Ok(None),
+    };
+    let rd_u16 = |b: &[u8]| -> u16 {
+        let arr = [b[0], b[1]];
+        if le {
+            u16::from_le_bytes(arr)
+        } else {
+            u16::from_be_bytes(arr)
+        }
+    };
+    let rd_u32 = |b: &[u8]| -> u32 {
+        let arr = [b[0], b[1], b[2], b[3]];
+        if le {
+            u32::from_le_bytes(arr)
+        } else {
+            u32::from_be_bytes(arr)
+        }
+    };
+
+    let ifd0_off = u64::from(rd_u32(&hdr[4..8]));
+    if ifd0_off.saturating_add(2) > file_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(ifd0_off))?;
+    let mut count_buf = [0u8; 2];
+    file.read_exact(&mut count_buf)?;
+    let entry_count = usize::from(rd_u16(&count_buf));
+    if entry_count > MAX_ROOT_IFD_ENTRIES {
+        return Ok(None);
+    }
+    let table_bytes = entry_count * 12;
+    if ifd0_off
+        .saturating_add(2)
+        .saturating_add(table_bytes as u64)
+        > file_len
+    {
+        return Ok(None);
+    }
+    let mut table = vec![0u8; table_bytes];
+    file.read_exact(&mut table)?;
+    for entry in table.as_chunks::<12>().0 {
+        let tag = rd_u16(&entry[0..2]);
+        if tag != DNG_PRIVATE_DATA_TAG {
+            continue;
+        }
+        let typ = rd_u16(&entry[2..4]);
+        let count = rd_u32(&entry[4..8]);
+        if !matches!(typ, 1 | 7) || count != RECORD_BYTES {
+            return Ok(None);
+        }
+        let data_off = u64::from(rd_u32(&entry[8..12]));
+        if data_off.saturating_add(u64::from(RECORD_BYTES)) > file_len {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(data_off))?;
+        let mut payload = [0u8; RECORD_BYTES as usize];
+        file.read_exact(&mut payload)?;
+        return Ok(AsShotExposure::decode(&payload));
+    }
+    Ok(None)
+}
+
 /// A tiny LinearRaw proxy written by the real DNG writer, built the way
 /// `generate_proxy_with` builds one (no corpus needed). Exposed for
 /// cross-crate integration tests (`src-tauri/tests/`).
@@ -1388,5 +1474,33 @@ mod tests {
                 "unexpected error for subfile type {mask_subfile_type:#x}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn path_exposure_readers_parse_metadata_without_full_buffer() {
+        let exp = AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.75,
+        };
+        let mut dng = synthetic_proxy_dng_with_dims(24, 16, &exp);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("test.pxy.dng");
+        std::fs::write(&p, &dng).unwrap();
+
+        assert_eq!(read_as_shot_exposure_from_path(&p).unwrap(), Some(exp));
+        assert_eq!(
+            AsShotExposure::from_original_path(&p),
+            AsShotExposure::from_original_bytes(&dng),
+        );
+
+        let creator = b"RapidRawCloud\0";
+        let at = dng
+            .windows(creator.len())
+            .position(|w| w == creator)
+            .unwrap();
+        dng[at] = b'X';
+        std::fs::write(&p, &dng).unwrap();
+        assert_eq!(read_as_shot_exposure_from_path(&p).unwrap(), None);
     }
 }

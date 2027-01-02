@@ -197,12 +197,20 @@ pub async fn load_image_from_proxy(
                 return Err(ProxyLoadError::Cancelled);
             }
             #[cfg(feature = "sync")]
-            rrcloud_core::proxy::validate_proxy_dng(&bytes).map_err(|e| {
-                ProxyLoadError::InvalidData(format!(
-                    "Invalid smart preview {}: {e}",
-                    dng_path.display()
-                ))
-            })?;
+            {
+                rrcloud_core::proxy::validate_proxy_dng(&bytes).map_err(|e| {
+                    ProxyLoadError::InvalidData(format!(
+                        "Invalid smart preview {}: {e}",
+                        dng_path.display()
+                    ))
+                })?;
+                if rrcloud_core::proxy::read_as_shot_exposure(&bytes).is_none() {
+                    return Err(ProxyLoadError::InvalidData(format!(
+                        "Smart preview {} lacks an as-shot exposure record",
+                        dng_path.display()
+                    )));
+                }
+            }
             let img = decode_proxy_dng_strict(&bytes, &decode_settings, cancel_token.clone())
                 .map_err(|e| {
                     if e == "Load cancelled" || e.contains("Load cancelled") {

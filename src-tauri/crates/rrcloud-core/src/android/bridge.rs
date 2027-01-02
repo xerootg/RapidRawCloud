@@ -636,7 +636,9 @@ mod imp {
 
         // Enforce `preview_budget_gb` across the shared durable store so a
         // budget reduction or a pinned download while the UI is closed does not
-        // leave unpinned medium thumbs / previews over budget until app launch.
+        // leave unpinned medium thumbs / previews over budget until app launch,
+        // and prune any seeded webview `$APPCACHE/thumbnails/*_medium.jpg`
+        // copies whose durable medium thumb was evicted.
         let no_extra = std::collections::HashSet::new();
         if let Err(e) = enforce_preview_store_budget(
             db,
@@ -647,6 +649,7 @@ mod imp {
         ) {
             log::warn!("preview store eviction: {e}");
         }
+        let _ = crate::transfer::prune_orphaned_medium_aliases(&thumbs_dir, &previews_dir);
 
         if stopped() {
             return first_error.map_or(Ok(()), Err);

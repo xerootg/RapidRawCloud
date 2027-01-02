@@ -56,11 +56,12 @@ let imageSelectGeneration = 0;
 const EXIF_CHUNK_SIZE = 250;
 
 const lowMemoryActive = () => {
+  const { available, status } = useSyncStore.getState();
+  if (available === false || !status) return false;
   const mode = useSettingsStore.getState().appSettings?.sync?.lowMemoryMode;
   if (mode === true) return true;
   if (mode === false) return false;
-  const status = useSyncStore.getState().status;
-  return (status?.lowMemoryAutoDetected ?? status?.lowMemoryActive) === true;
+  return (status.lowMemoryAutoDetected ?? status.lowMemoryActive) === true;
 };
 
 const loadExifForImages = async (
@@ -142,33 +143,6 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     prevAdjustmentsRef,
   } = refs;
 
-  const goHome = useCallback(() => {
-    // Home from the Library with a video project still open closes it here,
-    // not through `backToLibrary`: it gets the same leave as every other
-    // project close, or Low-RAM mode keeps its frames and preview URLs.
-    const previewUrls = livePreviewUrls();
-    const projectPath = enterLibrary();
-    if (projectPath || lowMemoryActive()) leaveEditorSession(projectPath, previewUrls);
-    useLibraryStore.getState().setLibrary({
-      rootPaths: [],
-      currentFolderPath: null,
-      activeAlbumId: null,
-      imageList: [],
-      imageRatings: {},
-      folderTrees: [],
-      multiSelectedPaths: [],
-      libraryActivePath: null,
-      expandedFolders: new Set(),
-    });
-    useUIStore.getState().setUI({ isLibraryExportPanelVisible: false });
-  }, []);
-
-  const handleGoHome = useCallback(() => {
-    void confirmProjectLeave().then((confirmed) => {
-      if (confirmed) goHome();
-    });
-  }, [goHome]);
-
   const backToLibrary = useCallback(() => {
     // Captured before `enterLibrary()`: closing a video project clears these
     // from editor state without revoking them.
@@ -203,6 +177,8 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
       }
       globalImageCache.clear();
       cachedEditStateRef.current = null;
+      preloadedDataRef.current = null;
+      isBackendReadyRef.current = false;
       selectedImagePathRef.current = null;
       stashHistory();
       // After `globalImageCache.clear()`, so none of them is still protected.
@@ -253,6 +229,37 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     }
     setUI({ activeView: 'library', slideDirection: 1 });
   }, [refs]);
+
+  const goHome = useCallback(() => {
+    if (lowMemoryActive()) {
+      backToLibrary();
+    } else {
+      // Home from the Library with a video project still open closes it here,
+      // not through `backToLibrary`: it gets the same leave as every other
+      // project close, or its frames and preview URLs remain resident.
+      const previewUrls = livePreviewUrls();
+      const projectPath = enterLibrary();
+      if (projectPath) leaveEditorSession(projectPath, previewUrls);
+    }
+    useLibraryStore.getState().setLibrary({
+      rootPaths: [],
+      currentFolderPath: null,
+      activeAlbumId: null,
+      imageList: [],
+      imageRatings: {},
+      folderTrees: [],
+      multiSelectedPaths: [],
+      libraryActivePath: null,
+      expandedFolders: new Set(),
+    });
+    useUIStore.getState().setUI({ isLibraryExportPanelVisible: false });
+  }, [backToLibrary]);
+
+  const handleGoHome = useCallback(() => {
+    void confirmProjectLeave().then((confirmed) => {
+      if (confirmed) goHome();
+    });
+  }, [goHome]);
 
   // For leaves that start outside this hook (`leaveEditorToLibrary`).
   useEffect(() => registerEditorLeave(backToLibrary), [backToLibrary]);
@@ -505,8 +512,8 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
         if (isNewRoot && path) {
           newExpandedFolders = new Set([path]);
-          if (appSettings) {
-            handleSettingsChange({ ...appSettings, lastRootPath: path } as any);
+          if (useSettingsStore.getState().appSettings) {
+            void handleSettingsChange({ lastRootPath: path } as any);
           }
         } else if (path && expandParents) {
           const allRoots = [...(rootPaths || []), ...(pinnedFolders || [])].filter(Boolean) as string[];
@@ -742,7 +749,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
           setLibrary({ rootPaths: newRootPaths });
 
           if (appSettings) {
-            handleSettingsChange({ ...appSettings, rootFolders: newRootPaths } as any);
+            void handleSettingsChange({ rootFolders: newRootPaths } as any);
           }
 
           setLibrary({ isTreeLoading: true });

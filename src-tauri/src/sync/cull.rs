@@ -184,6 +184,34 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
+fn read_bounded_proxy(handle: &crate::sync::hooks::ProxyHandle) -> Result<Vec<u8>, String> {
+    if let Some(file) = handle._open_file.as_deref() {
+        use std::io::{Read, Seek, SeekFrom};
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        if len == 0 {
+            return Err("empty file".into());
+        }
+        if len > MAX_SOURCE_BYTES {
+            return Err("file too large to preview".into());
+        }
+        if let Ok(mut dup) = file.try_clone()
+            && dup.seek(SeekFrom::Start(0)).is_ok()
+        {
+            let mut buf = Vec::with_capacity(len as usize);
+            if (&mut dup)
+                .take(MAX_SOURCE_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)
+                .is_ok()
+                && !buf.is_empty()
+                && (buf.len() as u64) <= MAX_SOURCE_BYTES
+            {
+                return Ok(buf);
+            }
+        }
+    }
+    read_bounded(&handle.dng_path)
+}
+
 /// Maximum edge and decoded byte allocation for an embedded preview extracted
 /// from a cached `.pxy.dng` smart preview (`<= 2560 px`) vs a local RAW file.
 const MAX_PROXY_EMBEDDED_EDGE: u32 = 2_560;
@@ -670,8 +698,9 @@ pub fn preview_jpeg(virtual_path: &str, level: PreviewLevel) -> Result<Vec<u8>, 
     let local = if crate::sync::hooks::is_stub(&source) || is_empty_source {
         match level {
             PreviewLevel::Local => {
-                if let Some(handle) = crate::sync::hooks::proxy_handle(&source) {
-                    let bytes = read_bounded(&handle.dng_path)?;
+                if let Some(handle) = crate::sync::hooks::proxy_handle(&source)
+                    && let Ok(bytes) = read_bounded_proxy(&handle)
+                {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         bounded_tiff_embedded_preview(
                             &bytes,
