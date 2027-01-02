@@ -1,26 +1,20 @@
 import { create } from 'zustand';
-import { CullDecision, CullSnapshot } from '../types/quickCull';
+import { Overrides, Session, TimelineEntry, buildItems, entryFrame } from '../components/quickcull/burstQueue';
+import { CullBurst } from '../types/quickCull';
 
-/** One reversible step: the exact pre-decision values, so undo restores bit-for-bit. */
-export interface UndoStep {
-  path: string;
-  index: number;
-  decision: CullDecision;
-  before: CullSnapshot;
-}
-
-interface QuickCullState {
+/**
+ * Quick Cull session state. The queue part (`Session`: cards, cursor, undo stack, counters, grouping corrections) is
+ * defined and changed by the pure functions in `components/quickcull/burstQueue.ts`; this store only holds it, plus
+ * the overlay's own UI state.
+ */
+interface QuickCullState extends Session {
   isOpen: boolean;
-  /** Snapshot of the queue taken at open, so decided images never reshuffle under the user's thumb. */
-  queue: string[];
-  index: number;
-  undo: UndoStep[];
-  kept: number;
-  archived: number;
-  /** Focus-compare pins (max 3), flipped at a shared zoom/pan point. */
+  /** Focus-compare pins (max 3), flipped at a shared zoom/pan point. Single photos only. */
   pinned: string[];
   compareIndex: number;
-  open: (queue: string[]) => void;
+  /** The "Fix group" bottom sheet. In the store so the Android back handler can close it. */
+  sheet: boolean;
+  open: (timeline: TimelineEntry[], autoGroups: CullBurst[], overrides: Overrides) => void;
   close: () => void;
   set: (partial: Partial<QuickCullState> | ((s: QuickCullState) => Partial<QuickCullState>)) => void;
 }
@@ -29,14 +23,39 @@ export const MAX_PINS = 3;
 
 export const useQuickCullStore = create<QuickCullState>((set) => ({
   isOpen: false,
-  queue: [],
+  timeline: [],
+  autoGroups: [],
+  overrides: {},
+  items: [],
   index: 0,
+  frame: 0,
   undo: [],
   kept: 0,
   archived: 0,
+  verdicts: {},
   pinned: [],
   compareIndex: 0,
-  open: (queue) => set({ isOpen: true, queue, index: 0, undo: [], kept: 0, archived: 0, pinned: [], compareIndex: 0 }),
-  close: () => set({ isOpen: false, pinned: [], compareIndex: 0 }),
+  sheet: false,
+  open: (timeline, autoGroups, overrides) => {
+    const items = buildItems(timeline, autoGroups, overrides);
+    const undecided = new Set(timeline.filter((e) => e.undecided).map((e) => e.path));
+    set({
+      isOpen: true,
+      timeline,
+      autoGroups,
+      overrides,
+      items,
+      index: 0,
+      frame: entryFrame(items[0], (p) => undecided.has(p)),
+      undo: [],
+      kept: 0,
+      archived: 0,
+      verdicts: {},
+      pinned: [],
+      compareIndex: 0,
+      sheet: false,
+    });
+  },
+  close: () => set({ isOpen: false, pinned: [], compareIndex: 0, sheet: false }),
   set: (partial) => set(partial),
 }));

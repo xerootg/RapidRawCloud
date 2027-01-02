@@ -908,6 +908,7 @@ pub fn run() {
             sync::diagnostics::sync_diagnostics_share,
             sync::cull::cull_apply,
             sync::cull::cull_preview,
+            sync::cull_burst::cull_bursts,
             integrations::immich::commands::immich_get_api_key,
             integrations::immich::commands::immich_set_api_key,
             integrations::immich::commands::immich_test_connection,

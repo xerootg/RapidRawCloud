@@ -25,11 +25,42 @@ interface Args {
   fit: Size;
   natural: Size;
   swipeEnabled: boolean;
-  onSwipe: (outcome: Exclude<SwipeOutcome, null>) => void;
+  /**
+   * Called the moment the finger lifts on a swipe that counts. It pins down what the swipe acts on right then and
+   * returns the commit, which runs once the picture has flown off: whatever else is tapped or pressed during that
+   * animation must not change which photo the swipe decides.
+   */
+  onSwipe: (outcome: Exclude<SwipeOutcome, null>) => () => void;
   onTap?: () => void;
+  /**
+   * `performance.now()` time before which no swipe counts. A drag whose finger went down before this moment is
+   * ignored to the end, so a swipe already in motion cannot land on a card that has only just appeared.
+   */
+  swipeLockUntil?: { current: number };
+  /**
+   * Keep does not leave the card (a burst card): the picture springs back to the centre instead of flying off, so
+   * it cannot look as if the next frame arrived.
+   */
+  keepStays?: boolean;
+  /**
+   * A control that sits inside the swipe area (the burst card's frame chevrons). Given the element a press started
+   * on, returns what a tap there does, or null for the bare stage. A press on such a control is still an ordinary
+   * gesture, so a swipe that starts on it is a swipe; only a press released without moving runs the action.
+   */
+  controlAt?: (target: EventTarget | null) => (() => void) | null;
 }
 
-export function useCullGestures({ stage, fit, natural, swipeEnabled, onSwipe, onTap }: Args) {
+export function useCullGestures({
+  stage,
+  fit,
+  natural,
+  swipeEnabled,
+  onSwipe,
+  onTap,
+  swipeLockUntil,
+  keepStays,
+  controlAt,
+}: Args) {
   const [view, setView] = useState<View>(FIT);
   const [swipe, setSwipe] = useState({ dx: 0, dy: 0, animating: false });
 
@@ -42,6 +73,7 @@ export function useCullGestures({ stage, fit, natural, swipeEnabled, onSwipe, on
   const holdRestore = useRef<View>(FIT);
   const lastTap = useRef({ t: 0, x: 0, y: 0 });
   const tapTimer = useRef<number | undefined>(undefined);
+  const control = useRef<(() => void) | null>(null);
   const viewRef = useRef(view);
   viewRef.current = view;
 
@@ -79,15 +111,21 @@ export function useCullGestures({ stage, fit, natural, swipeEnabled, onSwipe, on
         return;
       }
       navigator.vibrate?.(10);
+      const commit = onSwipe(outcome);
+      if (outcome === 'keep' && keepStays) {
+        commit();
+        setSwipe({ dx: 0, dy: 0, animating: true });
+        return;
+      }
       const off =
         outcome === 'skip' ? { dx: 0, dy: -stage.h * 1.2 } : { dx: (outcome === 'keep' ? 1 : -1) * stage.w * 1.3, dy };
       setSwipe({ ...off, animating: true });
       window.setTimeout(() => {
-        onSwipe(outcome);
+        commit();
         setSwipe({ dx: 0, dy: 0, animating: false });
       }, 170);
     },
-    [stage, onSwipe],
+    [stage, onSwipe, keepStays],
   );
 
   const onPointerDown = (e: React.PointerEvent<HTMLElement>) => {
@@ -107,6 +145,9 @@ export function useCullGestures({ stage, fit, natural, swipeEnabled, onSwipe, on
     start.current = { x: e.clientX, y: e.clientY, t: performance.now() };
     last.current = { x: e.clientX, y: e.clientY, t: start.current.t, vx: 0 };
     mode.current = 'pending';
+    control.current = controlAt?.(e.target) ?? null;
+    // Holding a control is not a peek.
+    if (control.current) return;
     const el = e.currentTarget;
     holdTimer.current = window.setTimeout(() => {
       if (mode.current !== 'pending') return;
@@ -140,7 +181,8 @@ export function useCullGestures({ stage, fit, natural, swipeEnabled, onSwipe, on
 
     if (mode.current === 'pending' && Math.hypot(dx, dy) > MOVE_SLOP) {
       window.clearTimeout(holdTimer.current);
-      mode.current = viewRef.current.s > ZOOM_EPS ? 'pan' : swipeEnabled ? 'swipe' : 'idle';
+      const locked = start.current.t < (swipeLockUntil?.current ?? 0);
+      mode.current = viewRef.current.s > ZOOM_EPS ? 'pan' : swipeEnabled && !locked ? 'swipe' : 'idle';
     }
     if (mode.current === 'swipe') {
       setSwipe({ dx, dy: Math.min(0, dy), animating: false });
@@ -173,11 +215,20 @@ export function useCullGestures({ stage, fit, natural, swipeEnabled, onSwipe, on
     mode.current = 'idle';
 
     if (m === 'swipe') {
+      // The card changed under a drag that was already going: spring back, decide nothing.
+      if (start.current.t < (swipeLockUntil?.current ?? 0)) {
+        setSwipe({ dx: 0, dy: 0, animating: true });
+        return;
+      }
       commitOrSpringBack(e.clientX - start.current.x, Math.min(0, e.clientY - start.current.y), last.current.vx);
       return;
     }
     if (m === 'hold') {
       setView(holdRestore.current);
+      return;
+    }
+    if (m === 'pending' && control.current) {
+      control.current();
       return;
     }
     if (m === 'pending' && performance.now() - start.current.t < TAP_MS) {
