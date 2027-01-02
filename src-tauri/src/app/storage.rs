@@ -282,12 +282,15 @@ fn prune_thumbnails(dir: &Path, limit_bytes: u64, session_start: SystemTime) -> 
             .to_string();
         entries.add(key, path, &meta);
     }
-    entries.evict_with(
+    let mut batch = crate::sync::hooks::ThumbnailPruneBatch::default();
+    let remaining = entries.evict_with(
         limit_bytes,
         limit_bytes / 10 * 9,
         |entry| entry.last_used >= session_start,
-        crate::sync::hooks::remove_cached_thumbnail_file,
-    )
+        |path| batch.remove_file(path),
+    );
+    batch.finish();
+    remaining
 }
 
 #[derive(Serialize)]

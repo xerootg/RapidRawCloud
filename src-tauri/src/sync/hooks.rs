@@ -615,6 +615,28 @@ pub fn snapshot_preview_job_image(
     }
 }
 
+/// Atomically snapshots `(original_image.path, load_image_generation)` under
+/// the editor session lock for `pending_viewer_render`.
+pub fn snapshot_loaded_path_and_generation(
+    state: &crate::app::state::AppState,
+) -> Option<(String, usize)> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::snapshot_loaded_path_and_generation(state)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let loaded_guard = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = loaded_guard.as_ref().map(|loaded| loaded.path.clone())?;
+        let generation = state.load_image_generation.load(Ordering::SeqCst);
+        Some((path, generation))
+    }
+}
+
 /// Returns `true` when an in-flight editor preview / uncropped render is still
 /// allowed to publish for `(expected_generation, session_id)`.
 pub fn can_publish_editor_render(
@@ -1017,19 +1039,48 @@ pub fn note_thumbnail_cache_hit(image_path: &Path, medium_path: &Path) -> (bool,
     }
 }
 
-/// Unlinks a file from `$APPCACHE/thumbnails` during normal disk-cache pruning
-/// (`app::storage::prune_thumbnails`), retiring its medium-thumbnail generation
-/// and any seeded-alias record under the per-alias lock when `path` is a
-/// `*_medium.jpg` entry.
-pub fn remove_cached_thumbnail_file(path: &Path) -> bool {
+/// Batch collector for `app::storage::prune_thumbnails` so normal disk-cache
+/// pruning retires each unlinked `*_medium.jpg` generation and seeded-alias
+/// record under its per-alias lock while emitting at most ONE batched
+/// `sync-medium-thumbnails-evicted` event to the webview per prune pass.
+#[derive(Default)]
+pub struct ThumbnailPruneBatch {
     #[cfg(feature = "sync")]
-    {
-        imp::remove_cached_thumbnail_file(path)
+    evicted: Vec<rrcloud_core::transfer::EvictedMediumAlias>,
+}
+
+impl ThumbnailPruneBatch {
+    pub fn remove_file(&mut self, path: &Path) -> bool {
+        #[cfg(feature = "sync")]
+        {
+            let (removed, evicted) = imp::remove_cached_thumbnail_file_collect(path);
+            if let Some(ev) = evicted {
+                self.evicted.push(ev);
+            }
+            removed
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            std::fs::remove_file(path).is_ok()
+        }
     }
-    #[cfg(not(feature = "sync"))]
-    {
-        std::fs::remove_file(path).is_ok()
+
+    pub fn finish(self) {
+        #[cfg(feature = "sync")]
+        {
+            imp::emit_collected_evicted_thumbnails(self.evicted);
+        }
     }
+}
+
+/// Unlinks a single file from `$APPCACHE/thumbnails`, retiring its
+/// medium-thumbnail generation and any seeded-alias record under the per-alias
+/// lock when `path` is a `*_medium.jpg` entry.
+pub fn remove_cached_thumbnail_file(path: &Path) -> bool {
+    let mut batch = ThumbnailPruneBatch::default();
+    let removed = batch.remove_file(path);
+    batch.finish();
+    removed
 }
 
 /// Drops all in-memory medium-thumbnail generation and alias entries under
@@ -1849,15 +1900,17 @@ mod imp {
         })
     }
 
-    pub fn remove_cached_thumbnail_file(path: &Path) -> bool {
+    pub fn remove_cached_thumbnail_file_collect(
+        path: &Path,
+    ) -> (bool, Option<rrcloud_core::transfer::EvictedMediumAlias>) {
         let is_medium = path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.ends_with("_medium.jpg"));
         if !is_medium {
-            return std::fs::remove_file(path).is_ok();
+            return (std::fs::remove_file(path).is_ok(), None);
         }
-        let (removed, evicted) = rrcloud_core::transfer::with_medium_alias_lock(path, || {
+        rrcloud_core::transfer::with_medium_alias_lock(path, || {
             let removed = match std::fs::remove_file(path) {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1876,13 +1929,17 @@ mod imp {
                 generation,
             });
             (removed, evicted)
-        });
-        if let Some(evicted) = evicted
+        })
+    }
+
+    pub fn emit_collected_evicted_thumbnails(
+        evicted: Vec<rrcloud_core::transfer::EvictedMediumAlias>,
+    ) {
+        if !evicted.is_empty()
             && let Some(mgr) = global_manager()
         {
-            mgr.emit_evicted_medium_aliases(vec![evicted]);
+            mgr.emit_evicted_medium_aliases(evicted);
         }
-        removed
     }
 
     pub fn on_thumbnail_cache_cleared(thumb_cache_dir: &Path) {

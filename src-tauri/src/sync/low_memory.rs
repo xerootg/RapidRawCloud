@@ -852,8 +852,26 @@ pub fn snapshot_preview_job_image(
     Ok((loaded, generation))
 }
 
+/// Atomically snapshots `(original_image.path, load_image_generation)` under
+/// `EDITOR_SESSION_GATE` for secondary Viewer renders so a Viewer job never
+/// captures an old photo's path paired with a newer load's generation.
+pub fn snapshot_loaded_path_and_generation(state: &AppState) -> Option<(String, usize)> {
+    let _gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = state
+        .original_image
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|loaded| loaded.path.clone())?;
+    let generation = state.load_image_generation.load(Ordering::SeqCst);
+    Some((path, generation))
+}
+
 /// Returns `true` while both `expected_generation` and `session_id` remain
-/// live under `EDITOR_SESSION_GATE`.
+/// live under `EDITOR_SESSION_GATE`. Must only be called when no render cache
+/// or GPU display mutex is held (lock order: `EDITOR_SESSION_GATE` outermost).
 pub fn can_publish_editor_render(
     state: &AppState,
     expected_generation: Option<usize>,

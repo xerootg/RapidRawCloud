@@ -706,8 +706,8 @@ export function useTauriListeners({
           const url = convertFileSrc(p.replace(/\\/g, '/'));
           if (!evictedGenByUrl.has(url)) {
             evictedGenByUrl.set(url, Number.MAX_SAFE_INTEGER);
+            recordEvictedUrlGen(url, Number.MAX_SAFE_INTEGER);
           }
-          recordEvictedUrlGen(url, Number.MAX_SAFE_INTEGER);
         }
 
         const shouldEvict = (imgPath: string, url: string): boolean => {

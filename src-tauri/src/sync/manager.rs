@@ -444,42 +444,54 @@ impl SyncManager {
                 sync_root.clone(),
                 state_dir.clone(),
             );
-            // Fast path for reconfiguring an already-open engine on the same
-            // `(sync_root, state_dir, bucket)` (e.g. changing
-            // `preview_budget_gb`, `preview_prefetch_months`, `cache_size_gb`,
-            // endpoint, or rotating credentials from Settings): update the live
-            // engine in place without reopening `state.redb`, so we never
-            // collide with our own redb file lock or disturb in-flight cycles.
-            // If switching to a different bucket/root/state_dir while an engine
-            // is open, cancel and release the old handle before opening the new
-            // database.
-            let (observed_epoch, existing_matching, prev_to_release) = {
+            // Fast path for policy-only updates on an already-open engine
+            // (`preview_budget_gb`, `preview_prefetch_months`, `cache_size_gb`,
+            // `enabled`, `low_memory_mode`) where `(sync_root, state_dir,
+            // endpoint, region, bucket, creds)` all match the live binding:
+            // update `Configured.settings` in place without reopening
+            // `state.redb` or swapping the `S3Client` underneath a running
+            // cycle. When the remote binding or local root changes, cancel and
+            // drain the old cycle so it releases `state.redb` before opening
+            // the new engine on its own immutable `S3Client` and backend
+            // profile.
+            let (observed_epoch, existing_matching, prev_to_release, force_reprobe) = {
                 let mut slot = self
                     .engine
                     .lock()
                     .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
                 let observed = slot.epoch;
+                let remote_changed_vs_last =
+                    slot.last_config
+                        .as_ref()
+                        .is_some_and(|(prev_s, _, _, prev_state)| {
+                            prev_state == &state_dir
+                                && (prev_s.endpoint != settings.endpoint
+                                    || prev_s.region != settings.region
+                                    || prev_s.bucket != settings.bucket)
+                        });
                 let live_candidate = slot
                     .inner
                     .clone()
                     .or_else(|| slot.released_in_flight.upgrade());
                 if let Some(live) = live_candidate {
-                    if live.matches_target(&sync_root, &state_dir, &settings.bucket) {
-                        (observed, Some(live), None)
+                    if live.matches_live_binding(&settings, &creds, &sync_root, &state_dir) {
+                        (observed, Some(live), None, false)
                     } else {
+                        let remote_changed =
+                            live.remote_changed(&settings) || remote_changed_vs_last;
                         slot.fg_cancel.cancel();
                         let prev = slot.inner.take();
                         let in_flight =
                             std::mem::replace(&mut slot.released_in_flight, Weak::new());
                         let weak = prev.as_ref().map(Arc::downgrade).unwrap_or(in_flight);
-                        (observed, None, Some((prev, weak)))
+                        (observed, None, Some((prev, weak)), remote_changed)
                     }
                 } else {
-                    (observed, None, None)
+                    (observed, None, None, remote_changed_vs_last)
                 }
             };
             if let Some(live) = existing_matching {
-                live.update_in_place(settings, &creds, &state_dir, true)?;
+                live.update_policy_settings_in_place(settings);
                 let reconcile_target = {
                     let mut slot = self
                         .engine
@@ -506,11 +518,32 @@ impl SyncManager {
                 while weak.strong_count() > 0 && std::time::Instant::now() < deadline {
                     std::thread::sleep(rrcloud_core::transfer::CANCEL_POLL_INTERVAL);
                 }
+                if let Some(still_running) = weak.upgrade() {
+                    let mut slot = self
+                        .engine
+                        .lock()
+                        .map_err(|_| SyncError::msg("sync manager lock poisoned"))?;
+                    if slot.inner.is_none() {
+                        if slot.parked {
+                            slot.released_in_flight = Arc::downgrade(&still_running);
+                        } else {
+                            slot.inner = Some(still_running);
+                        }
+                    }
+                    return Err(SyncError::msg(
+                        "previous sync operation is still draining; retry in a moment",
+                    ));
+                }
             }
             let configured = match self
                 .open_with_bg_preempt(settings, creds, sync_root, state_dir, true, true)
             {
-                Ok(c) => c,
+                Ok(c) => {
+                    if force_reprobe {
+                        c.mark_backend_reprobe_needed();
+                    }
+                    c
+                }
                 Err(imp::OpenError::AlreadyLocked(err)) => {
                     // Cold-start / deferred configure contention (Pixel 10a,
                     // 2026-12-31): if no engine is open yet, remember the
@@ -2238,7 +2271,11 @@ mod imp {
         db: &SyncDb,
         s3: &S3Client,
         bucket: &str,
+        force_reprobe: bool,
     ) -> Result<BackendProfile, SyncError> {
+        if force_reprobe {
+            return probe_backend(db, s3, bucket).await.map_err(se);
+        }
         match stored_backend_profile(db).map_err(se)? {
             Some(b) => Ok(b),
             None => probe_backend(db, s3, bucket).await.map_err(se),
@@ -2304,14 +2341,17 @@ mod imp {
     /// lazily-probed backend profile, and the §2.5 notification counter the
     /// chokepoint tests observe.
     pub struct Configured {
-        /// Live sync settings (updated in place on `SyncManager::configure` when
-        /// reconfiguring the active `(sync_root, state_dir, bucket)`).
+        /// Live policy settings (`preview_budget_gb`, `preview_prefetch_months`,
+        /// `cache_size_gb`, `enabled`, `low_memory_mode`), updated in place on
+        /// `SyncManager::configure` only when the remote binding (`endpoint`,
+        /// `region`, `bucket`, `creds`) and local paths are unchanged.
         settings: std::sync::RwLock<SyncSettings>,
         sync_root: PathBuf,
         bucket: String,
         db: Arc<SyncDb>,
-        s3: std::sync::RwLock<Arc<S3Client>>,
+        s3: Arc<S3Client>,
         backend: std::sync::Mutex<Option<BackendProfile>>,
+        force_reprobe_backend: std::sync::atomic::AtomicBool,
         notify_count: AtomicUsize,
         /// §2.9 meta kinds with a local edit not yet uploaded this cycle.
         /// The save-site intake ([`Configured::note_local_meta`]) inserts;
@@ -2494,8 +2534,9 @@ mod imp {
                 settings: std::sync::RwLock::new(settings),
                 sync_root,
                 db: Arc::new(db),
-                s3: std::sync::RwLock::new(Arc::new(s3)),
+                s3: Arc::new(s3),
                 backend: std::sync::Mutex::new(None),
+                force_reprobe_backend: std::sync::atomic::AtomicBool::new(false),
                 notify_count: AtomicUsize::new(0),
                 meta_dirty: std::sync::Mutex::new(meta_dirty),
                 meta_local_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2862,50 +2903,39 @@ mod imp {
         }
 
         pub fn s3_client(&self) -> Arc<S3Client> {
-            Arc::clone(&self.s3.read().unwrap_or_else(|e| e.into_inner()))
+            Arc::clone(&self.s3)
         }
 
-        pub fn matches_target(&self, sync_root: &Path, state_dir: &Path, bucket: &str) -> bool {
-            self.sync_root == sync_root
-                && self.bucket == bucket
-                && self.db.path() == state_dir.join("state.redb")
-        }
-
-        pub fn update_in_place(
+        pub fn matches_live_binding(
             &self,
-            settings: SyncSettings,
+            settings: &SyncSettings,
             creds: &Credentials,
+            sync_root: &Path,
             state_dir: &Path,
-            persist_creds: bool,
-        ) -> Result<(), SyncError> {
-            if persist_creds && creds.is_complete() {
-                let store = crate::sync::credentials::FileCredentialStore::new(state_dir);
-                crate::sync::credentials::CredentialStore::store(&store, creds).map_err(se)?;
-            }
-            let new_s3_cfg = S3Config {
-                endpoint: settings.endpoint.clone(),
-                region: settings.region.clone(),
-                access_key_id: creds.access_key.clone(),
-                secret_access_key: creds.secret_key.clone(),
-                connect_timeout: None,
-                read_timeout: None,
-                request_timeout: None,
-            };
-            let needs_new_s3 = {
-                let cur = self.s3_client();
-                let cur_cfg = cur.config();
-                cur_cfg.endpoint != new_s3_cfg.endpoint
-                    || cur_cfg.region != new_s3_cfg.region
-                    || cur_cfg.access_key_id != new_s3_cfg.access_key_id
-                    || cur_cfg.secret_access_key != new_s3_cfg.secret_access_key
-            };
-            if needs_new_s3 {
-                let fresh_s3 = Arc::new(S3Client::new(new_s3_cfg).map_err(se)?);
-                *self.s3.write().unwrap_or_else(|e| e.into_inner()) = fresh_s3;
-                *self.backend.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
+        ) -> bool {
+            let cur_cfg = self.s3.config();
+            self.sync_root == sync_root
+                && self.bucket == settings.bucket
+                && self.db.path() == state_dir.join("state.redb")
+                && cur_cfg.endpoint == settings.endpoint
+                && cur_cfg.region == settings.region
+                && cur_cfg.access_key_id == creds.access_key
+                && cur_cfg.secret_access_key == creds.secret_key
+        }
+
+        pub fn remote_changed(&self, settings: &SyncSettings) -> bool {
+            let cur_cfg = self.s3.config();
+            self.bucket != settings.bucket
+                || cur_cfg.endpoint != settings.endpoint
+                || cur_cfg.region != settings.region
+        }
+
+        pub fn mark_backend_reprobe_needed(&self) {
+            self.force_reprobe_backend.store(true, Ordering::SeqCst);
+        }
+
+        pub fn update_policy_settings_in_place(&self, settings: SyncSettings) {
             *self.settings.write().unwrap_or_else(|e| e.into_inner()) = settings;
-            Ok(())
         }
 
         /// The remote head of `kind`, or `None` when nothing has been
@@ -4878,9 +4908,10 @@ mod imp {
                 let root = self.sync_root.clone();
                 let rk_dl = rk.clone();
                 let expected_dl = expected.clone();
+                let force_reprobe = self.force_reprobe_backend.load(Ordering::SeqCst);
                 let outcome = run_blocking(async move {
                     let s3 = S3Client::new(s3_config).map_err(se)?;
-                    let backend = resolve_backend(&db, &s3, &bucket).await?;
+                    let backend = resolve_backend(&db, &s3, &bucket, force_reprobe).await?;
                     let cfg = TransferConfig::new(bucket, root.clone(), backend);
                     match download_item(&db, &s3, &cfg, &rk_dl, &root, &expected_dl).await {
                         Ok(o) => Ok::<HydrateOutcome, SyncError>(HydrateOutcome::Installed(o.path)),
@@ -4891,6 +4922,9 @@ mod imp {
                         Err(e) => Err(se(e)),
                     }
                 })?;
+                if force_reprobe {
+                    self.force_reprobe_backend.store(false, Ordering::SeqCst);
+                }
 
                 match outcome {
                     HydrateOutcome::Installed(path) => break (path, true),
@@ -6092,20 +6126,29 @@ mod imp {
         /// Lazily resolves the §2.4 backend profile: the persisted value if
         /// present, else a one-shot digest probe (persisted by the probe).
         async fn ensure_backend(&self) -> Result<BackendProfile, SyncError> {
-            if let Some(b) = *self
-                .backend
-                .lock()
-                .map_err(|_| se("backend lock poisoned"))?
+            let force_reprobe = self.force_reprobe_backend.load(Ordering::SeqCst);
+            if !force_reprobe
+                && let Some(b) = *self
+                    .backend
+                    .lock()
+                    .map_err(|_| se("backend lock poisoned"))?
             {
                 return Ok(b);
             }
             let s3 = self.s3_client();
-            let profile = match stored_backend_profile(&self.db).map_err(se)? {
-                Some(b) => b,
-                None => probe_backend(&self.db, s3.as_ref(), &self.bucket)
+            let profile = if force_reprobe {
+                probe_backend(&self.db, s3.as_ref(), &self.bucket)
                     .await
-                    .map_err(se)?,
+                    .map_err(se)?
+            } else {
+                match stored_backend_profile(&self.db).map_err(se)? {
+                    Some(b) => b,
+                    None => probe_backend(&self.db, s3.as_ref(), &self.bucket)
+                        .await
+                        .map_err(se)?,
+                }
             };
+            self.force_reprobe_backend.store(false, Ordering::SeqCst);
             *self
                 .backend
                 .lock()
@@ -6751,18 +6794,17 @@ mod imp {
             .expect("initial configure");
 
             // Hold a live `Arc<Configured>` clone to simulate an in-flight
-            // foreground sync cycle holding `state.redb`.
+            // foreground sync cycle holding `state.redb`. Policy-only updates
+            // (`preview_budget_gb`, `preview_prefetch_months`, `cache_size_gb`)
+            // apply in place on the same `Arc<Configured>` without reopening
+            // `state.redb` or swapping the `S3Client`.
             let in_flight = mgr.configured().expect("configured handle");
             assert_eq!(in_flight.current_settings().preview_budget_gb, 2);
             assert_eq!(in_flight.current_settings().preview_prefetch_months, 12);
 
-            let creds2 = crate::sync::Credentials {
-                access_key: "AKIATWO".to_string(),
-                secret_key: "secret-two".to_string(),
-            };
-            let settings2 = crate::app::settings::SyncSettings {
+            let policy_update = crate::app::settings::SyncSettings {
                 enabled: true,
-                endpoint: "http://127.0.0.1:2".to_string(),
+                endpoint: "http://127.0.0.1:1".to_string(),
                 bucket: "reconfig-bucket".to_string(),
                 region: "garage".to_string(),
                 cache_size_gb: 4,
@@ -6771,30 +6813,63 @@ mod imp {
                 ..Default::default()
             };
             mgr.configure(
-                settings2,
-                creds2,
+                policy_update,
+                crate::sync::Credentials {
+                    access_key: "AKIAONE".to_string(),
+                    secret_key: "secret-one".to_string(),
+                },
                 root.path().to_path_buf(),
                 state.path().to_path_buf(),
             )
-            .expect("in-place reconfigure while cycle handle is held must succeed");
+            .expect("policy-only reconfigure while cycle handle is held must succeed");
 
-            let after = mgr.configured().expect("configured handle after update");
+            let after_policy = mgr.configured().expect("configured handle after update");
             assert!(
-                std::sync::Arc::ptr_eq(&in_flight, &after),
-                "same target must update live Configured in place without reopening state.redb"
+                std::sync::Arc::ptr_eq(&in_flight, &after_policy),
+                "unchanged remote binding must update policy settings in place"
             );
             assert_eq!(in_flight.current_settings().preview_budget_gb, 1);
             assert_eq!(in_flight.current_settings().preview_prefetch_months, 0);
             assert_eq!(in_flight.current_settings().cache_size_gb, 4);
             assert_eq!(
                 in_flight.s3_client().config().endpoint,
-                "http://127.0.0.1:2"
+                "http://127.0.0.1:1",
+                "S3Client on an in-flight cycle handle is immutable"
             );
-            assert_eq!(in_flight.s3_client().config().access_key_id, "AKIATWO");
             drop(in_flight);
-            drop(after);
+            drop(after_policy);
 
-            // Switching to a different bucket releases the old `Configured`
+            // Changing the endpoint (even with the same bucket name!) releases
+            // the old engine first, opens a fresh `Configured` with its own
+            // immutable `S3Client`, and marks the backend profile for reprobe.
+            let endpoint_rebind = crate::app::settings::SyncSettings {
+                enabled: true,
+                endpoint: "http://127.0.0.1:2".to_string(),
+                bucket: "reconfig-bucket".to_string(),
+                region: "garage".to_string(),
+                preview_budget_gb: 3,
+                ..Default::default()
+            };
+            mgr.configure(
+                endpoint_rebind,
+                crate::sync::Credentials {
+                    access_key: "AKIATWO".to_string(),
+                    secret_key: "secret-two".to_string(),
+                },
+                root.path().to_path_buf(),
+                state.path().to_path_buf(),
+            )
+            .expect("endpoint rebind after cycle finishes must reopen cleanly");
+            let rebound = mgr.configured().expect("rebound handle");
+            assert_eq!(rebound.s3_client().config().endpoint, "http://127.0.0.1:2");
+            assert_eq!(rebound.s3_client().config().access_key_id, "AKIATWO");
+            assert!(
+                rebound.force_reprobe_backend.load(Ordering::SeqCst),
+                "endpoint change on same state.redb must force a fresh backend probe"
+            );
+            drop(rebound);
+
+            // Switching to a different bucket likewise releases the old handle
             // first and opens cleanly on the same `state.redb`.
             let settings3 = crate::app::settings::SyncSettings {
                 enabled: true,

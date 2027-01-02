@@ -450,13 +450,18 @@ fn process_and_get_dynamic_image_inner(
         }
     }
 
-    if let Some(output) = display_output
-        && !crate::sync::hooks::can_publish_editor_render(
-            state,
-            output.expected_generation,
-            output.expected_session_id,
-        )
-    {
+    let generation_stale = || {
+        display_output
+            .and_then(|output| output.expected_generation)
+            .is_some_and(|g| {
+                state
+                    .load_image_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != g
+            })
+    };
+
+    if generation_stale() {
         return Err("Superseded or worker failed".to_string());
     }
 
@@ -489,20 +494,24 @@ fn process_and_get_dynamic_image_inner(
 
     if display_output.is_some_and(|output| output.to_viewer)
         && let Some(display_textures) = &display_textures
-        && let Some(display) = context
+    {
+        let mut viewer_display = context
             .viewer_display
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-    {
-        display.show_frame(
-            device,
-            queue,
-            cut.as_ref()
-                .map_or(&display_textures.working_texture, |cut| &cut.texture),
-            [width, height],
-            context.limits.max_texture_dimension_2d,
-        );
+            .unwrap_or_else(|e| e.into_inner());
+        if generation_stale() {
+            return Err("Superseded or worker failed".to_string());
+        }
+        if let Some(display) = viewer_display.as_mut() {
+            display.show_frame(
+                device,
+                queue,
+                cut.as_ref()
+                    .map_or(&display_textures.working_texture, |cut| &cut.texture),
+                [width, height],
+                context.limits.max_texture_dimension_2d,
+            );
+        }
     }
     if let (Some(output), Some(textures)) = (texture_output, &display_textures) {
         let format = output_precision.texture_format();

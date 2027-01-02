@@ -88,6 +88,7 @@ fn process_preview_job(
             &adjustments_json,
             content,
             is_interactive,
+            Some(image_generation),
         );
     }
 
@@ -169,6 +170,7 @@ fn process_preview_job(
             &loaded_image.path,
             full_size,
             preview.scale,
+            Some(image_generation),
         );
     }
 
@@ -313,8 +315,7 @@ fn process_preview_job(
                 content: crate::render::gpu::display::display_content_key(&loaded_image.path),
                 precision: display::frame_precision(render.output_space, render.headroom),
                 cutout: cutout.as_ref(),
-                expected_generation,
-                expected_session_id,
+                expected_generation: Some(image_generation),
             }),
             analytics_config,
         );
@@ -326,6 +327,7 @@ fn process_preview_job(
                 content,
                 frame_resolution,
                 jpeg_bytes,
+                Some(image_generation),
             );
         }
         target == PreviewTarget::Viewer
@@ -557,7 +559,7 @@ fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
 }
 
 fn run_viewer_job(app_handle: &tauri::AppHandle) {
-    let Some((adjustments, target_resolution)) =
+    let Some((adjustments, target_resolution, expected_path, load_generation)) =
         crate::platform::viewer_window::pending_viewer_render(app_handle)
     else {
         return;
@@ -575,13 +577,15 @@ fn run_viewer_job(app_handle: &tauri::AppHandle) {
             false,
             None,
             PreviewTarget::Viewer,
-            None,
-            None,
+            Some(load_generation),
+            Some(expected_path.as_str()),
             None,
         )
     });
     crate::sync::hooks::after_preview_job(&app_handle.state::<AppState>());
-    if let Err(e) = result {
+    if let Err(e) = result
+        && e != "Superseded or worker failed"
+    {
         log::error!("Viewer preview error: {}", e);
     }
 }
