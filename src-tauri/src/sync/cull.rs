@@ -440,6 +440,7 @@ fn bounded_tiff_embedded_preview(
     let mut candidates: Vec<(u64, u64)> = Vec::new();
     let mut queue: Vec<u64> = vec![root_ifd];
     let mut seen = HashMap::new();
+    let mut saw_limit_exceeded = false;
 
     while let Some(ifd) = queue.pop() {
         if ifd == 0 || seen.insert(ifd, ()).is_some() {
@@ -539,7 +540,13 @@ fn bounded_tiff_embedded_preview(
                 || h > u64::from(max_edge)
                 || raw_bytes > max_alloc
             {
-                return EmbeddedPreviewOutcome::LimitExceeded;
+                saw_limit_exceeded = true;
+                if let Some(next) = rd32(ifd as usize + 2 + (n as usize) * 12)
+                    && next != 0
+                {
+                    queue.push(next);
+                }
+                continue;
             }
         }
 
@@ -574,13 +581,17 @@ fn bounded_tiff_embedded_preview(
                 break;
             }
             EmbeddedPreviewOutcome::LimitExceeded => {
-                return EmbeddedPreviewOutcome::LimitExceeded;
+                saw_limit_exceeded = true;
             }
             EmbeddedPreviewOutcome::NotFound => continue,
         }
     }
     let Some(img) = img_opt else {
-        return EmbeddedPreviewOutcome::NotFound;
+        return if saw_limit_exceeded {
+            EmbeddedPreviewOutcome::LimitExceeded
+        } else {
+            EmbeddedPreviewOutcome::NotFound
+        };
     };
 
     let orientation = crate::metadata::exif_processing::read_exif(buf)
@@ -828,6 +839,54 @@ mod tests {
         assert_eq!(
             extract_raw_embedded_preview_bounded(&wrapped, 32, 1 << 20).unwrap_err(),
             "embedded preview exceeds supported dimensions"
+        );
+
+        // A multi-IFD TIFF holding both an oversized JPEG preview and a smaller
+        // bounded JPEG thumbnail must skip the oversized candidate and decode
+        // the smaller bounded one.
+        let small_img =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 12, image::Rgb([90, 80, 70])));
+        let mut small_jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut small_jpeg, 80)
+            .encode_image(&small_img)
+            .unwrap();
+        let mut multi_tiff = Vec::new();
+        multi_tiff.extend_from_slice(b"II\x2a\x00");
+        multi_tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+        // IFD0: 2 entries (`JPEGInterchangeFormat` 513, `JPEGInterchangeFormatLength` 514) + next IFD1 at 38
+        let ifd1_off = 8u32 + 2 + 2 * 12 + 4; // 38
+        let big_off = ifd1_off + 2 + 2 * 12 + 4; // 68
+        let small_off = big_off + jpeg.len() as u32;
+        multi_tiff.extend_from_slice(&2u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&513u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&4u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&1u32.to_le_bytes());
+        multi_tiff.extend_from_slice(&big_off.to_le_bytes());
+        multi_tiff.extend_from_slice(&514u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&4u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&(1u32).to_le_bytes());
+        multi_tiff.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        multi_tiff.extend_from_slice(&ifd1_off.to_le_bytes());
+        // IFD1: smaller bounded JPEG
+        multi_tiff.extend_from_slice(&2u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&513u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&4u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&1u32.to_le_bytes());
+        multi_tiff.extend_from_slice(&small_off.to_le_bytes());
+        multi_tiff.extend_from_slice(&514u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&4u16.to_le_bytes());
+        multi_tiff.extend_from_slice(&1u32.to_le_bytes());
+        multi_tiff.extend_from_slice(&(small_jpeg.len() as u32).to_le_bytes());
+        multi_tiff.extend_from_slice(&0u32.to_le_bytes());
+        multi_tiff.extend_from_slice(&jpeg);
+        multi_tiff.extend_from_slice(&small_jpeg);
+        let decoded_fallback = extract_raw_embedded_preview_bounded(&multi_tiff, 32, 1 << 20)
+            .expect(
+                "smaller bounded JPEG candidate must decode when larger candidate exceeds limit",
+            );
+        assert_eq!(
+            (decoded_fallback.width(), decoded_fallback.height()),
+            (16, 12)
         );
 
         #[cfg(feature = "sync")]

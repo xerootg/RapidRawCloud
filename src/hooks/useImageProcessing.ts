@@ -149,6 +149,7 @@ export function useImageProcessing(
           requestAnalytics: false,
           computeWaveform: false,
           activeWaveformChannel: null,
+          expectedPath: targetPath,
         });
         markSent();
 
@@ -201,6 +202,7 @@ export function useImageProcessing(
           requestAnalytics: true,
           computeWaveform: !!isWaveformVisible,
           activeWaveformChannel: activeWaveformChannelRef.current || null,
+          expectedPath: currentPath,
         });
         if (!dragging) renderOriginal(targetRes);
         const buffer = await request;

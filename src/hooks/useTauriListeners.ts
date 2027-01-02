@@ -632,6 +632,31 @@ export function useTauriListeners({
             : { path: payload?.path ?? null, message: String(payload?.message ?? payload) };
         useSyncStore.getState().setError(error);
       }),
+      listen<{ aliasPaths?: string[]; imagePaths?: string[] }>('sync-medium-thumbnails-evicted', (event) => {
+        if (!isEffectActive) return;
+        const aliasPaths = event.payload?.aliasPaths ?? [];
+        const imagePaths = event.payload?.imagePaths ?? [];
+        if (aliasPaths.length === 0 && imagePaths.length === 0) return;
+        const evictedUrls = new Set(aliasPaths.map((p) => convertFileSrc(p.replace(/\\/g, '/'))));
+        const evictedImages = new Set(imagePaths);
+        for (const [imgPath, url] of Object.entries(mediumThumbnailBuffer.current)) {
+          if (evictedImages.has(imgPath) || evictedUrls.has(url)) {
+            delete mediumThumbnailBuffer.current[imgPath];
+          }
+        }
+        useProcessStore.getState().setProcess((state) => {
+          let changed = false;
+          const next: Record<string, string> = {};
+          for (const [imgPath, url] of Object.entries(state.mediumThumbnails)) {
+            if (evictedImages.has(imgPath) || evictedUrls.has(url)) {
+              changed = true;
+            } else {
+              next[imgPath] = url;
+            }
+          }
+          return changed ? { mediumThumbnails: next } : {};
+        });
+      }),
     ];
 
     invoke<AiJobsStatus>(Invokes.GetAiJobsStatus)

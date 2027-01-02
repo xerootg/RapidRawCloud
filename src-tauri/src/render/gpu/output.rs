@@ -450,6 +450,18 @@ fn process_and_get_dynamic_image_inner(
         }
     }
 
+    if display_output
+        .and_then(|output| output.expected_generation)
+        .is_some_and(|g| {
+            state
+                .load_image_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != g
+        })
+    {
+        return Err("Superseded or worker failed".to_string());
+    }
+
     let image_size = [width as f32, height as f32];
     let texture_size = [processor_state.width as f32, processor_state.height as f32];
     if let (Some(layer), Some(display), Some(display_textures)) =

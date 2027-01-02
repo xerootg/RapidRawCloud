@@ -36,17 +36,25 @@ fn process_preview_job(
     compute_waveform: bool,
     active_waveform_channel: Option<&str>,
     target: PreviewTarget,
+    expected_generation: Option<usize>,
+    expected_path: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let fn_start = std::time::Instant::now();
     let context = get_or_init_gpu_context(&state, app_handle)?;
 
-    let image_generation = state.load_image_generation.load(Ordering::SeqCst);
     let loaded_image_guard = state.original_image.lock().unwrap();
+    let image_generation = state.load_image_generation.load(Ordering::SeqCst);
+    if expected_generation.is_some_and(|g| g != image_generation) {
+        return Err("Superseded or worker failed".to_string());
+    }
     let loaded_image = loaded_image_guard
         .as_ref()
         .ok_or("No original image loaded")?
         .clone();
     drop(loaded_image_guard);
+    if expected_path.is_some_and(|p| p != loaded_image.path) {
+        return Err("Superseded or worker failed".to_string());
+    }
 
     let settings = load_settings(app_handle.clone()).unwrap_or_default();
     let is_raw = loaded_image.is_raw;
@@ -290,6 +298,10 @@ fn process_preview_job(
     let cutout = (use_wgpu_renderer && layer == DisplayLayer::Edited)
         .then(|| editor_render.cutout(&context, &adjustments_clone))
         .flatten();
+    if expected_generation.is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+    {
+        return Err("Superseded or worker failed".to_string());
+    }
     let final_processed_image_result =
         crate::render::gpu::output::process_and_get_dynamic_image_with_analytics(
             &context,
@@ -304,6 +316,7 @@ fn process_preview_job(
                 content: crate::render::gpu::display::display_content_key(&loaded_image.path),
                 precision: display::frame_precision(render.output_space, render.headroom),
                 cutout: cutout.as_ref(),
+                expected_generation,
             }),
             analytics_config,
         );
@@ -321,6 +334,11 @@ fn process_preview_job(
     };
 
     if let Ok(final_processed_image) = final_processed_image_result {
+        if expected_generation
+            .is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+        {
+            return Err("Superseded or worker failed".to_string());
+        }
         if use_wgpu_renderer {
             if deliver_to_viewer(None) {
                 return Ok(Vec::new());
@@ -472,6 +490,9 @@ fn catch_render_panic(render: impl FnOnce() -> Result<Vec<u8>, String>) -> Resul
 fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
     let state = app_handle.state::<AppState>();
     let responder = job.responder;
+    if state.load_image_generation.load(Ordering::SeqCst) != job.load_generation {
+        return;
+    }
     let rendered_source = (job.layer == DisplayLayer::Edited
         && state.image_preloader.is_awaiting_frame())
     .then(|| {
@@ -497,13 +518,18 @@ fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
             job.compute_waveform,
             job.active_waveform_channel.as_deref(),
             PreviewTarget::Editor,
+            Some(job.load_generation),
+            job.expected_path.as_deref(),
         )
     });
     crate::sync::hooks::after_preview_job(&app_handle.state::<AppState>());
     match result {
         Ok(bytes) => {
-            let _ = responder.send(bytes);
             let state = app_handle.state::<AppState>();
+            if state.load_image_generation.load(Ordering::SeqCst) != job.load_generation {
+                return;
+            }
+            let _ = responder.send(bytes);
             if let Some((generation, path)) = rendered_source
                 && state.load_image_generation.load(Ordering::SeqCst) == generation
             {
@@ -514,7 +540,9 @@ fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
             }
         }
         Err(e) => {
-            log::error!("Preview worker error: {}", e);
+            if e != "Superseded or worker failed" {
+                log::error!("Preview worker error: {}", e);
+            }
         }
     }
 }
@@ -538,6 +566,8 @@ fn run_viewer_job(app_handle: &tauri::AppHandle) {
             false,
             None,
             PreviewTarget::Viewer,
+            None,
+            None,
         )
     });
     crate::sync::hooks::after_preview_job(&app_handle.state::<AppState>());

@@ -3187,9 +3187,32 @@ async fn worker_reconciliation_regenerates_legacy_preview_without_as_shot_record
     rrcloud_core::transfer::record_seeded_medium_alias(thumbs_dir.path(), &cid, &alias_med);
     assert!(alias_med.is_file());
 
-    // Simulate background eviction of `durable_med` putting store below budget,
-    // then verify `enforce_preview_store_budget` still prunes `alias_med`.
+    // Single-owner verification: if a file is replaced at the same timestamp so
+    // its new content ID (`cid_b`) reuses the same `alias_med` cache path,
+    // evicting the old `cid` must NOT delete `cid_b`'s live replacement.
+    let (_, cid_b) = cid_of(&proxy_bytes_with_dims(28, 20));
+    let durable_med_b = thumbs_dir
+        .path()
+        .join(format!("{}_medium.jpg", cid_b.as_str()));
+    std::fs::write(&durable_med_b, vec![9u8; 2048]).unwrap();
+    rrcloud_core::transfer::record_seeded_medium_alias(thumbs_dir.path(), &cid_b, &alias_med);
     std::fs::remove_file(&durable_med).unwrap();
+    rrcloud_core::transfer::enforce_preview_store_budget(
+        &db_a,
+        previews_dir.path(),
+        thumbs_dir.path(),
+        64 << 20,
+        &std::collections::HashSet::new(),
+    )
+    .unwrap();
+    assert!(
+        alias_med.is_file(),
+        "evicting the old content ID must not delete an alias now owned by cid_b"
+    );
+
+    // Once the current owner `durable_med_b` is evicted, below-budget
+    // reconciliation unlinks `alias_med` and logs the eviction notification.
+    std::fs::remove_file(&durable_med_b).unwrap();
     rrcloud_core::transfer::enforce_preview_store_budget(
         &db_a,
         previews_dir.path(),
@@ -3201,5 +3224,10 @@ async fn worker_reconciliation_regenerates_legacy_preview_without_as_shot_record
     assert!(
         !alias_med.exists(),
         "below-budget reconciliation must unlink orphaned webview medium aliases"
+    );
+    let drained = rrcloud_core::transfer::drain_evicted_medium_aliases(thumbs_dir.path());
+    assert!(
+        drained.iter().any(|e| e.alias_path == alias_med),
+        "eviction notification log must record the unlinked alias"
     );
 }

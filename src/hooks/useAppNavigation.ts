@@ -8,7 +8,6 @@ import { canvasToolState, useEditorStore } from '../store/useEditorStore';
 import { useUIStore } from '../store/useUIStore';
 import { useProcessStore } from '../store/useProcessStore';
 import { useSettingsStore } from '../store/useSettingsStore';
-import { useSyncStore } from '../store/useSyncStore';
 import { confirmProjectLeave, enterLibrary, routeLibraryOpen } from '../store/videoIntegration';
 import { Invokes } from '../types/invokes';
 import { LibraryViewMode } from '../types/settings';
@@ -18,6 +17,7 @@ import {
   closeEditorSession,
   flushEditorPath,
   isEditorSessionOpen,
+  isLowMemoryModeActive,
   leaveEditorSession,
   livePreviewUrls,
   loadImage,
@@ -55,14 +55,7 @@ let imageSelectGeneration = 0;
 
 const EXIF_CHUNK_SIZE = 250;
 
-const lowMemoryActive = () => {
-  const { available, status } = useSyncStore.getState();
-  if (available === false || !status) return false;
-  const mode = useSettingsStore.getState().appSettings?.sync?.lowMemoryMode;
-  if (mode === true) return true;
-  if (mode === false) return false;
-  return (status.lowMemoryAutoDetected ?? status.lowMemoryActive) === true;
-};
+const lowMemoryActive = () => isLowMemoryModeActive();
 
 const loadExifForImages = async (
   files: ImageFile[],
@@ -197,6 +190,9 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         previewOverride: null,
       });
     } else {
+      if (projectPath) {
+        previewUrls.forEach(releasePreviewUrl);
+      }
       useEditorStore.getState().setEditor({
         zoom: 1,
         showOriginal: false,
@@ -386,6 +382,11 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
             if (String(err).toLowerCase().includes('cancelled')) return;
             console.error('Background load_image failed on cache hit:', err);
             globalImageCache.delete(path);
+            if (lowMemoryActive()) {
+              backToLibrary();
+              reportImageLoadFailure(err);
+              return;
+            }
             const urls = livePreviewUrls();
             closeEditorSession();
             selectedImagePathRef.current = null;

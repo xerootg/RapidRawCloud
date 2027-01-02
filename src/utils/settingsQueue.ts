@@ -3,57 +3,42 @@ import { AppSettings } from '../types/settings';
 export type SettingsUpdater =
   AppSettings | Partial<AppSettings> | ((latest: AppSettings) => AppSettings | Partial<AppSettings>);
 
+const BASE_SNAPSHOT = Symbol('rrcloud.settingsBase');
+
+type StampedSettings = AppSettings & {
+  [BASE_SNAPSHOT]?: AppSettings;
+};
+
 let settingsTaskChain: Promise<void> = Promise.resolve();
-const MAX_SNAPSHOT_HISTORY = 64;
-const snapshotHistory: AppSettings[] = [];
 const syncVersions = new WeakMap<object, number>();
 let nextSyncVersion = 0;
 
 /**
- * Records an `AppSettings` snapshot published to Zustand so callers that still
- * pass `{ ...capturedSettings, changedKey }` after an await diff against the
- * snapshot they captured rather than overwriting fields updated in between.
+ * Stamps an `AppSettings` object published to Zustand with an enumerable Symbol
+ * pointing to itself (`[BASE_SNAPSHOT] = stamped`). Object spread
+ * (`{ ...appSettings, changedField }`) copies own enumerable Symbols onto the
+ * derived object while `Object.keys` and `JSON.stringify` ignore Symbols, so
+ * every full-snapshot caller automatically supplies its exact base snapshot
+ * without guessing from historical values.
  */
-export const recordSettingsSnapshot = (settings: AppSettings | null): void => {
-  if (!settings) return;
+export const stampSettingsSnapshot = (settings: AppSettings | null): AppSettings | null => {
+  if (!settings) return null;
   if (settings.sync && typeof settings.sync === 'object' && !syncVersions.has(settings.sync)) {
     nextSyncVersion += 1;
     syncVersions.set(settings.sync, nextSyncVersion);
   }
-  const existingIdx = snapshotHistory.indexOf(settings);
-  if (existingIdx !== -1) {
-    snapshotHistory.splice(existingIdx, 1);
+  const existing = (settings as StampedSettings)[BASE_SNAPSHOT];
+  if (existing === settings) {
+    return settings;
   }
-  snapshotHistory.push(settings);
-  if (snapshotHistory.length > MAX_SNAPSHOT_HISTORY) {
-    snapshotHistory.shift();
-  }
-};
-
-const countDiffs = (a: AppSettings, b: AppSettings): number => {
-  let diffs = 0;
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)]) as Set<keyof AppSettings>;
-  for (const key of keys) {
-    if (!Object.is(a[key], b[key])) {
-      diffs += 1;
-    }
-  }
-  return diffs;
-};
-
-const resolveBaseSnapshot = (current: AppSettings | null, next: AppSettings): AppSettings | null => {
-  let best = current;
-  let bestDiffs = current ? countDiffs(current, next) : Number.POSITIVE_INFINITY;
-  for (let i = snapshotHistory.length - 1; i >= 0; i -= 1) {
-    const candidate = snapshotHistory[i];
-    const diffs = countDiffs(candidate, next);
-    if (diffs < bestDiffs) {
-      best = candidate;
-      bestDiffs = diffs;
-      if (bestDiffs <= 1) break;
-    }
-  }
-  return best;
+  const stamped = { ...settings } as StampedSettings;
+  Object.defineProperty(stamped, BASE_SNAPSHOT, {
+    value: stamped,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  return stamped;
 };
 
 const isFullAppSettings = (value: AppSettings | Partial<AppSettings>): value is AppSettings =>
@@ -77,13 +62,16 @@ export const enqueueSettingsTask = <T>(task: () => Promise<T>): Promise<T> => {
 export const stripSearchCriteria = (settings: AppSettings): Omit<AppSettings, 'searchCriteria'> => {
   const { searchCriteria: _searchCriteria, ...settingsToSave } = settings as AppSettings & {
     searchCriteria?: unknown;
+    [BASE_SNAPSHOT]?: unknown;
   };
+  delete (settingsToSave as StampedSettings)[BASE_SNAPSHOT];
   return settingsToSave;
 };
 
 export const computeSettingsPatch = (
   current: AppSettings | null,
   update: SettingsUpdater,
+  explicitBase?: AppSettings | null,
 ): ((latest: AppSettings | null) => AppSettings | null) => {
   if (typeof update === 'function') {
     return (latest) => {
@@ -102,7 +90,8 @@ export const computeSettingsPatch = (
     };
   }
 
-  const base = resolveBaseSnapshot(current, update);
+  const stampedBase = (update as StampedSettings)[BASE_SNAPSHOT];
+  const base = explicitBase ?? (stampedBase && stampedBase !== update ? stampedBase : null) ?? current;
   if (!base) {
     return () => update;
   }
@@ -121,8 +110,6 @@ export const computeSettingsPatch = (
       return update;
     }
     const merged: AppSettings = { ...latest, ...changed };
-    // Never regress `sync` to an older published `SyncSettings` object if a
-    // stale full snapshot slipped past base detection.
     if (
       'sync' in changed &&
       latest.sync &&

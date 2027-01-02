@@ -2,7 +2,17 @@ import { useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
 import { adjustmentsFromMetadata, fetchImageDefaults } from '../utils/developDefaults';
-import { clearSessionCaches, editorSessionFor, isEditorSessionOpen, loadImage } from '../utils/backendPayload';
+import {
+  clearSessionCaches,
+  closeEditorSession,
+  editorSessionFor,
+  isEditorSessionOpen,
+  isLowMemoryModeActive,
+  leaveEditorToLibrary,
+  livePreviewUrls,
+  loadImage,
+} from '../utils/backendPayload';
+import { releasePreviewUrl } from '../utils/ImageLRUCache';
 import { toast } from 'react-toastify';
 import { useEditorStore } from '../store/useEditorStore';
 import { useLibraryStore } from '../store/useLibraryStore';
@@ -106,10 +116,25 @@ export function useImageLoader(cachedEditStateRef: React.RefObject<any>) {
           notifyEmbeddedPreview(loadImageResult);
         } catch (err) {
           if (isStillCurrent()) {
+            if (String(err).toLowerCase().includes('cancelled')) return;
             console.error('Failed to load image:', err);
             setLibrary({ isViewLoading: false });
+            if (isLowMemoryModeActive()) {
+              leaveEditorToLibrary();
+              reportImageLoadFailure(err);
+              return;
+            }
+            const urls = livePreviewUrls();
+            closeEditorSession();
             reportImageLoadFailure(err);
-            setEditor({ selectedImage: null });
+            setEditor({
+              selectedImage: null,
+              finalPreviewUrl: null,
+              uncroppedAdjustedPreviewUrl: null,
+              originalPreview: null,
+              interactivePatch: null,
+            });
+            urls.forEach(releasePreviewUrl);
           }
         } finally {
           if (isEffectActive && useEditorStore.getState().selectedImage?.path === targetPath) {

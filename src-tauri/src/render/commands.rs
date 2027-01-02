@@ -252,6 +252,7 @@ pub async fn apply_adjustments(
     request_analytics: bool,
     compute_waveform: bool,
     active_waveform_channel: Option<String>,
+    expected_path: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Response, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -259,6 +260,9 @@ pub async fn apply_adjustments(
     {
         let tx_guard = state.preview_worker_tx.lock().unwrap();
         if let Some(worker_tx) = tx_guard.as_ref() {
+            let load_generation = state
+                .load_image_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
             let job = PreviewJob {
                 adjustments: js_adjustments,
                 layer: if original {
@@ -272,6 +276,8 @@ pub async fn apply_adjustments(
                 request_analytics,
                 compute_waveform,
                 active_waveform_channel,
+                load_generation,
+                expected_path,
                 responder: tx,
             };
             worker_tx

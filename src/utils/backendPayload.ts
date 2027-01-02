@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEditorStore } from '../store/useEditorStore';
+import { useSettingsStore } from '../store/useSettingsStore';
+import { useSyncStore } from '../store/useSyncStore';
 import { Invokes } from '../types/invokes';
 import { Adjustments } from './adjustments';
 import { releasePreviewUrl } from './ImageLRUCache';
@@ -190,6 +192,15 @@ export const registerEditorLeave = (leave: () => void) => {
   return () => {
     if (editorLeave === leave) editorLeave = null;
   };
+};
+
+export const isLowMemoryModeActive = (): boolean => {
+  const { available, status } = useSyncStore.getState();
+  if (available === false || !status) return false;
+  const mode = useSettingsStore.getState().appSettings?.sync?.lowMemoryMode;
+  if (mode === true) return true;
+  if (mode === false) return false;
+  return (status.lowMemoryAutoDetected ?? status.lowMemoryActive) === true;
 };
 
 export const leaveEditorToLibrary = () => {

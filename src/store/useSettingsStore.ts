@@ -8,8 +8,8 @@ import { DEFAULT_THEME_ID } from '../utils/themes';
 import {
   computeSettingsPatch,
   enqueueSettingsTask,
-  recordSettingsSnapshot,
   SettingsUpdater,
+  stampSettingsSnapshot,
 } from '../utils/settingsQueue';
 
 interface SettingsState {
@@ -41,8 +41,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   setAppSettings: (settings) => {
-    recordSettingsSnapshot(settings);
-    set({ appSettings: settings });
+    set({ appSettings: stampSettingsSnapshot(settings) });
   },
 
   setTheme: (theme) => set({ theme }),
@@ -56,22 +55,20 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
 
     const applyPatch = computeSettingsPatch(get().appSettings, update);
-    const optimistic = applyPatch(get().appSettings);
+    const optimistic = stampSettingsSnapshot(applyPatch(get().appSettings));
     if (optimistic) {
       if (optimistic.theme && optimistic.theme !== get().theme) {
         set({ theme: optimistic.theme });
       }
-      recordSettingsSnapshot(optimistic);
       set({ appSettings: optimistic });
     }
 
     await enqueueSettingsTask(async () => {
-      const merged = applyPatch(get().appSettings);
+      const merged = stampSettingsSnapshot(applyPatch(get().appSettings));
       if (!merged) return;
       if (merged.theme && merged.theme !== get().theme) {
         set({ theme: merged.theme });
       }
-      recordSettingsSnapshot(merged);
       set({ appSettings: merged });
       const { searchCriteria: _searchCriteria, ...settingsToSave } = merged as any;
       try {

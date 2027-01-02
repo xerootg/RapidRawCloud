@@ -260,6 +260,8 @@ pub struct PreviewJob {
     pub request_analytics: bool,
     pub compute_waveform: bool,
     pub active_waveform_channel: Option<String>,
+    pub load_generation: usize,
+    pub expected_path: Option<String>,
     pub responder: tokio::sync::oneshot::Sender<Vec<u8>>,
 }
 

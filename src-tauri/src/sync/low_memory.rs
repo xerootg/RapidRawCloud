@@ -1027,37 +1027,66 @@ fn sweep_when_stragglers_finish(app: &tauri::AppHandle, closed: Option<Weak<Dyna
     }
 }
 
-/// Records a leave for `session_id` on `gate` and returns whether editor
-/// buffers must be torn down. With Low-RAM mode off (`active == false`) the
-/// leave is **not** recorded: normal-mode Back keeps the selected photo and
-/// its caches, and a same-photo reopen reuses the retained session without a
-/// new `load_image`, so closing that session here would make a still-pending
-/// load fail `can_publish` and leave the reopened editor blank. The gate is
-/// checked on the backend so this holds whatever the frontend sends.
-fn leave_requires_teardown(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveAction {
+    Ignore,
+    CancelInFlightOnly,
+    TearDownBuffers,
+}
+
+/// Records an explicit session leave on `gate` and classifies what the backend
+/// must do. Under Low-RAM mode (`active == true`) a valid leave both closes the
+/// session and purges resident editor/decode/render buffers. With Low-RAM mode
+/// off (`active == false`), untokened leaves are ignored (normal-mode photo
+/// Back retains its photo and keeps its session open, sending no leave token),
+/// while explicit session closes (`session_id.is_some()`, such as closing a
+/// video project) record the close on `gate` and cancel in-flight loads/video
+/// frames without purging caches.
+fn classify_leave(
     gate: &mut EditorSessionGate,
     active: bool,
     session_id: Option<u64>,
-) -> bool {
-    active && gate.note_leave(session_id)
+) -> LeaveAction {
+    if active {
+        if gate.note_leave(session_id) {
+            LeaveAction::TearDownBuffers
+        } else {
+            LeaveAction::Ignore
+        }
+    } else if session_id.is_some() && gate.note_leave(session_id) {
+        LeaveAction::CancelInFlightOnly
+    } else {
+        LeaveAction::Ignore
+    }
 }
 
 /// Drops resident editor CPU float images, GPU float textures, compute
 /// ping-pong processor buffers, stage caches, and WgpuDisplay texture views
-/// when returning from the Editor to the Library under Low-RAM mode, guarded by
-/// `editor_session_id` so a delayed leave cannot wipe a newer editor open.
+/// when returning from the Editor to the Library under Low-RAM mode, and
+/// cancels in-flight session loads / video seeks on explicit session closes in
+/// both modes, guarded by `editor_session_id` so a delayed leave cannot wipe a
+/// newer editor open.
 pub fn release_editor_memory(app: &tauri::AppHandle, editor_session_id: Option<u64>) {
     let mut gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !leave_requires_teardown(&mut gate, is_active(), editor_session_id) {
-        return;
+    match classify_leave(&mut gate, is_active(), editor_session_id) {
+        LeaveAction::Ignore => {}
+        LeaveAction::CancelInFlightOnly => {
+            if let Some(state) = app.try_state::<AppState>() {
+                state.load_image_generation.fetch_add(1, Ordering::SeqCst);
+                state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
+                state.image_preloader.cancel_preloads(true);
+            }
+        }
+        LeaveAction::TearDownBuffers => {
+            let closed = app
+                .try_state::<AppState>()
+                .and_then(|state| clear_editor_buffers_locked(&state));
+            drop(gate);
+            sweep_when_stragglers_finish(app, closed);
+        }
     }
-    let closed = app
-        .try_state::<AppState>()
-        .and_then(|state| clear_editor_buffers_locked(&state));
-    drop(gate);
-    sweep_when_stragglers_finish(app, closed);
 }
 
 #[cfg(test)]
@@ -1245,7 +1274,7 @@ mod tests {
         let epoch = AtomicUsize::new(0);
         let photo_gen = AtomicUsize::new(10);
         let teardown = |gate: &mut EditorSessionGate, sid: u64| {
-            if leave_requires_teardown(gate, true, Some(sid)) {
+            if classify_leave(gate, true, Some(sid)) != LeaveAction::Ignore {
                 epoch.fetch_add(1, Ordering::SeqCst);
                 photo_gen.fetch_add(1, Ordering::SeqCst);
             }
@@ -1294,21 +1323,33 @@ mod tests {
     }
 
     #[test]
-    fn leave_is_not_recorded_when_low_ram_mode_is_off() {
+    fn explicit_leave_cancels_session_in_both_modes_and_purges_only_in_low_ram() {
         let mut gate = EditorSessionGate::default();
         assert!(gate.try_enter(Some(1)));
 
-        // Normal mode: Back must neither tear down nor close the session, so a
-        // pending load for the retained session can still publish and a
-        // same-session reload is admitted.
-        assert!(!leave_requires_teardown(&mut gate, false, Some(1)));
+        // Normal mode without a session token is ignored so an untokened leave
+        // never closes a retained photo session.
+        assert_eq!(classify_leave(&mut gate, false, None), LeaveAction::Ignore);
         assert!(gate.can_publish(Some(1)));
-        assert!(gate.try_enter(Some(1)));
 
-        // Low-RAM mode: the same leave tears down and closes the session.
-        assert!(leave_requires_teardown(&mut gate, true, Some(1)));
+        // Normal mode WITH an explicit session token (e.g. closing a video
+        // project) records the session close and cancels its in-flight frames
+        // without purging caches.
+        assert_eq!(
+            classify_leave(&mut gate, false, Some(1)),
+            LeaveAction::CancelInFlightOnly
+        );
         assert!(!gate.can_publish(Some(1)));
         assert!(!gate.try_enter(Some(1)));
+
+        // Low-RAM mode: a valid leave closes the session AND tears down buffers.
+        assert!(gate.try_enter(Some(2)));
+        assert_eq!(
+            classify_leave(&mut gate, true, Some(2)),
+            LeaveAction::TearDownBuffers
+        );
+        assert!(!gate.can_publish(Some(2)));
+        assert!(!gate.try_enter(Some(2)));
     }
 
     #[test]
