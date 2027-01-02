@@ -480,6 +480,7 @@ pub fn run() {
             }
 
             let window = window_builder.build().expect("Failed to build window");
+            crate::sync::hooks::on_main_window_built(&app_handle, &settings);
 
             #[cfg(not(target_os = "android"))]
             app::settings::apply_saved_ui_scale(&window, &settings);

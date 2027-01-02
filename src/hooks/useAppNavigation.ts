@@ -171,11 +171,14 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     const { setLibrary } = useLibraryStore.getState();
     const { setUI } = useUIStore.getState();
     const lastActivePath = projectPath ?? selectedImage?.path ?? null;
-    // A selection still awaiting its cache lookup or thumbnail decode must not
-    // commit (and load editor buffers) after this leave.
-    imageSelectGeneration += 1;
-    const leavingSessionId = closeEditorSession();
     const lowMemLeave = lowMemoryActive();
+    const tearingDownOccupant = lowMemLeave || Boolean(projectPath);
+    if (tearingDownOccupant) {
+      // A selection still awaiting its cache lookup or thumbnail decode must
+      // not commit (and load editor buffers) after this teardown.
+      imageSelectGeneration += 1;
+    }
+    const leavingSessionId = tearingDownOccupant ? closeEditorSession() : undefined;
 
     if (!lowMemLeave && !projectPath && selectedImage?.path && cachedEditStateRef.current) {
       globalImageCache.set(selectedImage.path, cachedEditStateRef.current);
@@ -188,6 +191,9 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     debouncedSetHistory.flush();
 
     if (lowMemLeave) {
+      if (selectedImage && !selectedImage.isReady) {
+        setLibrary({ isViewLoading: false });
+      }
       globalImageCache.clear();
       cachedEditStateRef.current = null;
       selectedImagePathRef.current = null;
@@ -216,17 +222,22 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     }
 
     // §3.7: hint the sync engine to admit the editor-held sidecar now; under
-    // Low-RAM mode `leaveEditor` also drops resident CPU/GPU editor buffers,
-    // guarded by `editorSessionId` so a fast reopen is never cleared. Closing a
-    // video project has already cleared `selectedImage`, so fall back to the
-    // project path: its installed frames hold the same buffers.
+    // Low-RAM mode (or when closing a video project) `leaveEditor` also drops
+    // resident CPU/GPU editor buffers, guarded by `editorSessionId` so a fast
+    // reopen is never cleared. In normal mode Back retains the selected photo,
+    // so the frontend session stays open and only the flush hint is sent.
     const leavingPath = selectedImage?.path ?? projectPath;
     if (leavingPath) {
-      invoke(Invokes.SyncFlushPath, {
-        path: leavingPath,
-        leaveEditor: true,
-        editorSessionId: leavingSessionId,
-      }).catch(() => {});
+      invoke(
+        Invokes.SyncFlushPath,
+        tearingDownOccupant
+          ? {
+              path: leavingPath,
+              leaveEditor: true,
+              editorSessionId: leavingSessionId,
+            }
+          : { path: leavingPath },
+      ).catch(() => {});
     }
 
     const isStillVisible =

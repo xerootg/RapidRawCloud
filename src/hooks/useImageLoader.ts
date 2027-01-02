@@ -107,6 +107,7 @@ export function useImageLoader(cachedEditStateRef: React.RefObject<any>) {
         } catch (err) {
           if (isStillCurrent()) {
             console.error('Failed to load image:', err);
+            setLibrary({ isViewLoading: false });
             reportImageLoadFailure(err);
             setEditor({ selectedImage: null });
           }

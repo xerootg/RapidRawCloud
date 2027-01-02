@@ -1487,6 +1487,12 @@ async fn backfill_known_previews(
                             ExistingPreviewCheck::Regenerate
                         }
                     },
+                    Err(crate::s3::S3Error::BodyCapExceeded { cap }) => {
+                        log::warn!(
+                            "rrcloud-worker: {pkey}: existing preview exceeds {cap} B; regenerating"
+                        );
+                        ExistingPreviewCheck::Regenerate
+                    }
                     Err(e) => ExistingPreviewCheck::Transient(format!(
                         "read existing preview failed: {e}"
                     )),

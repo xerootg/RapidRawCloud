@@ -540,6 +540,20 @@ pub fn on_settings_saved(app: &tauri::AppHandle, settings: &crate::app::settings
     }
 }
 
+/// Applies the Low-RAM WebKit cache model to the `"main"` webview window right
+/// after `setup()` builds it (Wry creates a dedicated `WebContext` for the
+/// window rather than sharing `WebContext::default()`). No-op when `sync` is off.
+pub fn on_main_window_built(app: &tauri::AppHandle, settings: &crate::app::settings::AppSettings) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::apply_main_window_profile(app, settings);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (app, settings);
+    }
+}
+
 /// Releases resident editor CPU/GPU buffers when leaving the editor for the
 /// library under Low-RAM mode, guarded by `editor_session_id`. No-op otherwise
 /// and when `sync` is off.

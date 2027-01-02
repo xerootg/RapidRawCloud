@@ -457,6 +457,18 @@ pub fn apply_profile(app: &tauri::AppHandle, settings: &AppSettings) {
     apply_webkit_cache_model(app, active);
 }
 
+/// Applies the Low-RAM WebKit cache model to the `"main"` window once it
+/// exists (Wry creates a separate `WebContext` per webview on Linux, so the
+/// early pre-worker `apply_profile` call only updates `WebContext::default()`).
+pub fn apply_main_window_profile(app: &tauri::AppHandle, settings: &AppSettings) {
+    let active = effective_for_setting(settings.sync.low_memory_mode);
+    set_active(active);
+    #[cfg(target_os = "linux")]
+    apply_webkit_cache_model(app, active);
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+}
+
 #[cfg(target_os = "linux")]
 fn apply_webkit_cache_model(app: &tauri::AppHandle, low_memory: bool) {
     use webkit2gtk::{CacheModel, WebContext, WebContextExt, WebViewExt};

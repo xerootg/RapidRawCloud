@@ -806,6 +806,22 @@ pub fn validate_proxy_dng(dng_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
     }
 
     let inspected = std::panic::catch_unwind(|| -> Result<(u32, u32), ProxyError> {
+        let tiff = GenericTiffReader::new_with_buffer(dng_bytes, 0, 0, None)
+            .map_err(|e| ProxyError::Decode(e.to_string()))?;
+        for ifd in tiff.find_ifds_with_tag(TiffCommonTag::NewSubFileType) {
+            if let Some(entry) = ifd.get_entry(TiffCommonTag::NewSubFileType) {
+                // Bit 2 (`0x4`) marks transparency (`4`) and semantic (`0x10004`)
+                // mask subimages in DNG 1.7. `rawler` skips masks during
+                // metadata-only (`dummy = true`) inspection but decodes them on
+                // open, and the smart-preview writer never emits mask subimages.
+                if entry.force_u32(0) & 0x4 != 0 {
+                    return Err(ProxyError::Unsupported(
+                        "proxy DNG must not contain mask subimages".into(),
+                    ));
+                }
+            }
+        }
+
         let source = RawSource::new_from_slice(dng_bytes);
         let decoder =
             rawler::get_decoder(&source).map_err(|e| ProxyError::Decode(e.to_string()))?;
@@ -1030,5 +1046,37 @@ mod tests {
         assert_eq!(read_as_shot_exposure(&dng), None);
         assert_eq!(read_as_shot_exposure(b"not a tiff"), None);
         assert_eq!(read_as_shot_exposure(&[]), None);
+    }
+
+    #[test]
+    fn validate_proxy_dng_rejects_mask_subimages() {
+        let valid = synthetic_proxy_dng(&AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        });
+        assert!(validate_proxy_dng(&valid).is_ok());
+
+        // Locate the root IFD's `NewSubFileType` (TIFF tag 254 = 0x00FE, type
+        // LONG = 4, count = 1, inline value = 0) and flip it to a transparency
+        // mask (`4`) and a semantic mask (`0x10004`). Because `synthetic_proxy_dng`
+        // writes a little-endian TIFF (`II\x2a\x00`), the 12-byte IFD entry is
+        // `[0xFE, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, val_le32...]`.
+        let needle = [0xFE, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+        let pos = valid
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("NewSubFileType entry in synthetic proxy DNG");
+
+        for mask_subfile_type in [4u32, 0x10004u32] {
+            let mut mutated = valid.clone();
+            mutated[pos + 8..pos + 12].copy_from_slice(&mask_subfile_type.to_le_bytes());
+            let err = validate_proxy_dng(&mutated)
+                .expect_err("mask NewSubFileType must be rejected by validate_proxy_dng");
+            assert!(
+                err.to_string().contains("mask"),
+                "unexpected error for subfile type {mask_subfile_type:#x}: {err}"
+            );
+        }
     }
 }

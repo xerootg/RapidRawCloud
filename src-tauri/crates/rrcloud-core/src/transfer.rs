@@ -3254,24 +3254,196 @@ pub async fn pump_stub_previews(
     .await
 }
 
+/// RAW file extensions whose `pinned` resident (`Hydrated`/`Synced`) originals
+/// should still have their `.pxy.dng` smart preview prefetched so Low-RAM
+/// devices can edit pinned photos offline without decoding the full RAW.
+const PREFETCHABLE_RAW_EXTENSIONS: &[&str] = &[
+    "dng", "pro", "ari", "crw", "cr2", "cr3", "bay", "raw", "erf", "raf", "3fr", "fff", "iiq",
+    "kdc", "k25", "dcs", "dcr", "mos", "rwl", "mef", "mrw", "nef", "nrw", "orf", "rw2", "pef",
+    "ptx", "srw", "x3f", "arw", "srf", "sr2",
+];
+
+fn is_raw_relkey(rk: &RelKey) -> bool {
+    Path::new(rk.as_str())
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            PREFETCHABLE_RAW_EXTENSIONS
+                .iter()
+                .any(|cand| ext.eq_ignore_ascii_case(cand))
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnlinkOutcome {
+    Removed,
+    NotFound,
+    Leased,
+}
+
+/// Registry of active smart-preview reader leases, synchronizing lease
+/// acquisition against preview-store unlinks under one mutex so neither
+/// [`pump_stub_previews_budgeted_with_leases`] nor
+/// [`enforce_preview_store_budget_with_leases`] can unlink a `.pxy.dng`
+/// between editor handle lookup and decoder read.
+#[derive(Clone, Debug, Default)]
+pub struct PreviewLeaseSet {
+    inner: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+}
+
+/// RAII reader lease acquired from [`PreviewLeaseSet::acquire`].
+#[derive(Debug)]
+pub struct PreviewLeaseGuard {
+    set: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    stem: String,
+}
+
+impl Drop for PreviewLeaseGuard {
+    fn drop(&mut self) {
+        let mut map = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.stem) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.stem);
+            }
+        }
+    }
+}
+
+impl PreviewLeaseSet {
+    /// Creates an empty lease registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires a reader lease for `content_id`.
+    pub fn acquire(&self, content_id: &ContentId) -> std::sync::Arc<PreviewLeaseGuard> {
+        let stem = content_id.as_str().to_owned();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(stem.clone()).or_insert(0) += 1;
+        drop(map);
+        std::sync::Arc::new(PreviewLeaseGuard {
+            set: std::sync::Arc::clone(&self.inner),
+            stem,
+        })
+    }
+
+    /// Snapshot of currently leased content-ID stems (for admission planning).
+    pub fn snapshot_stems(&self) -> std::collections::HashSet<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn remove_file_if_unleased(&self, stem: &str, path: &Path) -> std::io::Result<UnlinkOutcome> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(stem).copied().unwrap_or(0) > 0 {
+            return Ok(UnlinkOutcome::Leased);
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(UnlinkOutcome::Removed),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UnlinkOutcome::NotFound),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn unlink_preview_store_file(
+    leases: Option<&PreviewLeaseSet>,
+    stem: &str,
+    path: &Path,
+) -> std::io::Result<UnlinkOutcome> {
+    match leases {
+        Some(l) => l.remove_file_if_unleased(stem, path),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(UnlinkOutcome::Removed),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UnlinkOutcome::NotFound),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+struct BudgetIndex {
+    used_bytes: u64,
+    always_reclaimable_bytes: u64,
+    /// Resident in-window unpinned entries sorted ascending by photo `mtime`,
+    /// paired with cumulative byte prefix sums for `O(log M)` range queries.
+    window_prefix: Vec<(i64, u64)>,
+}
+
+impl BudgetIndex {
+    fn build(
+        files: &[PreviewStoreFile],
+        pinned_stems: &std::collections::HashSet<String>,
+        leased_stems: &std::collections::HashSet<String>,
+        fetched_this_pass: &std::collections::HashSet<String>,
+        newest_live_mtime: &std::collections::HashMap<String, i64>,
+        prefetch_months: u32,
+        now_unix: i64,
+    ) -> Self {
+        let mut used_bytes = 0u64;
+        let mut always_reclaimable_bytes = 0u64;
+        let mut in_window: Vec<(i64, u64)> = Vec::new();
+        for e in files {
+            used_bytes = used_bytes.saturating_add(e.len);
+            if pinned_stems.contains(&e.stem)
+                || leased_stems.contains(&e.stem)
+                || fetched_this_pass.contains(&e.stem)
+            {
+                continue;
+            }
+            match newest_live_mtime.get(&e.stem) {
+                None => {
+                    always_reclaimable_bytes = always_reclaimable_bytes.saturating_add(e.len);
+                }
+                Some(&t) if !within_prefetch_window(false, t, prefetch_months, now_unix) => {
+                    always_reclaimable_bytes = always_reclaimable_bytes.saturating_add(e.len);
+                }
+                Some(&t) => {
+                    in_window.push((t, e.len));
+                }
+            }
+        }
+        in_window.sort_unstable_by_key(|&(t, _)| t);
+        let mut acc = 0u64;
+        let window_prefix = in_window
+            .into_iter()
+            .map(|(t, len)| {
+                acc = acc.saturating_add(len);
+                (t, acc)
+            })
+            .collect();
+        Self {
+            used_bytes,
+            always_reclaimable_bytes,
+            window_prefix,
+        }
+    }
+
+    fn reclaimable_for(&self, cand_mtime: i64) -> u64 {
+        let older_count = self
+            .window_prefix
+            .partition_point(|&(res_mtime, _)| res_mtime < cand_mtime);
+        let older_in_window = if older_count == 0 {
+            0
+        } else {
+            self.window_prefix[older_count - 1].1
+        };
+        self.always_reclaimable_bytes
+            .saturating_add(older_in_window)
+    }
+}
+
 /// Budget-aware [`pump_stub_previews`]: when `preview_budget`
-/// (`Some((thumbs_dir, budget_bytes))`) is supplied, `pinned` stubs always
-/// prefetch regardless of budget, while unpinned recency prefetches are
-/// admitted when they fit within remaining budget headroom **or** within
-/// `budget_bytes` after evicting older / out-of-window unpinned resident
-/// entries — keeping the background cache refreshed as the library and recency
-/// window move forward without thrashing newer resident previews. Admission is
-/// by the response's declared size before the body is read; a preview that
-/// does not fit leaves the store untouched and is remembered
-/// (`<content_id>.pxysize`), so it costs no request slot in later passes
-/// until headroom grows.
-///
-/// A preview the bucket serves but this client rejects (invalid, or over
-/// [`MAX_STUB_PREVIEW_BYTES`]) is reported in `failed` once and then sits out
-/// [`STUB_THUMB_RETRY_AFTER`] behind its `.noproxy` marker like an
-/// unpublished one, so the slots go to the next-newest previews instead of
-/// to the same rejected ones every pass. Raising `cancel` also stops the
-/// fetch in flight, not only the next one.
+/// (`Some((thumbs_dir, budget_bytes))`) is supplied, `pinned` items (both
+/// `Stub`s and hydrated/synced RAWs so Low-RAM devices can edit pinned photos
+/// offline without decoding full RAWs) always prefetch regardless of budget,
+/// while unpinned recency prefetches are admitted when they fit within
+/// remaining budget headroom **or** within `budget_bytes` after evicting older
+/// / out-of-window unpinned resident entries.
 #[allow(clippy::too_many_arguments)]
 pub async fn pump_stub_previews_budgeted(
     db: &SyncDb,
@@ -3279,6 +3451,37 @@ pub async fn pump_stub_previews_budgeted(
     bucket: &str,
     previews_dir: &Path,
     preview_budget: Option<(&Path, u64)>,
+    prefetch_months: u32,
+    now_unix: i64,
+    cancel: &CancelFlag,
+    max_fetches: usize,
+) -> Result<StubPreviewSummary, TransferError> {
+    pump_stub_previews_budgeted_with_leases(
+        db,
+        s3,
+        bucket,
+        previews_dir,
+        preview_budget,
+        None,
+        prefetch_months,
+        now_unix,
+        cancel,
+        max_fetches,
+    )
+    .await
+}
+
+/// Lease-synchronized [`pump_stub_previews_budgeted`]: protects any preview
+/// holding a live [`PreviewLeaseSet`] reader lease during both candidate
+/// admission and post-install eviction unlinks (checked under the lease mutex).
+#[allow(clippy::too_many_arguments)]
+pub async fn pump_stub_previews_budgeted_with_leases(
+    db: &SyncDb,
+    s3: &impl S3Api,
+    bucket: &str,
+    previews_dir: &Path,
+    preview_budget: Option<(&Path, u64)>,
+    leases: Option<&PreviewLeaseSet>,
     prefetch_months: u32,
     now_unix: i64,
     cancel: &CancelFlag,
@@ -3312,7 +3515,11 @@ pub async fn pump_stub_previews_budgeted(
                 .and_modify(|prev| *prev = (*prev).max(mtime_unix))
                 .or_insert(mtime_unix);
 
-            if record.state != ItemState::Stub {
+            let eligible_state = record.state == ItemState::Stub
+                || (record.pinned
+                    && matches!(record.state, ItemState::Hydrated | ItemState::Synced)
+                    && is_raw_relkey(&rk));
+            if !eligible_state {
                 continue;
             }
             let (Some(w), Some(h)) = (record.w, record.h) else {
@@ -3346,34 +3553,29 @@ pub async fn pump_stub_previews_budgeted(
             .then_with(|| a.2.cmp(&b.2))
     });
 
-    let mut budget_tracker: Option<(&Path, u64, Vec<PreviewStoreFile>, u64)> = match preview_budget
-    {
-        Some((thumbs_dir, budget_bytes)) => {
-            let files = collect_preview_store_files(previews_dir, thumbs_dir).unwrap_or_default();
-            let used = files.iter().map(|e| e.len).sum();
-            Some((thumbs_dir, budget_bytes, files, used))
-        }
-        None => None,
-    };
     let mut fetched_this_pass: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    let is_evictable_for = |entry: &PreviewStoreFile,
-                            cand_mtime: i64,
-                            pinned_stems: &std::collections::HashSet<String>,
-                            fetched_this_pass: &std::collections::HashSet<String>,
-                            newest_live_mtime: &std::collections::HashMap<String, i64>|
-     -> bool {
-        if pinned_stems.contains(&entry.stem) || fetched_this_pass.contains(&entry.stem) {
-            return false;
-        }
-        match newest_live_mtime.get(&entry.stem) {
-            None => true,
-            Some(&res_mtime) => {
-                !within_prefetch_window(false, res_mtime, prefetch_months, now_unix)
-                    || res_mtime < cand_mtime
+    let mut leased_snapshot: std::collections::HashSet<String> = leases.map_or_else(
+        std::collections::HashSet::new,
+        PreviewLeaseSet::snapshot_stems,
+    );
+    let mut budget_tracker: Option<(&Path, u64, Vec<PreviewStoreFile>, BudgetIndex)> =
+        match preview_budget {
+            Some((thumbs_dir, budget_bytes)) => {
+                let files =
+                    collect_preview_store_files(previews_dir, thumbs_dir).unwrap_or_default();
+                let index = BudgetIndex::build(
+                    &files,
+                    &pinned_stems,
+                    &leased_snapshot,
+                    &fetched_this_pass,
+                    &newest_live_mtime,
+                    prefetch_months,
+                    now_unix,
+                );
+                Some((thumbs_dir, budget_bytes, files, index))
             }
-        }
-    };
+            None => None,
+        };
 
     let mut fetches = 0usize;
     for (pinned, cand_mtime, rk, cid) in candidates {
@@ -3386,23 +3588,17 @@ pub async fn pump_stub_previews_budgeted(
         }
         let mut admit_cap: Option<u64> = if pinned {
             None
-        } else if let Some((_, budget_bytes, ref files, used_bytes)) = budget_tracker {
-            let reclaimable: u64 = files
-                .iter()
-                .filter(|e| {
-                    is_evictable_for(
-                        e,
-                        cand_mtime,
-                        &pinned_stems,
-                        &fetched_this_pass,
-                        &newest_live_mtime,
-                    )
-                })
-                .map(|e| e.len)
-                .sum();
-            let non_evictable_used = used_bytes.saturating_sub(reclaimable);
+        } else if let Some((_, budget_bytes, _, ref index)) = budget_tracker {
+            let reclaimable = index.reclaimable_for(cand_mtime);
+            let non_evictable_used = index.used_bytes.saturating_sub(reclaimable);
             let available = budget_bytes.saturating_sub(non_evictable_used);
-            if available == 0 || preview_hint_exceeds(previews_dir, &cid, Some(available)) {
+            if available == 0 {
+                // Candidates are sorted newest-first (`cand_mtime` descending)
+                // after all pinned items, so no older unpinned candidate can
+                // reclaim more bytes than `cand_mtime` could.
+                break;
+            }
+            if preview_hint_exceeds(previews_dir, &cid, Some(available)) {
                 continue;
             }
             Some(available)
@@ -3411,11 +3607,6 @@ pub async fn pump_stub_previews_budgeted(
         };
 
         fetches += 1;
-        // A pinned stub is admitted whatever the headroom (`None`); an
-        // unpinned one against `admit_cap` (free headroom plus older/expired
-        // unpinned bytes), checked on the response's declared size BEFORE the
-        // body is read so an oversized object neither downloads nor evicts
-        // anything from the store.
         match fetch_stub_preview_admitted(
             s3,
             bucket,
@@ -3432,13 +3623,14 @@ pub async fn pump_stub_previews_budgeted(
                 if pinned {
                     pinned_stems.insert(cid.as_str().to_owned());
                 }
-                if let Some((thumbs_dir, budget_bytes, ref mut files, ref mut used_bytes)) =
+                if let Some((thumbs_dir, budget_bytes, ref mut files, ref mut index)) =
                     budget_tracker
                 {
                     let installed_path = stub_preview_path(previews_dir, &cid);
+                    let mut used_bytes = index.used_bytes;
                     if let Ok(meta) = std::fs::metadata(&installed_path) {
                         let len = meta.len();
-                        *used_bytes = used_bytes.saturating_add(len);
+                        used_bytes = used_bytes.saturating_add(len);
                         files.push(PreviewStoreFile {
                             path: installed_path,
                             stem: cid.as_str().to_owned(),
@@ -3447,24 +3639,36 @@ pub async fn pump_stub_previews_budgeted(
                             modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
                         });
                     }
-                    if *used_bytes > budget_bytes {
+                    leased_snapshot = leases.map_or_else(
+                        std::collections::HashSet::new,
+                        PreviewLeaseSet::snapshot_stems,
+                    );
+                    if used_bytes > budget_bytes {
                         let evict_threshold = if pinned { i64::MAX } else { cand_mtime };
                         let mut evict_indices: Vec<usize> = files
                             .iter()
                             .enumerate()
                             .filter(|(_, e)| {
-                                is_evictable_for(
-                                    e,
-                                    evict_threshold,
-                                    &pinned_stems,
-                                    &fetched_this_pass,
-                                    &newest_live_mtime,
-                                )
+                                if pinned_stems.contains(&e.stem)
+                                    || leased_snapshot.contains(&e.stem)
+                                    || fetched_this_pass.contains(&e.stem)
+                                {
+                                    return false;
+                                }
+                                match newest_live_mtime.get(&e.stem) {
+                                    None => true,
+                                    Some(&res_mtime) => {
+                                        !within_prefetch_window(
+                                            false,
+                                            res_mtime,
+                                            prefetch_months,
+                                            now_unix,
+                                        ) || res_mtime < evict_threshold
+                                    }
+                                }
                             })
                             .map(|(idx, _)| idx)
                             .collect();
-                        // Evict untracked first, then out-of-window, then oldest photo
-                        // mtime, then oldest file modified timestamp.
                         evict_indices.sort_by(|&ia, &ib| {
                             let rank = |e: &PreviewStoreFile| -> (u8, i64) {
                                 match newest_live_mtime.get(&e.stem) {
@@ -3492,13 +3696,13 @@ pub async fn pump_stub_previews_budgeted(
                         let mut removed_paths: std::collections::HashSet<PathBuf> =
                             std::collections::HashSet::new();
                         for idx in evict_indices {
-                            if *used_bytes <= budget_bytes {
+                            if used_bytes <= budget_bytes {
                                 break;
                             }
                             let entry = &files[idx];
-                            match std::fs::remove_file(&entry.path) {
-                                Ok(()) => {
-                                    *used_bytes = used_bytes.saturating_sub(entry.len);
+                            match unlink_preview_store_file(leases, &entry.stem, &entry.path) {
+                                Ok(UnlinkOutcome::Removed) => {
+                                    used_bytes = used_bytes.saturating_sub(entry.len);
                                     let hint = if entry.is_proxy {
                                         previews_dir.join(format!("{}.pxysize", entry.stem))
                                     } else {
@@ -3507,9 +3711,12 @@ pub async fn pump_stub_previews_budgeted(
                                     write_size_hint(&hint, entry.len);
                                     removed_paths.insert(entry.path.clone());
                                 }
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                    *used_bytes = used_bytes.saturating_sub(entry.len);
+                                Ok(UnlinkOutcome::NotFound) => {
+                                    used_bytes = used_bytes.saturating_sub(entry.len);
                                     removed_paths.insert(entry.path.clone());
+                                }
+                                Ok(UnlinkOutcome::Leased) => {
+                                    leased_snapshot.insert(entry.stem.clone());
                                 }
                                 Err(_) => {}
                             }
@@ -3518,6 +3725,15 @@ pub async fn pump_stub_previews_budgeted(
                             files.retain(|e| !removed_paths.contains(&e.path));
                         }
                     }
+                    *index = BudgetIndex::build(
+                        files,
+                        &pinned_stems,
+                        &leased_snapshot,
+                        &fetched_this_pass,
+                        &newest_live_mtime,
+                        prefetch_months,
+                        now_unix,
+                    );
                 }
                 summary.fetched.push(rk);
             }
@@ -3722,6 +3938,19 @@ pub fn evict_preview_store(
     budget_bytes: u64,
     protected: &std::collections::HashSet<ContentId>,
 ) -> std::io::Result<u64> {
+    evict_preview_store_with_leases(previews_dir, thumbs_dir, budget_bytes, protected, None)
+}
+
+/// Lease-synchronized [`evict_preview_store`]: re-checks live reader leases in
+/// `leases` under the lease mutex right across `remove_file` so a newly
+/// acquired editor lease can never lose its `.pxy.dng` mid-open.
+pub fn evict_preview_store_with_leases(
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    budget_bytes: u64,
+    protected: &std::collections::HashSet<ContentId>,
+    leases: Option<&PreviewLeaseSet>,
+) -> std::io::Result<u64> {
     let mut entries = collect_preview_store_files(previews_dir, thumbs_dir)?;
 
     let mut total: u64 = entries.iter().map(|e| e.len).sum();
@@ -3729,9 +3958,15 @@ pub fn evict_preview_store(
         return Ok(0);
     }
 
+    let leased_snapshot = leases.map_or_else(
+        std::collections::HashSet::new,
+        PreviewLeaseSet::snapshot_stems,
+    );
     let protected_ids: std::collections::HashSet<&str> =
         protected.iter().map(ContentId::as_str).collect();
-    entries.retain(|e| !protected_ids.contains(e.stem.as_str()));
+    entries.retain(|e| {
+        !protected_ids.contains(e.stem.as_str()) && !leased_snapshot.contains(e.stem.as_str())
+    });
     entries.sort_by(|a, b| {
         a.modified
             .cmp(&b.modified)
@@ -3743,8 +3978,8 @@ pub fn evict_preview_store(
         if total <= budget_bytes {
             break;
         }
-        match std::fs::remove_file(&entry.path) {
-            Ok(()) => {
+        match unlink_preview_store_file(leases, &entry.stem, &entry.path)? {
+            UnlinkOutcome::Removed => {
                 total = total.saturating_sub(entry.len);
                 reclaimed = reclaimed.saturating_add(entry.len);
                 let hint = if entry.is_proxy {
@@ -3754,10 +3989,10 @@ pub fn evict_preview_store(
                 };
                 write_size_hint(&hint, entry.len);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            UnlinkOutcome::NotFound => {
                 total = total.saturating_sub(entry.len);
             }
-            Err(e) => return Err(e),
+            UnlinkOutcome::Leased => {}
         }
     }
     Ok(reclaimed)
@@ -3766,14 +4001,33 @@ pub fn evict_preview_store(
 /// Pin-aware [`evict_preview_store`] driven directly from `db` (shared by the
 /// desktop [`SyncManager`] foreground cycle and the Android background JNI
 /// cycle): collects the content identity of every live, `pinned` original in
-/// `db`, merges `extra_protected` (e.g. active editor read leases), and trims
-/// unpinned entries in `previews_dir` and `thumbs_dir` down to `budget_bytes`.
+/// `db`, merges `extra_protected`, and trims unpinned entries in `previews_dir`
+/// and `thumbs_dir` down to `budget_bytes`.
 pub fn enforce_preview_store_budget(
     db: &SyncDb,
     previews_dir: &Path,
     thumbs_dir: &Path,
     budget_bytes: u64,
     extra_protected: &std::collections::HashSet<ContentId>,
+) -> Result<u64, TransferError> {
+    enforce_preview_store_budget_with_leases(
+        db,
+        previews_dir,
+        thumbs_dir,
+        budget_bytes,
+        extra_protected,
+        None,
+    )
+}
+
+/// Lease-synchronized [`enforce_preview_store_budget`].
+pub fn enforce_preview_store_budget_with_leases(
+    db: &SyncDb,
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+    budget_bytes: u64,
+    extra_protected: &std::collections::HashSet<ContentId>,
+    leases: Option<&PreviewLeaseSet>,
 ) -> Result<u64, TransferError> {
     if preview_store_usage_bytes(previews_dir, thumbs_dir).is_ok_and(|used| used <= budget_bytes) {
         return Ok(0);
@@ -3786,12 +4040,11 @@ pub fn enforce_preview_store_budget(
             }
         }
     }
-    evict_preview_store(previews_dir, thumbs_dir, budget_bytes, &protected).map_err(|source| {
-        TransferError::Io {
+    evict_preview_store_with_leases(previews_dir, thumbs_dir, budget_bytes, &protected, leases)
+        .map_err(|source| TransferError::Io {
             path: previews_dir.to_path_buf(),
             source,
-        }
-    })
+        })
 }
 
 /// The §3.5 temp file a download streams into: `.rr.part-<name>` next to

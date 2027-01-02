@@ -27,11 +27,13 @@ use rrcloud_core::s3::{ByteStream, PutObjectOptions, S3Api, S3Error};
 use rrcloud_core::semhash::{Blake3Hex, ContentId};
 use rrcloud_core::state::ItemState;
 use rrcloud_core::transfer::{
-    admit_local_proxy, enforce_preview_store_budget, evict_preview_store, fetch_stub_preview,
-    fetch_stub_preview_cancellable, fetch_stub_preview_with, preview_budget_remaining,
-    pump_stub_previews, pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, stub_content_id,
-    stub_preview_path, stub_preview_present, stub_small_thumb_present, stub_thumb_path, CancelFlag,
-    LocalProxyAdmission, PreviewFetch, TransferError, MAX_STUB_PREVIEW_BYTES, MAX_STUB_THUMB_BYTES,
+    admit_local_proxy, enforce_preview_store_budget, enforce_preview_store_budget_with_leases,
+    evict_preview_store, fetch_stub_preview, fetch_stub_preview_cancellable,
+    fetch_stub_preview_with, preview_budget_remaining, pump_stub_previews,
+    pump_stub_previews_budgeted, pump_stub_previews_budgeted_with_leases,
+    pump_stub_thumbs_budgeted, stub_content_id, stub_preview_path, stub_preview_present,
+    stub_small_thumb_present, stub_thumb_path, CancelFlag, LocalProxyAdmission, PreviewFetch,
+    PreviewLeaseSet, TransferError, MAX_STUB_PREVIEW_BYTES, MAX_STUB_THUMB_BYTES,
 };
 use rrcloud_core::worker::{self, CycleOptions, Worker, WorkerConfig};
 
@@ -2171,4 +2173,162 @@ async fn worker_reconciliation_regenerates_corrupt_existing_preview_from_verifie
         validate_proxy_dng(&repaired).is_ok(),
         "regenerated preview in S3 must pass proxy DNG validation"
     );
+}
+
+#[tokio::test]
+async fn prefetch_includes_pinned_hydrated_raws_and_honors_locked_read_leases() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("stub-preview-pinned-hydrated-leases");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+
+    let proxy = valid_proxy_bytes();
+    let proxy_len = proxy.len() as u64;
+    let now_unix = 1_800_000_000i64;
+
+    // 1. Pinned hydrated RAW (`ItemState::Hydrated`) + pinned hydrated JPEG:
+    // prefetch downloads `.pxy.dng` for the pinned hydrated RAW so offline
+    // Low-RAM editing avoids full RAW decode, while skipping the non-RAW JPEG.
+    let (b3_raw, cid_raw) = cid_of(b"pinned-hydrated-raw");
+    let mut rec_raw = h::item_record(
+        Kind::Original,
+        ItemState::Hydrated,
+        25_000_000,
+        (now_unix - 86_400 * 400) * 1_000_000_000,
+        db.device_id(),
+    );
+    rec_raw.blake3 = Some(b3_raw);
+    rec_raw.pinned = true;
+    rec_raw.w = Some(6000);
+    rec_raw.h = Some(4000);
+    assert!(db.insert_item(&rel("2025/pinned.NEF"), &rec_raw).unwrap());
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid_raw),
+        Bytes::from(proxy.clone()),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    let (b3_jpg, _) = cid_of(b"pinned-hydrated-jpeg");
+    let mut rec_jpg = h::item_record(
+        Kind::Original,
+        ItemState::Hydrated,
+        5_000_000,
+        now_unix * 1_000_000_000,
+        db.device_id(),
+    );
+    rec_jpg.blake3 = Some(b3_jpg);
+    rec_jpg.pinned = true;
+    rec_jpg.w = Some(4000);
+    rec_jpg.h = Some(3000);
+    assert!(db.insert_item(&rel("2026/pinned.JPG"), &rec_jpg).unwrap());
+
+    // 2. Old unpinned stub whose `.pxy.dng` is already resident and currently
+    // holds a live `PreviewLeaseSet` reader lease, plus a newer unpinned stub:
+    // under a 2-preview budget (`cid_raw` + `cid_leased` fill the budget), the
+    // live lease prevents BOTH `pump_stub_previews_budgeted_with_leases` and
+    // `enforce_preview_store_budget_with_leases` from unlinking `cid_leased`.
+    let (b3_leased, cid_leased) = cid_of(b"old-unpinned-leased");
+    let mut rec_leased = h::item_record(
+        Kind::Original,
+        ItemState::Stub,
+        20_000_000,
+        (now_unix - 10_000) * 1_000_000_000,
+        db.device_id(),
+    );
+    rec_leased.blake3 = Some(b3_leased);
+    rec_leased.w = Some(6000);
+    rec_leased.h = Some(4000);
+    assert!(db
+        .insert_item(&rel("2026/leased.NEF"), &rec_leased)
+        .unwrap());
+    std::fs::write(stub_preview_path(previews.path(), &cid_leased), &proxy).unwrap();
+
+    let (b3_newer, cid_newer) = cid_of(b"newer-unpinned");
+    let mut rec_newer = h::item_record(
+        Kind::Original,
+        ItemState::Stub,
+        20_000_000,
+        now_unix * 1_000_000_000,
+        db.device_id(),
+    );
+    rec_newer.blake3 = Some(b3_newer);
+    rec_newer.w = Some(6000);
+    rec_newer.h = Some(4000);
+    assert!(db.insert_item(&rel("2026/newer.NEF"), &rec_newer).unwrap());
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid_newer),
+        Bytes::from(proxy.clone()),
+        &opts,
+    )
+    .await
+    .unwrap();
+
+    let leases = PreviewLeaseSet::new();
+    let guard = leases.acquire(&cid_leased);
+    let budget = proxy_len * 2;
+
+    let ps = pump_stub_previews_budgeted_with_leases(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), budget)),
+        Some(&leases),
+        12,
+        now_unix + 60,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ps.fetched,
+        vec![rel("2025/pinned.NEF")],
+        "pinned hydrated RAW prefetches its proxy while leased unpinned entry is not evicted for newer unpinned stub"
+    );
+    assert!(stub_preview_present(previews.path(), &cid_raw));
+    assert!(stub_preview_present(previews.path(), &cid_leased));
+    assert!(!stub_preview_present(previews.path(), &cid_newer));
+
+    // Even a 0-byte budget enforcement cannot unlink `cid_leased` while `guard` lives.
+    let reclaimed = enforce_preview_store_budget_with_leases(
+        &db,
+        previews.path(),
+        thumbs.path(),
+        0,
+        &HashSet::new(),
+        Some(&leases),
+    )
+    .unwrap();
+    assert_eq!(reclaimed, 0);
+    assert!(stub_preview_present(previews.path(), &cid_leased));
+
+    // Once `guard` drops, `cid_leased` is unlinked and `newer.NEF` can replace it.
+    drop(guard);
+    let ps_after = pump_stub_previews_budgeted_with_leases(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), budget)),
+        Some(&leases),
+        12,
+        now_unix + 60,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ps_after.fetched, vec![rel("2026/newer.NEF")]);
+    assert!(!stub_preview_present(previews.path(), &cid_leased));
+    assert!(stub_preview_present(previews.path(), &cid_newer));
 }

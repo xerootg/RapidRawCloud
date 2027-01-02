@@ -1718,12 +1718,13 @@ mod imp {
     use rrcloud_core::state::{ItemRecord, ItemState, StateError, SyncDb};
     use rrcloud_core::transfer::{
         BackendProfile, CANCEL_POLL_INTERVAL, CancelFlag, ExpectedDownload, PreviewFetch,
-        ThumbFetch, TransferConfig, TransferError, admit_local_proxy, bucket_key_for,
-        download_item, fetch_stub_preview_cancellable, fetch_stub_small_thumb, fetch_stub_thumbs,
+        PreviewLeaseSet, ThumbFetch, TransferConfig, TransferError, admit_local_proxy,
+        bucket_key_for, download_item, enforce_preview_store_budget_with_leases,
+        fetch_stub_preview_cancellable, fetch_stub_small_thumb, fetch_stub_thumbs,
         local_target_path, preview_budget_remaining, preview_store_usage_bytes, probe_backend,
-        pump_downloads, pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, pump_uploads,
-        repair_stub_state_drift, stored_backend_profile, stub_preview_path, stub_preview_present,
-        stub_small_thumb_present, stub_thumb_path,
+        pump_downloads, pump_stub_previews_budgeted_with_leases, pump_stub_thumbs_budgeted,
+        pump_uploads, repair_stub_state_drift, stored_backend_profile, stub_preview_path,
+        stub_preview_present, stub_small_thumb_present, stub_thumb_path,
     };
 
     use super::{
@@ -2142,30 +2143,12 @@ mod imp {
         /// can link them into the webview cache and emit
         /// `thumbnail-generated` while the user is looking at the grid.
         seeded_thumbs: std::sync::Mutex<Vec<PathBuf>>,
-        /// Active reader counts per `<content_id>` held by live [`ProxyHandle`]s
-        /// between lookup/fetch and decoder read, honored by
-        /// [`Configured::enforce_preview_budget`] so a concurrent sync cycle
-        /// cannot unlink an unpinned `.pxy.dng` while the editor opens it.
-        preview_leases: Arc<std::sync::Mutex<std::collections::HashMap<ContentId, usize>>>,
+        /// Active reader leases held by live [`ProxyHandle`]s, synchronized
+        /// under one mutex with both [`Configured::enforce_preview_budget`] and
+        /// [`pump_stub_previews_budgeted_with_leases`] file unlinks.
+        preview_leases: PreviewLeaseSet,
         /// Shared process [`MemoryBudget`] slot from [`super::SyncManager`].
         memory_budget: Arc<std::sync::Mutex<Option<Arc<crate::app::memory_budget::MemoryBudget>>>>,
-    }
-
-    struct PreviewReadLease {
-        leases: Arc<std::sync::Mutex<std::collections::HashMap<ContentId, usize>>>,
-        content_id: ContentId,
-    }
-
-    impl Drop for PreviewReadLease {
-        fn drop(&mut self) {
-            let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(count) = map.get_mut(&self.content_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    map.remove(&self.content_id);
-                }
-            }
-        }
     }
 
     /// Typed outcome for [`Configured::open`] so [`super::SyncManager`] can
@@ -2307,7 +2290,7 @@ mod imp {
                 meta_heads: std::sync::Mutex::new(meta_heads),
                 meta_pending: std::sync::Mutex::new(meta_pending),
                 seeded_thumbs: std::sync::Mutex::new(Vec::new()),
-                preview_leases: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                preview_leases: PreviewLeaseSet::new(),
                 memory_budget: Arc::new(std::sync::Mutex::new(None)),
             })
         }
@@ -2319,17 +2302,11 @@ mod imp {
             self.memory_budget = slot;
         }
 
-        fn acquire_preview_lease(&self, content_id: &ContentId) -> Arc<PreviewReadLease> {
-            let mut map = self
-                .preview_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *map.entry(content_id.clone()).or_insert(0) += 1;
-            drop(map);
-            Arc::new(PreviewReadLease {
-                leases: Arc::clone(&self.preview_leases),
-                content_id: content_id.clone(),
-            })
+        fn acquire_preview_lease(
+            &self,
+            content_id: &ContentId,
+        ) -> Arc<rrcloud_core::transfer::PreviewLeaseGuard> {
+            self.preview_leases.acquire(content_id)
         }
 
         pub fn notify_count(&self) -> usize {
@@ -3519,22 +3496,17 @@ mod imp {
             {
                 return;
             }
-            let mut protected: std::collections::HashSet<ContentId> = self
-                .preview_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .keys()
-                .cloned()
-                .collect();
+            let mut protected = std::collections::HashSet::new();
             if let Some(cid) = extra_protected {
                 protected.insert(cid.clone());
             }
-            if let Err(e) = rrcloud_core::transfer::enforce_preview_store_budget(
+            if let Err(e) = enforce_preview_store_budget_with_leases(
                 &self.db,
                 &previews_dir,
                 &thumbs_dir,
                 budget_bytes,
                 &protected,
+                Some(&self.preview_leases),
             ) {
                 log::warn!("preview store eviction: {e}");
             }
@@ -5283,12 +5255,13 @@ mod imp {
                 } else {
                     STUB_PREVIEWS_PER_CYCLE
                 };
-                match pump_stub_previews_budgeted(
+                match pump_stub_previews_budgeted_with_leases(
                     &self.db,
                     self.s3.as_ref(),
                     &self.bucket,
                     &previews_dir,
                     Some((&thumbs_dir, budget_bytes)),
+                    Some(&self.preview_leases),
                     self.settings.preview_prefetch_months,
                     now,
                     cancel,
