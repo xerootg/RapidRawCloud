@@ -447,6 +447,28 @@ mod imp {
     ) -> Result<(), String> {
         arm_budget_cancel(budget, cancel.clone());
         let stopped = || cancel.is_cancelled() || budget.is_expired(now_ms());
+        let enforce_local_preview_budget = || {
+            let no_extra = std::collections::HashSet::new();
+            if let Err(e) = enforce_preview_store_budget(
+                db,
+                &previews_dir,
+                &thumbs_dir,
+                preview_budget_bytes,
+                &no_extra,
+            ) {
+                log::warn!("preview store eviction: {e}");
+                let _ = crate::transfer::prune_orphaned_medium_aliases(&thumbs_dir, &previews_dir);
+            }
+        };
+
+        if stopped() {
+            return Ok(());
+        }
+
+        // Enforce `preview_budget_gb` before the first network operation so a
+        // reduced budget reclaims local disk space even if a request fails or
+        // the WorkManager window expires early.
+        enforce_local_preview_budget();
 
         if stopped() {
             return Ok(());
@@ -634,22 +656,11 @@ mod imp {
             return first_error.map_or(Ok(()), Err);
         }
 
-        // Enforce `preview_budget_gb` across the shared durable store so a
-        // budget reduction or a pinned download while the UI is closed does not
-        // leave unpinned medium thumbs / previews over budget until app launch,
-        // and prune any seeded webview `$APPCACHE/thumbnails/*_medium.jpg`
-        // copies whose durable medium thumb was evicted.
-        let no_extra = std::collections::HashSet::new();
-        if let Err(e) = enforce_preview_store_budget(
-            db,
-            &previews_dir,
-            &thumbs_dir,
-            preview_budget_bytes,
-            &no_extra,
-        ) {
-            log::warn!("preview store eviction: {e}");
-        }
-        let _ = crate::transfer::prune_orphaned_medium_aliases(&thumbs_dir, &previews_dir);
+        // Re-check `preview_budget_gb` after the thumbnail pump to account for
+        // newly fetched medium tiles and any pin updates applied during catch-up;
+        // `enforce_preview_store_budget` already prunes orphaned medium aliases
+        // on success, with standalone pruning kept only as an error fallback.
+        enforce_local_preview_budget();
 
         if stopped() {
             return first_error.map_or(Ok(()), Err);

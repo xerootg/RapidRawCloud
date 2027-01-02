@@ -880,7 +880,7 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
         .put_object(
             &bucket,
             &preview_key(&cid_obj),
-            Bytes::from(fresh_worker_proxy),
+            Bytes::from(fresh_worker_proxy.clone()),
             &PutObjectOptions::default(),
         )
         .await
@@ -918,5 +918,77 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
         "placeholder headroom check must reject over-RAM stub before hydration"
     );
     sync::hooks::set_available_memory_override_for_tests(None);
+
+    // 6. Record/disk drift guards:
+    //   (a) A `Stub` record sitting over a non-empty local file whose bytes
+    //       differ from `record` (even with identical byte length) must NOT
+    //       return the old cloud smart preview and must NOT enter stub
+    //       hydration or overwrite the local file.
+    //   (b) A `Hydrated` record sitting over a zero-byte file must still
+    //       resolve its cloud smart preview (even with `prefer_for_resident ==
+    //       false`) and recover via `ensure_local` when no preview is usable.
+    let _ = std::fs::remove_file(&noproxy_marker);
+    let _ = std::fs::remove_file(&proxy_a);
+    garage
+        .client()
+        .put_object(
+            &bucket,
+            &preview_key(&cid_obj),
+            Bytes::from(fresh_worker_proxy),
+            &PutObjectOptions::default(),
+        )
+        .await
+        .expect("republish fresh worker preview for drift tests");
+
+    let mut modified_local = raw_a.clone();
+    modified_local[64] ^= 0x5a;
+    std::fs::write(&original, &modified_local)
+        .expect("write modified same-size non-empty local file over stub path");
+    assert!(
+        !sync::hooks::is_stub(&original),
+        "non-empty local file over a Stub record must not report as a cloud placeholder"
+    );
+    assert!(
+        mgr.editor_proxy_handle(&original, false, Some(&live_load()))
+            .is_none(),
+        "Stub record over modified local file must not serve old cloud preview in normal mode"
+    );
+    assert!(
+        mgr.editor_proxy_handle(&original, true, Some(&live_load()))
+            .is_none(),
+        "Stub record over same-size modified local file must fail blake3 check and reject old cloud preview"
+    );
+    sync::hooks::ensure_local(&original, "load_image")
+        .expect("ensure_local must keep modified local file out of stub hydration");
+    assert_eq!(
+        std::fs::read(&original).expect("read preserved local file"),
+        modified_local,
+        "ensure_local must not overwrite modified local file with old cloud original"
+    );
+
+    // Restore 0-byte stub on disk, hydrate cleanly, then zero the file to
+    // simulate a `Hydrated` record over a 0-byte placeholder.
+    std::fs::File::create(&original).expect("reset stub to 0 bytes before hydrate");
+    mgr.ensure_local(&original, "hydrate-for-zero-file-drift")
+        .expect("hydrate original");
+    assert_eq!(
+        std::fs::read(&original).expect("read hydrated original"),
+        raw_a
+    );
+    std::fs::File::create(&original).expect("truncate hydrated file to 0 bytes out-of-band");
+    let drifted_handle = mgr
+        .editor_proxy_handle(&original, false, Some(&live_load()))
+        .expect("0-byte file under Hydrated record must still resolve its cloud smart preview");
+    assert_eq!(drifted_handle.dng_path, proxy_a);
+    drop(drifted_handle);
+    std::fs::remove_file(&proxy_a).expect("remove cached proxy to test 0-byte Hydrated hydration");
+    std::fs::write(&noproxy_marker, b"").expect("throttle preview fetch");
+    mgr.ensure_local(&original, "recover-zero-byte-hydrated")
+        .expect("ensure_local must re-hydrate a drifted 0-byte Hydrated file");
+    assert_eq!(
+        std::fs::read(&original).expect("read re-hydrated original"),
+        raw_a
+    );
+
     sync::low_memory::set_active(false);
 }

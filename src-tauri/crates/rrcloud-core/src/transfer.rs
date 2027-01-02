@@ -3105,6 +3105,7 @@ pub async fn pump_stub_thumbs_budgeted(
                 if let Some((previews_dir, budget_bytes, ref mut files, ref mut index)) =
                     budget_tracker
                 {
+                    let had_reclaimable_for_cid = index.reclaimable_stems.remove(cid.as_str());
                     let mut used_bytes = index.used_bytes;
                     if let Ok(meta) = std::fs::metadata(&medium_path) {
                         let len = meta.len();
@@ -3117,6 +3118,7 @@ pub async fn pump_stub_thumbs_budgeted(
                             modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
                         });
                     }
+                    let mut evicted_any = false;
                     if used_bytes > budget_bytes {
                         let evict_threshold = if pinned { i64::MAX } else { cand_mtime };
                         let in_recency = |res_mtime: i64| -> bool {
@@ -3187,6 +3189,7 @@ pub async fn pump_stub_thumbs_budgeted(
                             }
                         }
                         if !removed_paths.is_empty() {
+                            evicted_any = true;
                             files.retain(|e| !removed_paths.contains(&e.path));
                             if !evicted_this_step.is_empty() {
                                 let _ = prune_medium_aliases_for_stems(
@@ -3197,15 +3200,19 @@ pub async fn pump_stub_thumbs_budgeted(
                             }
                         }
                     }
-                    *index = BudgetIndex::build_with_window(
-                        files,
-                        false,
-                        &pinned_stems,
-                        &empty_leases,
-                        &fetched_medium_this_pass,
-                        &newest_live_mtime,
-                        medium_recency,
-                    );
+                    if evicted_any || had_reclaimable_for_cid {
+                        *index = BudgetIndex::build_with_window(
+                            files,
+                            false,
+                            &pinned_stems,
+                            &empty_leases,
+                            &fetched_medium_this_pass,
+                            &newest_live_mtime,
+                            medium_recency,
+                        );
+                    } else {
+                        index.used_bytes = used_bytes;
+                    }
                 }
                 if fetched_set.insert(rk.clone()) {
                     summary.fetched.push(rk);
@@ -3839,6 +3846,8 @@ struct BudgetIndex {
     /// Resident in-window unpinned entries sorted ascending by photo `mtime`,
     /// paired with cumulative byte prefix sums for `O(log M)` range queries.
     window_prefix: Vec<(i64, u64)>,
+    /// Content stems currently counted as reclaimable in this index.
+    reclaimable_stems: std::collections::HashSet<String>,
 }
 
 impl BudgetIndex {
@@ -3874,6 +3883,8 @@ impl BudgetIndex {
         let mut used_bytes = 0u64;
         let mut always_reclaimable_bytes = 0u64;
         let mut in_window: Vec<(i64, u64)> = Vec::new();
+        let mut reclaimable_stems: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for e in files {
             used_bytes = used_bytes.saturating_add(e.len);
             if (!allow_proxy_eviction && e.is_proxy)
@@ -3883,6 +3894,7 @@ impl BudgetIndex {
             {
                 continue;
             }
+            reclaimable_stems.insert(e.stem.clone());
             match newest_live_mtime.get(&e.stem) {
                 None => {
                     always_reclaimable_bytes = always_reclaimable_bytes.saturating_add(e.len);
@@ -3912,6 +3924,7 @@ impl BudgetIndex {
             used_bytes,
             always_reclaimable_bytes,
             window_prefix,
+            reclaimable_stems,
         }
     }
 
@@ -4014,20 +4027,6 @@ pub async fn pump_stub_previews_budgeted_with_leases(
             if !eligible_state {
                 continue;
             }
-            let has_dims = record
-                .w
-                .zip(record.h)
-                .filter(|&(w, h)| w > 0 && h > 0)
-                .or_else(|| {
-                    db.get_preview_dims(&cid)
-                        .ok()
-                        .flatten()
-                        .filter(|&(w, h)| w > 0 && h > 0)
-                })
-                .is_some();
-            if !has_dims {
-                continue;
-            }
             if !within_prefetch_window(record.pinned, mtime_unix, prefetch_months, now_unix) {
                 continue;
             }
@@ -4040,6 +4039,20 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                     STUB_THUMB_RETRY_AFTER,
                 )
             {
+                continue;
+            }
+            let has_dims = record
+                .w
+                .zip(record.h)
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| {
+                    db.get_preview_dims(&cid)
+                        .ok()
+                        .flatten()
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                })
+                .is_some();
+            if !has_dims {
                 continue;
             }
             candidates.push((record.pinned, mtime_unix, rk, cid));
@@ -4131,6 +4144,7 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                 if let Some((thumbs_dir, budget_bytes, ref mut files, ref mut index)) =
                     budget_tracker
                 {
+                    let had_reclaimable_for_cid = index.reclaimable_stems.remove(cid.as_str());
                     let installed_path = stub_preview_path(previews_dir, &cid);
                     let mut used_bytes = index.used_bytes;
                     if let Ok(meta) = std::fs::metadata(&installed_path) {
@@ -4144,10 +4158,13 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                             modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
                         });
                     }
-                    leased_snapshot = leases.map_or_else(
+                    let next_leased = leases.map_or_else(
                         std::collections::HashSet::new,
                         PreviewLeaseSet::snapshot_stems,
                     );
+                    let leases_changed = next_leased != leased_snapshot;
+                    leased_snapshot = next_leased;
+                    let mut evicted_any = false;
                     if used_bytes > budget_bytes {
                         let evict_threshold = if pinned { i64::MAX } else { cand_mtime };
                         let mut evict_indices: Vec<usize> = files
@@ -4234,6 +4251,7 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                             }
                         }
                         if !removed_paths.is_empty() {
+                            evicted_any = true;
                             files.retain(|e| !removed_paths.contains(&e.path));
                             if !evicted_this_step.is_empty() {
                                 let _ = prune_medium_aliases_for_stems(
@@ -4244,15 +4262,19 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                             }
                         }
                     }
-                    *index = BudgetIndex::build(
-                        files,
-                        &pinned_stems,
-                        &leased_snapshot,
-                        &fetched_this_pass,
-                        &newest_live_mtime,
-                        prefetch_months,
-                        now_unix,
-                    );
+                    if evicted_any || had_reclaimable_for_cid || leases_changed {
+                        *index = BudgetIndex::build(
+                            files,
+                            &pinned_stems,
+                            &leased_snapshot,
+                            &fetched_this_pass,
+                            &newest_live_mtime,
+                            prefetch_months,
+                            now_unix,
+                        );
+                    } else {
+                        index.used_bytes = used_bytes;
+                    }
                 }
                 summary.fetched.push(rk);
             }

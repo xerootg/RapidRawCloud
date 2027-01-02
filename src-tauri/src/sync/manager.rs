@@ -284,6 +284,11 @@ fn is_empty_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
+/// A regular file holding at least one byte of local content.
+fn has_nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 impl SyncManager {
     /// Constructs an inert manager (the `AppState` initial value). It
     /// becomes live only after [`SyncManager::configure`].
@@ -1255,10 +1260,11 @@ impl SyncManager {
     /// [`crate::sync::hooks::is_stub`] and, through it,
     /// `file_management::is_cloud_placeholder`.
     pub fn is_stub(&self, path: &Path) -> bool {
-        match self.stub_set.lock() {
+        let in_mirror = match self.stub_set.lock() {
             Ok(set) => set.contains(path),
             Err(poisoned) => poisoned.into_inner().contains(path),
-        }
+        };
+        in_mirror && !has_nonempty_file(path)
     }
 
     /// A locally present smart preview for the stub at `path` (§4.4), or
@@ -1949,7 +1955,7 @@ mod imp {
         bucket_key_for, download_item, enforce_preview_store_budget_reporting_with_leases,
         fetch_stub_medium_thumb, fetch_stub_preview, fetch_stub_preview_cancellable,
         fetch_stub_small_thumb, fetch_stub_thumbs, install_cached_stub_preview, local_target_path,
-        preview_budget_remaining, preview_store_usage_bytes, probe_backend, pump_downloads,
+        preview_store_usage_bytes, probe_backend, pump_downloads,
         pump_stub_previews_budgeted_with_leases, pump_stub_thumbs_budgeted, pump_uploads,
         repair_stub_state_drift, stored_backend_profile, stub_preview_path, stub_preview_present,
         stub_small_thumb_present, stub_thumb_path,
@@ -3606,7 +3612,14 @@ mod imp {
         pub fn proxy_handle(&self, path: &Path) -> Option<super::super::hooks::ProxyHandle> {
             let rk = relkey(path, &self.sync_root).ok()?;
             let record = self.db.get_item(&rk).ok().flatten()?;
-            if record.deleted || record.state != ItemState::Stub || record.kind != Kind::Original {
+            if record.deleted
+                || !Self::has_placeholder_disk_shape(
+                    record.state,
+                    record.size,
+                    Self::local_file_len(path),
+                )
+                || record.kind != Kind::Original
+            {
                 return None;
             }
             let content_id = tracked_content_id(&record)?;
@@ -3676,12 +3689,27 @@ mod imp {
             if record.deleted || record.kind != Kind::Original {
                 return None;
             }
-            let is_placeholder = Self::placeholder_state(record.state);
-            let prefer_resident = !is_placeholder
-                && matches!(record.state, ItemState::Hydrated | ItemState::Synced)
-                && crate::decode::formats::is_raw_file(path)
-                && prefer_for_resident();
-            if !is_placeholder && !prefer_resident {
+            let eligible_state = Self::placeholder_state(record.state)
+                || matches!(record.state, ItemState::Hydrated | ItemState::Synced);
+            if !eligible_state {
+                return None;
+            }
+            let mut prefer_fn = Some(prefer_for_resident);
+            let mut prefer_cached: Option<bool> = None;
+            let mut wants_resident_proxy = || -> bool {
+                *prefer_cached.get_or_insert_with(|| {
+                    crate::decode::formats::is_raw_file(path)
+                        && prefer_fn.take().is_some_and(|f| f())
+                })
+            };
+            let local_len = Self::local_file_len(path);
+            if local_len.is_some_and(|len| len > 0) {
+                if !wants_resident_proxy()
+                    || !Self::resident_preflight_matches_record(path, &record, load)
+                {
+                    return None;
+                }
+            } else if !Self::has_placeholder_disk_shape(record.state, record.size, local_len) {
                 return None;
             }
             let content_id = tracked_content_id(&record)?;
@@ -3702,18 +3730,27 @@ mod imp {
                         );
                         return None;
                     };
-                    // Cheap stat preflight under the fetch permit so superseded
-                    // opens or size-modified local RAWs skip the S3 GET without
-                    // hashing a 50–100 MB file ahead of the download (full
-                    // blake3 content verification runs once after the preview
-                    // is present below).
-                    if !is_placeholder
-                        && !Self::resident_preflight_matches_record(path, &record, load)
-                    {
-                        log::debug!(
-                            "smart preview not used for {}: local file size differs from tracked content or load superseded",
-                            path.display()
-                        );
+                    // Re-stat under the fetch permit so an out-of-band file
+                    // write or superseded open while waiting skips the S3 GET
+                    // without hashing a 50–100 MB RAW ahead of the download
+                    // (full blake3 verification runs once after the preview is
+                    // present below).
+                    let pre_fetch_len = Self::local_file_len(path);
+                    if pre_fetch_len.is_some_and(|len| len > 0) {
+                        if !wants_resident_proxy()
+                            || !Self::resident_preflight_matches_record(path, &record, load)
+                        {
+                            log::debug!(
+                                "smart preview not used for {}: local file size differs from tracked content or load superseded",
+                                path.display()
+                            );
+                            return None;
+                        }
+                    } else if !Self::has_placeholder_disk_shape(
+                        record.state,
+                        record.size,
+                        pre_fetch_len,
+                    ) {
                         return None;
                     }
                     let mut s3_config = self.s3_client().config().clone();
@@ -3794,15 +3831,14 @@ mod imp {
             {
                 return None;
             }
-            let still_eligible = if Self::placeholder_state(current.state) {
-                // `load_image_from_proxy` checks `read_as_shot_exposure` on the
-                // single open-file buffer it decodes (avoiding a duplicate full
-                // read on the Low-RAM path), and `fetch_stub_preview` rejects
-                // remote payloads without a record before writing to disk.
-                true
-            } else {
-                prefer_resident
-                    && matches!(current.state, ItemState::Hydrated | ItemState::Synced)
+            let current_eligible_state = Self::placeholder_state(current.state)
+                || matches!(current.state, ItemState::Hydrated | ItemState::Synced);
+            if !current_eligible_state {
+                return None;
+            }
+            let post_len = Self::local_file_len(path);
+            let still_eligible = if post_len.is_some_and(|len| len > 0) {
+                wants_resident_proxy()
                     && Self::resident_matches_record_cancellable(path, &current, &content_id, load)
                     && match Self::check_proxy_exposure(&dng_path, path) {
                         ProxyExposureCheck::Fresh => true,
@@ -3820,6 +3856,12 @@ mod imp {
                         }
                         ProxyExposureCheck::UnverifiedIo => false,
                     }
+            } else {
+                // `load_image_from_proxy` checks `read_as_shot_exposure` on the
+                // single open-file buffer it decodes (avoiding a duplicate full
+                // read on the Low-RAM path), and `fetch_stub_preview` rejects
+                // remote payloads without a record before writing to disk.
+                Self::has_placeholder_disk_shape(current.state, current.size, post_len)
             };
             if !still_eligible {
                 return None;
@@ -4480,23 +4522,30 @@ mod imp {
         /// memory budget (so the caller defers eviction instead of truncating
         /// the original behind a stale preview).
         fn refresh_stale_proxy(&self, image_path: &Path) -> Result<bool, SyncError> {
-            self.store_proxy(image_path, true)
+            self.store_proxy(image_path, true).map(|(ok, _, _)| ok)
         }
 
         /// [`Self::generate_and_store_proxy`]'s body. `refresh_stale` turns it
         /// into [`Self::refresh_stale_proxy`]: act only on an existing proxy
         /// whose as-shot record is missing or stale, replace it in place, and
-        /// return `Ok(false)` if a stale preview could not be refreshed.
-        fn store_proxy(&self, image_path: &Path, refresh_stale: bool) -> Result<bool, SyncError> {
+        /// return `Ok((false, 0, 0))` if a stale preview could not be refreshed.
+        /// Also returns `(added_bytes, replaced_bytes)` in the budgeted preview
+        /// store so [`Self::generate_pending_proxies`] updates remaining budget
+        /// without rescanning directories.
+        fn store_proxy(
+            &self,
+            image_path: &Path,
+            refresh_stale: bool,
+        ) -> Result<(bool, u64, u64), SyncError> {
             let rk = relkey(image_path, &self.sync_root).map_err(se)?;
             let Some(record) = self.db.get_item(&rk).map_err(se)? else {
-                return Ok(true);
+                return Ok((true, 0, 0));
             };
             if record.deleted || record.kind != Kind::Original || record.state == ItemState::Stub {
-                return Ok(true);
+                return Ok((true, 0, 0));
             }
             let Some(content_id) = tracked_content_id(&record) else {
-                return Ok(true);
+                return Ok((true, 0, 0));
             };
             let dir = self.preview_store_dir();
             let dng_path = dir.join(format!(
@@ -4507,11 +4556,11 @@ mod imp {
             let mut _refresh_mem_reservation = None;
             if dng_path.is_file() {
                 if !refresh_stale {
-                    return Ok(true);
+                    return Ok((true, 0, 0));
                 }
                 match Self::check_proxy_exposure(&dng_path, image_path) {
-                    ProxyExposureCheck::Fresh => return Ok(true),
-                    ProxyExposureCheck::UnverifiedIo => return Ok(false),
+                    ProxyExposureCheck::Fresh => return Ok((true, 0, 0)),
+                    ProxyExposureCheck::UnverifiedIo => return Ok((false, 0, 0)),
                     ProxyExposureCheck::ConfirmedStale => {}
                 }
                 // The cached preview predates the current exposure record:
@@ -4540,22 +4589,22 @@ mod imp {
                             image_path,
                             &content_id,
                         );
-                        return Ok(true);
+                        return Ok((true, 0, reclaimed));
                     }
                 }
             } else if refresh_stale {
-                return Ok(true);
+                return Ok((true, 0, 0));
             }
             if !Self::resident_matches_record(image_path, &record, &content_id) {
                 log::debug!(
                     "proxy generation skipped for {}: local file differs from tracked content",
                     image_path.display()
                 );
-                return Ok(!refresh_stale);
+                return Ok((!refresh_stale, 0, 0));
             }
             let bytes = match std::fs::read(image_path) {
                 Ok(b) if !b.is_empty() => b,
-                _ => return Ok(!refresh_stale),
+                _ => return Ok((!refresh_stale, 0, 0)),
             };
             // Verify the exact buffered bytes passed into the generator match
             // `content_id` so an out-of-band overwrite between stat and read can
@@ -4566,13 +4615,13 @@ mod imp {
                     "proxy generation skipped for {}: buffered bytes changed from tracked content",
                     image_path.display()
                 );
-                return Ok(!refresh_stale);
+                return Ok((!refresh_stale, 0, 0));
             }
             let out = match rrcloud_core::proxy::generate_proxy(&bytes) {
                 Ok(o) => o,
                 Err(e) => {
                     log::warn!("proxy generation skipped for {}: {e}", image_path.display());
-                    return Ok(!refresh_stale);
+                    return Ok((!refresh_stale, 0, 0));
                 }
             };
             std::fs::create_dir_all(&dir).map_err(se)?;
@@ -4584,13 +4633,14 @@ mod imp {
                 .map(|m| m.len())
                 .unwrap_or(0);
             let added_bytes = (out.dng.len() as u64).saturating_add(out.medium_jpeg.len() as u64);
+            let replaced_bytes = prev_pxy_len.saturating_add(prev_med_len);
             install_cached_stub_preview(&dir, &content_id, &out.dng).map_err(se)?;
             write_atomic(
                 &dir.join(format!("{}_small.jpg", content_id.as_str())),
                 &out.small_jpeg,
             )?;
             write_atomic(&med_out_path, &out.medium_jpeg)?;
-            self.note_preview_bytes_delta(added_bytes, prev_pxy_len.saturating_add(prev_med_len));
+            self.note_preview_bytes_delta(added_bytes, replaced_bytes);
             // Record the measured (never-EXIF) original dims + content id only
             // if the live record at `rk` still names `content_id` (§2.2/§4.4).
             let _ = self.db.update_item(&rk, record.state, |r| {
@@ -4602,7 +4652,7 @@ mod imp {
                     }
                 }
             });
-            Ok(true)
+            Ok((true, added_bytes, replaced_bytes))
         }
 
         /// Estimated peak CPU working-set bytes per source pixel for
@@ -4704,7 +4754,17 @@ mod imp {
             let previews_dir = self.preview_store_dir();
             let thumbs_dir = self.thumb_store_dir();
             let budget_bytes = self.preview_budget_bytes();
-            let mut remaining = preview_budget_remaining(&previews_dir, &thumbs_dir, budget_bytes);
+            let mut used_bytes = match preview_store_usage_bytes(&previews_dir, &thumbs_dir) {
+                Ok(measured) => {
+                    *self
+                        .preview_usage_bytes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(measured);
+                    measured
+                }
+                Err(_) => 0,
+            };
+            let mut remaining = budget_bytes.saturating_sub(used_bytes);
             let mut made = 0usize;
             for (rk, record) in items {
                 if made >= budget {
@@ -4737,11 +4797,13 @@ mod imp {
                 else {
                     continue;
                 };
-                match self.generate_and_store_proxy(&path) {
-                    Ok(()) => {
+                match self.store_proxy(&path, false) {
+                    Ok((_, added_bytes, replaced_bytes)) => {
                         made += 1;
-                        remaining =
-                            preview_budget_remaining(&previews_dir, &thumbs_dir, budget_bytes);
+                        used_bytes = used_bytes
+                            .saturating_add(added_bytes)
+                            .saturating_sub(replaced_bytes);
+                        remaining = budget_bytes.saturating_sub(used_bytes);
                     }
                     Err(e) => log::warn!("proxy backfill {}: {e}", path.display()),
                 }
@@ -4852,9 +4914,40 @@ mod imp {
                 .map_err(se)?
                 .ok_or_else(|| se("hydrate: no item record for stub"))?;
 
-            // Idempotent: the bytes are already present.
+            // Idempotent when the file on disk actually holds local bytes.
+            // A drifted zero-byte file under `Hydrated` (or `Synced` with a
+            // remote hash) is demoted back to `Stub` so on-demand hydration can
+            // recover it; a non-empty local file over a `Stub` record is
+            // promoted in place only when its bytes match `record` and never
+            // overwritten when they differ.
+            let disk_len = Self::local_file_len(image_path);
             if matches!(record.state, ItemState::Hydrated | ItemState::Synced) {
-                return Ok(image_path.to_path_buf());
+                if disk_len == Some(0) && record.size > 0 && record.blake3.is_some() {
+                    let _ = self
+                        .db
+                        .transition(&rk, record.state, ItemState::Stub, |_| {});
+                } else {
+                    return Ok(image_path.to_path_buf());
+                }
+            } else if disk_len.is_some_and(|len| len > 0) {
+                if let Some(cid) = tracked_content_id(&record)
+                    && Self::resident_matches_record(image_path, &record, &cid)
+                {
+                    if record.state == ItemState::Stub {
+                        let _ = self.db.with_txn_err::<(), StateError>(|t| {
+                            t.transition(&rk, ItemState::Stub, ItemState::Downloading, |_| {})?;
+                            t.transition(&rk, ItemState::Downloading, ItemState::Hydrated, |r| {
+                                r.verified_remote = true;
+                            })?;
+                            Ok(())
+                        });
+                    }
+                    return Ok(image_path.to_path_buf());
+                }
+                return Err(se(format!(
+                    "hydrate: refusing to overwrite modified non-empty local file at {}",
+                    image_path.display()
+                )));
             }
 
             let blake3 = record
@@ -5472,7 +5565,11 @@ mod imp {
             let rk = relkey(image_path, &self.sync_root).ok()?;
             let record = self.db.get_item(&rk).ok().flatten()?;
             if record.deleted
-                || !Self::placeholder_state(record.state)
+                || !Self::has_placeholder_disk_shape(
+                    record.state,
+                    record.size,
+                    Self::local_file_len(image_path),
+                )
                 || record.kind != Kind::Original
             {
                 return None;
@@ -5752,13 +5849,43 @@ mod imp {
             )
         }
 
+        pub(super) fn local_file_len(path: &Path) -> Option<u64> {
+            std::fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        }
+
+        pub(super) fn has_placeholder_disk_shape(
+            state: ItemState,
+            record_size: u64,
+            local_len: Option<u64>,
+        ) -> bool {
+            match local_len {
+                Some(0) => {
+                    Self::placeholder_state(state)
+                        || (record_size > 0
+                            && matches!(state, ItemState::Hydrated | ItemState::Synced))
+                }
+                None => Self::placeholder_state(state),
+                Some(_) => false,
+            }
+        }
+
         pub fn stub_paths(&self) -> Result<Vec<PathBuf>, SyncError> {
             let mut out = Vec::new();
             for (rk, record) in self.db.iter_items().map_err(se)? {
-                if record.deleted || !Self::placeholder_state(record.state) {
+                if record.deleted || record.kind != Kind::Original {
                     continue;
                 }
-                out.push(local_target_path(&self.sync_root, &rk, record.kind));
+                let path = local_target_path(&self.sync_root, &rk, record.kind);
+                if Self::has_placeholder_disk_shape(
+                    record.state,
+                    record.size,
+                    Self::local_file_len(&path),
+                ) {
+                    out.push(path);
+                }
             }
             Ok(out)
         }

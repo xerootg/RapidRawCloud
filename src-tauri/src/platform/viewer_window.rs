@@ -101,6 +101,7 @@ fn resolution_gap(session: &ViewerSession, resolution: u32) -> u32 {
     let resolution = resolution.min(full);
     match session.target_resolution {
         Some(target) => {
+            let target = crate::sync::hooks::effective_preview_resolution(target);
             let floor = if target >= full {
                 full
             } else {

@@ -171,10 +171,15 @@ export default function SyncSettingsSection() {
 
   const patch = (next: Partial<SyncSettings>) => updateForm((f) => ({ ...f, ...next }));
 
-  const persist = () =>
-    enqueueSave(async () => {
+  const persist = () => {
+    const submitted = { ...formRef.current };
+    return enqueueSave(async () => {
       setReconfigError('');
-      const snapshot = formRef.current;
+      const committedSync = (getCommittedAppSettings() ?? useSettingsStore.getState().appSettings)?.sync;
+      const snapshot: SyncSettings =
+        committedSync && 'lowMemoryMode' in committedSync
+          ? { ...submitted, lowMemoryMode: committedSync.lowMemoryMode }
+          : submitted;
       try {
         await persistSyncSettings(snapshot);
       } catch (err) {
@@ -190,6 +195,7 @@ export default function SyncSettingsSection() {
       }
       await refreshStatus();
     });
+  };
 
   const saveCreds = async () => {
     setSavingCreds(true);

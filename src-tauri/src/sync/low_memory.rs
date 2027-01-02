@@ -1358,8 +1358,16 @@ mod tests {
         ));
     }
 
+    fn global_state_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn profile_clamps_budgets_only_when_active() {
+        let _g = global_state_test_guard();
         let prev = ACTIVE_STATE.load(Ordering::Relaxed);
         set_active(true);
         assert_eq!(effective_preview_resolution(1920), 1280);
@@ -1686,6 +1694,7 @@ mod tests {
 
     #[test]
     fn cancelled_decode_is_not_cached_in_low_ram_mode() {
+        let _g = global_state_test_guard();
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let fingerprint = DecodeFingerprint::for_file(&manifest, &AppSettings::default())
             .expect("Cargo.toml metadata");
@@ -1938,6 +1947,7 @@ mod tests {
 
     #[test]
     fn bumping_generation_before_clearing_open_ptr_under_cache_lock_prevents_stale_exemption() {
+        let _g = global_state_test_guard();
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let fingerprint = DecodeFingerprint::for_file(&manifest, &AppSettings::default())
             .expect("Cargo.toml metadata");

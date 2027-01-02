@@ -202,10 +202,11 @@ export const registerEditorLeave = (leave: () => void) => {
 
 export const isLowMemoryModeActive = (): boolean => {
   const { available, status } = useSyncStore.getState();
-  if (available === false || !status) return false;
+  if (available === false) return false;
   const mode = useSettingsStore.getState().appSettings?.sync?.lowMemoryMode;
   if (mode === true) return true;
   if (mode === false) return false;
+  if (!status) return false;
   return (status.lowMemoryAutoDetected ?? status.lowMemoryActive) === true;
 };
 

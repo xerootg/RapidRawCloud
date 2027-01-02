@@ -617,10 +617,17 @@ export function useTauriListeners({
       }),
       listen('wgpu-frame-ready', (event: any) => {
         const editorState = useEditorStore.getState();
+        const path = event.payload?.path;
+        const wireSessionId =
+          typeof event.payload?.sessionId === 'number' && event.payload.sessionId > 0
+            ? event.payload.sessionId
+            : undefined;
         if (
           isEffectActive &&
           editorState.wgpuPhase === 'hidden' &&
-          event.payload?.path === shownContent(editorState.selectedImage?.path)
+          typeof path === 'string' &&
+          path === shownContent(editorState.selectedImage?.path) &&
+          (wireSessionId === undefined || isWireEditorSessionOpen(wireSessionId, path))
         ) {
           editorState.setEditor({ wgpuPhase: 'arming' });
         }

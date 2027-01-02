@@ -350,19 +350,28 @@ fn process_preview_job(
             if layer == DisplayLayer::Original {
                 return Ok(b"WGPU_RENDER".to_vec());
             }
-            if state
-                .wgpu_presented_generation
-                .swap(image_generation, Ordering::SeqCst)
-                != image_generation
-            {
+            if state.wgpu_presented_generation.load(Ordering::SeqCst) != image_generation {
                 let _ = context.device.poll(wgpu::PollType::Wait {
                     submission_index: None,
                     timeout: Some(std::time::Duration::from_millis(500)),
                 });
+                if !crate::sync::hooks::can_publish_editor_render(
+                    &state,
+                    expected_generation,
+                    expected_session_id,
+                ) {
+                    return Err("Superseded or worker failed".to_string());
+                }
+                state
+                    .wgpu_presented_generation
+                    .store(image_generation, Ordering::SeqCst);
             }
             let _ = app_handle.emit(
                 "wgpu-frame-ready",
-                serde_json::json!({ "path": loaded_image.path }),
+                serde_json::json!({
+                    "path": loaded_image.path,
+                    "sessionId": expected_session_id,
+                }),
             );
             return Ok(b"WGPU_RENDER".to_vec());
         }
