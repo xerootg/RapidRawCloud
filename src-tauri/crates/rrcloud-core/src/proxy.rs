@@ -780,10 +780,17 @@ fn requantize_color_matrix(c: f32) -> f32 {
 /// [`PROXY_SOFTWARE_TAG`] (§4.2 step 7), the marker the load path keys the
 /// `(apply_ungamma=false, apply_calibration=true)` pin on.
 pub fn read_software_tag(dng_bytes: &[u8]) -> Option<String> {
-    let reader = GenericTiffReader::new_with_buffer(dng_bytes, 0, 0, None).ok()?;
-    reader
-        .get_entry(TiffCommonTag::Software)
-        .and_then(|e| e.value.as_string().cloned())
+    if dng_bytes.is_empty() {
+        return None;
+    }
+    std::panic::catch_unwind(|| {
+        let reader = GenericTiffReader::new_with_buffer(dng_bytes, 0, 0, None).ok()?;
+        reader
+            .get_entry(TiffCommonTag::Software)
+            .and_then(|e| e.value.as_string().cloned())
+    })
+    .ok()
+    .flatten()
 }
 
 fn jpeg_sof_dimensions(buf: &[u8]) -> Option<(u32, u32, u8)> {
@@ -1054,16 +1061,22 @@ fn validate_tiff_ifds_and_embedded_jpegs(buf: &[u8]) -> Result<(), ProxyError> {
 ///
 /// Returns the validated `(width, height)` of the proxy DNG.
 pub fn validate_proxy_dng(dng_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
-    if dng_bytes.is_empty() || read_software_tag(dng_bytes).as_deref() != Some(PROXY_SOFTWARE_TAG) {
-        return Err(ProxyError::Decode(
-            "missing RapidRawCloud/pxy1 Software tag".into(),
-        ));
+    if dng_bytes.is_empty() {
+        return Err(ProxyError::Decode("empty proxy DNG".into()));
     }
 
     let inspected = std::panic::catch_unwind(|| -> Result<(u32, u32), ProxyError> {
         validate_tiff_ifds_and_embedded_jpegs(dng_bytes)?;
         let tiff = GenericTiffReader::new_with_buffer(dng_bytes, 0, 0, None)
             .map_err(|e| ProxyError::Decode(e.to_string()))?;
+        let software = tiff
+            .get_entry(TiffCommonTag::Software)
+            .and_then(|e| e.value.as_string());
+        if software.map(String::as_str) != Some(PROXY_SOFTWARE_TAG) {
+            return Err(ProxyError::Decode(
+                "missing RapidRawCloud/pxy1 Software tag".into(),
+            ));
+        }
         for ifd in tiff.find_ifds_with_tag(TiffCommonTag::NewSubFileType) {
             if let Some(entry) = ifd.get_entry(TiffCommonTag::NewSubFileType) {
                 // Bit 2 (`0x4`) marks transparency (`4`) and semantic (`0x10004`)

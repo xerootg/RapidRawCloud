@@ -191,7 +191,156 @@ const MAX_PROXY_EMBEDDED_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RAW_EMBEDDED_EDGE: u32 = 16_384;
 const MAX_RAW_EMBEDDED_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
-fn decode_jpeg_bounded(bytes: &[u8], max_edge: u32, max_alloc: u64) -> Option<DynamicImage> {
+#[derive(Debug)]
+enum EmbeddedPreviewOutcome {
+    Decoded(DynamicImage),
+    LimitExceeded,
+    NotFound,
+}
+
+/// Returns `true` when `buf` starts with a JPEG stream whose first `SOFn`
+/// marker is a lossless JPEG frame (`SOF3` `0xC3`, `SOF7` `0xC7`, `SOF11`
+/// `0xCB`, `SOF15` `0xCF`), such as a DNG `LinearRaw` strip.
+fn is_lossless_jpeg_stream(buf: &[u8]) -> bool {
+    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2usize;
+    while i + 1 < buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < buf.len() && buf[i] == 0xFF {
+            i += 1;
+        }
+        if i >= buf.len() {
+            return false;
+        }
+        let marker = buf[i];
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return false;
+        }
+        let Some(seg_bytes) = buf.get(i..i + 2).and_then(|s| <[u8; 2]>::try_from(s).ok()) else {
+            return false;
+        };
+        let seg_len = u16::from_be_bytes(seg_bytes) as usize;
+        if seg_len < 2 || i + seg_len > buf.len() {
+            return false;
+        }
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            return matches!(marker, 0xC3 | 0xC7 | 0xCB | 0xCF);
+        }
+        i += seg_len;
+    }
+    false
+}
+
+/// Validates a lossy JPEG `SOFn` segment payload starting at `payload` (right
+/// after the `0xFF <marker>` bytes), matching `zune-jpeg`'s `parse_start_of_frame`
+/// invariants and returning `(width, height, components, seg_len)`.
+fn parse_lossy_sof_payload(marker: u8, payload: &[u8]) -> Option<(u32, u32, u8, usize)> {
+    if !(0xC0..=0xCF).contains(&marker)
+        || matches!(marker, 0xC3 | 0xC4 | 0xC7 | 0xC8 | 0xCB | 0xCC | 0xCF)
+    {
+        return None;
+    }
+    let seg_bytes: [u8; 2] = payload.get(..2)?.try_into().ok()?;
+    let seg_len = u16::from_be_bytes(seg_bytes) as usize;
+    if seg_len < 11 || payload.len() < seg_len {
+        return None;
+    }
+    let precision = payload[2];
+    let h = u16::from_be_bytes([payload[3], payload[4]]) as u32;
+    let w = u16::from_be_bytes([payload[5], payload[6]]) as u32;
+    let comps = payload[7];
+    if !matches!(precision, 8 | 12)
+        || !(1..=4).contains(&comps)
+        || seg_len != 8 + 3 * (comps as usize)
+    {
+        return None;
+    }
+    let mut seen_ids = [0u8; 4];
+    for c in 0..(comps as usize) {
+        let base = 8 + c * 3;
+        let id = payload[base];
+        let samp = payload[base + 1];
+        let qt = payload[base + 2];
+        let h_samp = samp >> 4;
+        let v_samp = samp & 0x0F;
+        if !(1..=4).contains(&h_samp)
+            || !(1..=4).contains(&v_samp)
+            || qt >= 4
+            || seen_ids[..c].contains(&id)
+        {
+            return None;
+        }
+        seen_ids[c] = id;
+    }
+    Some((w, h, comps, seg_len))
+}
+
+/// Parses a lossy JPEG stream's `SOFn` header (`0xC0..=0xCF` excluding `DHT`
+/// `0xC4`, `JPG` `0xC8`, `DAC` `0xCC`, and lossless DNG raw strips `SOF3`
+/// `0xC3` / `0xC7` / `0xCB` / `0xCF`), returning `(width, height, components)`
+/// without allocating pixel buffers. Follows `zune-jpeg`'s inter-marker byte
+/// synchronization so extra fill/stuffing bytes between headers cannot bypass
+/// the pre-decode check.
+fn lossy_jpeg_sof_dimensions(buf: &[u8]) -> Option<(u32, u32, u8)> {
+    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < buf.len() && buf[i] == 0xFF {
+            i += 1;
+        }
+        if i >= buf.len() {
+            return None;
+        }
+        let marker = buf[i];
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        let seg_bytes: [u8; 2] = buf.get(i..i + 2)?.try_into().ok()?;
+        let seg_len = u16::from_be_bytes(seg_bytes) as usize;
+        if seg_len < 2 || i + seg_len > buf.len() {
+            return None;
+        }
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let (w, h, comps, _) = parse_lossy_sof_payload(marker, &buf[i..])?;
+            return Some((w, h, comps));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn decode_jpeg_bounded(bytes: &[u8], max_edge: u32, max_alloc: u64) -> EmbeddedPreviewOutcome {
+    if is_lossless_jpeg_stream(bytes) {
+        return EmbeddedPreviewOutcome::NotFound;
+    }
+    if let Some((w, h, comps)) = lossy_jpeg_sof_dimensions(bytes) {
+        let est_bytes = u64::from(w)
+            .saturating_mul(u64::from(h))
+            .saturating_mul(u64::from(comps.max(3)));
+        if w == 0 || h == 0 || w > max_edge || h > max_edge || est_bytes > max_alloc {
+            return EmbeddedPreviewOutcome::LimitExceeded;
+        }
+    }
+
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_edge);
     limits.max_image_height = Some(max_edge);
@@ -199,24 +348,34 @@ fn decode_jpeg_bounded(bytes: &[u8], max_edge: u32, max_alloc: u64) -> Option<Dy
 
     let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
     reader.limits(limits.clone());
-    let decoder = reader.into_decoder().ok()?;
+    let decoder = match reader.into_decoder() {
+        Ok(dec) => dec,
+        Err(image::ImageError::Limits(_)) => return EmbeddedPreviewOutcome::LimitExceeded,
+        Err(_) => return EmbeddedPreviewOutcome::NotFound,
+    };
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || w > max_edge || h > max_edge {
-        return None;
+        return EmbeddedPreviewOutcome::LimitExceeded;
     }
-    limits.reserve(decoder.total_bytes()).ok()?;
-    DynamicImage::from_decoder(decoder).ok()
+    if limits.reserve(decoder.total_bytes()).is_err() {
+        return EmbeddedPreviewOutcome::LimitExceeded;
+    }
+    match DynamicImage::from_decoder(decoder) {
+        Ok(img) => EmbeddedPreviewOutcome::Decoded(img),
+        Err(image::ImageError::Limits(_)) => EmbeddedPreviewOutcome::LimitExceeded,
+        Err(_) => EmbeddedPreviewOutcome::NotFound,
+    }
 }
 
 fn bounded_tiff_embedded_preview(
     buf: &[u8],
     max_edge: u32,
     max_alloc: u64,
-) -> Option<DynamicImage> {
-    let le = match buf.get(..4)? {
-        [0x49, 0x49, 0x2A, 0x00] => true,
-        [0x4D, 0x4D, 0x00, 0x2A] => false,
-        _ => return None,
+) -> EmbeddedPreviewOutcome {
+    let le = match buf.get(..4) {
+        Some([0x49, 0x49, 0x2A, 0x00]) => true,
+        Some([0x4D, 0x4D, 0x00, 0x2A]) => false,
+        _ => return EmbeddedPreviewOutcome::NotFound,
     };
     let rd16 = |o: usize| -> Option<u64> {
         let b: [u8; 2] = buf.get(o..o + 2)?.try_into().ok()?;
@@ -234,22 +393,60 @@ fn bounded_tiff_embedded_preview(
             u32::from_be_bytes(b)
         } as u64)
     };
+    let rd_scalar = |entry_off: usize| -> Option<u64> {
+        let ty = rd16(entry_off + 2)?;
+        let count = rd32(entry_off + 4)?;
+        if count != 1 {
+            return None;
+        }
+        match ty {
+            3 => rd16(entry_off + 8),
+            4 | 13 => rd32(entry_off + 8),
+            _ => None,
+        }
+    };
 
+    let Some(root_ifd) = rd32(4) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
     let mut candidates: Vec<(u64, u64)> = Vec::new();
-    let mut queue: Vec<u64> = vec![rd32(4)?];
+    let mut queue: Vec<u64> = vec![root_ifd];
     let mut seen = HashMap::new();
 
     while let Some(ifd) = queue.pop() {
-        if seen.insert(ifd, ()).is_some() || seen.len() > 64 {
+        if ifd == 0 || seen.insert(ifd, ()).is_some() {
             continue;
+        }
+        if seen.len() > 64 {
+            return EmbeddedPreviewOutcome::LimitExceeded;
         }
         let Some(n) = rd16(ifd as usize) else {
             continue;
         };
 
+        let mut subfile_type: u64 = 0;
+        let mut width: Option<u64> = None;
+        let mut height: Option<u64> = None;
+        let mut bps: u64 = 8;
+        let mut spp: u64 = 3;
         let mut compression: u64 = 0;
         let mut strip: Option<(u64, u64)> = None;
         let mut old_jpeg: Option<(u64, u64)> = None;
+
+        let rd_first = |entry_off: usize| -> Option<u64> {
+            let ty = rd16(entry_off + 2)?;
+            let count = rd32(entry_off + 4)?;
+            if count == 0 {
+                return None;
+            }
+            match ty {
+                3 if count <= 2 => rd16(entry_off + 8),
+                3 => rd16(rd32(entry_off + 8)? as usize),
+                4 | 13 if count == 1 => rd32(entry_off + 8),
+                4 | 13 => rd32(rd32(entry_off + 8)? as usize),
+                _ => None,
+            }
+        };
 
         for i in 0..n {
             let e = ifd as usize + 2 + (i as usize) * 12;
@@ -257,23 +454,64 @@ fn bounded_tiff_embedded_preview(
                 continue;
             };
             match tag {
-                259 => compression = val,
-                273 if count == 1 => strip = Some((val, strip.map_or(0, |s| s.1))),
-                279 if count == 1 => strip = strip.map(|s| (s.0, val)).or(Some((0, val))),
-                513 => old_jpeg = Some((val, old_jpeg.map_or(0, |s| s.1))),
-                514 => old_jpeg = old_jpeg.map(|s| (s.0, val)).or(Some((0, val))),
+                254 => subfile_type = rd_scalar(e).unwrap_or(val),
+                256 => width = rd_scalar(e),
+                257 => height = rd_scalar(e),
+                258 => bps = rd_first(e).unwrap_or(8),
+                259 => compression = rd_scalar(e).unwrap_or(val),
+                277 => spp = rd_scalar(e).unwrap_or(3),
+                273 if count == 1 => {
+                    let off = rd_scalar(e).unwrap_or(val);
+                    strip = Some((off, strip.map_or(0, |s| s.1)));
+                }
+                279 if count == 1 => {
+                    let bc = rd_scalar(e).unwrap_or(val);
+                    strip = strip.map(|s| (s.0, bc)).or(Some((0, bc)));
+                }
+                513 => {
+                    let off = rd_scalar(e).unwrap_or(val);
+                    old_jpeg = Some((off, old_jpeg.map_or(0, |s| s.1)));
+                }
+                514 => {
+                    let bc = rd_scalar(e).unwrap_or(val);
+                    old_jpeg = old_jpeg.map(|s| (s.0, bc)).or(Some((0, bc)));
+                }
                 330 => {
                     if count == 1 {
-                        queue.push(val);
-                    } else {
-                        for j in 0..count.min(8) {
+                        queue.push(rd_scalar(e).unwrap_or(val));
+                    } else if count <= 16 {
+                        for j in 0..count {
                             if let Some(p) = rd32(val as usize + (j as usize) * 4) {
                                 queue.push(p);
                             }
                         }
+                    } else {
+                        return EmbeddedPreviewOutcome::LimitExceeded;
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Reduced-resolution preview IFDs (`NewSubFileType & 1 != 0`) can be
+        // materialized directly by `rawler` (`dynamic_image_from_ifd`), so
+        // enforce the same dimension and decoded-byte caps regardless of IFD
+        // compression (including `BitsPerSample` arrays such as `SHORT[3]`).
+        if (subfile_type & 1 != 0)
+            && let (Some(w), Some(h)) = (width, height)
+        {
+            let bytes_per_sample = bps.max(8).div_ceil(8).max(1);
+            let raw_bytes = w
+                .saturating_mul(h)
+                .saturating_mul(spp.max(1))
+                .saturating_mul(bytes_per_sample);
+            if w == 0
+                || h == 0
+                || w > u64::from(max_edge)
+                || h > u64::from(max_edge)
+                || raw_bytes > max_alloc
+            {
+                return EmbeddedPreviewOutcome::LimitExceeded;
             }
         }
 
@@ -294,11 +532,28 @@ fn bounded_tiff_embedded_preview(
 
     candidates.sort_by_key(|&(_, len)| std::cmp::Reverse(len));
 
-    let img = candidates.into_iter().find_map(|(off, len)| {
-        let end = (off as usize).checked_add(len as usize)?;
-        let slice = buf.get(off as usize..end)?;
-        decode_jpeg_bounded(slice, max_edge, max_alloc)
-    })?;
+    let mut img_opt = None;
+    for (off, len) in candidates {
+        let Some(end) = (off as usize).checked_add(len as usize) else {
+            continue;
+        };
+        let Some(slice) = buf.get(off as usize..end) else {
+            continue;
+        };
+        match decode_jpeg_bounded(slice, max_edge, max_alloc) {
+            EmbeddedPreviewOutcome::Decoded(decoded) => {
+                img_opt = Some(decoded);
+                break;
+            }
+            EmbeddedPreviewOutcome::LimitExceeded => {
+                return EmbeddedPreviewOutcome::LimitExceeded;
+            }
+            EmbeddedPreviewOutcome::NotFound => continue,
+        }
+    }
+    let Some(img) = img_opt else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
 
     let orientation = crate::metadata::exif_processing::read_exif(buf)
         .and_then(|exif| {
@@ -307,10 +562,76 @@ fn bounded_tiff_embedded_preview(
                 .get_uint(0)
         })
         .and_then(|o| rawler::Orientation::from_u16(o as u16));
-    Some(match orientation {
+    EmbeddedPreviewOutcome::Decoded(match orientation {
         Some(o) => crate::render::geometry::apply_orientation(img, o),
         None => img,
     })
+}
+
+/// Scans RAW containers (`.CR3`, `.RAF`, MakerNote-embedded previews, etc.) in
+/// a single linear `O(N)` pass for any embedded lossy JPEG frame header
+/// (`0xFFD8` followed by a valid `SOFn` segment) whose dimensions or decoded
+/// byte footprint exceed `(max_edge, max_alloc)`, before handing `buf` to
+/// `rawler`'s embedded preview extractor (which calls
+/// `image::load_from_memory_with_format` internally without limits).
+fn container_has_oversized_embedded_jpeg(buf: &[u8], max_edge: u32, max_alloc: u64) -> bool {
+    let mut seen_soi = false;
+    let mut i = 0usize;
+    while i + 1 < buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < buf.len() && buf[i] == 0xFF {
+            i += 1;
+        }
+        if i >= buf.len() {
+            break;
+        }
+        let marker = buf[i];
+        i += 1;
+        if marker == 0xD8 {
+            seen_soi = true;
+            continue;
+        }
+        if !seen_soi {
+            continue;
+        }
+        if let Some((w, h, comps, _)) = parse_lossy_sof_payload(marker, &buf[i..]) {
+            let est_bytes = u64::from(w)
+                .saturating_mul(u64::from(h))
+                .saturating_mul(u64::from(comps.max(3)));
+            if w == 0 || h == 0 || w > max_edge || h > max_edge || est_bytes > max_alloc {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_raw_embedded_preview_bounded(
+    buf: &[u8],
+    max_edge: u32,
+    max_alloc: u64,
+) -> Result<DynamicImage, &'static str> {
+    match bounded_tiff_embedded_preview(buf, max_edge, max_alloc) {
+        EmbeddedPreviewOutcome::Decoded(img) => return Ok(img),
+        EmbeddedPreviewOutcome::LimitExceeded => {
+            return Err("embedded preview exceeds supported dimensions");
+        }
+        EmbeddedPreviewOutcome::NotFound => {}
+    }
+    if container_has_oversized_embedded_jpeg(buf, max_edge, max_alloc) {
+        return Err("embedded preview exceeds supported dimensions");
+    }
+    let img =
+        crate::decode::raw_processing::extract_embedded_preview(buf).ok_or("no-local-preview")?;
+    let (w, h) = (img.width(), img.height());
+    let decoded_bytes = (img.as_bytes().len()) as u64;
+    if w == 0 || h == 0 || w > max_edge || h > max_edge || decoded_bytes > max_alloc {
+        return Err("embedded preview exceeds supported dimensions");
+    }
+    Ok(img)
 }
 
 fn encode_jpeg(img: DynamicImage) -> Result<Vec<u8>, String> {
@@ -351,18 +672,20 @@ pub fn preview_jpeg(virtual_path: &str, level: PreviewLevel) -> Result<Vec<u8>, 
             PreviewLevel::Local => {
                 if let Some(handle) = crate::sync::hooks::proxy_handle(&source) {
                     let bytes = read_bounded(&handle.dng_path)?;
-                    if let Some(preview) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            bounded_tiff_embedded_preview(
-                                &bytes,
-                                MAX_PROXY_EMBEDDED_EDGE,
-                                MAX_PROXY_EMBEDDED_ALLOC_BYTES,
-                            )
-                        }))
-                        .ok()
-                        .flatten()
-                    {
-                        return encode_jpeg(preview);
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        bounded_tiff_embedded_preview(
+                            &bytes,
+                            MAX_PROXY_EMBEDDED_EDGE,
+                            MAX_PROXY_EMBEDDED_ALLOC_BYTES,
+                        )
+                    })) {
+                        Ok(EmbeddedPreviewOutcome::Decoded(preview)) => {
+                            return encode_jpeg(preview);
+                        }
+                        Ok(EmbeddedPreviewOutcome::LimitExceeded) => {
+                            return Err("embedded preview exceeds supported dimensions".into());
+                        }
+                        Ok(EmbeddedPreviewOutcome::NotFound) | Err(_) => {}
                     }
                 }
                 // Fall back directly to the bucket's `_medium.jpg` thumbnail
@@ -388,12 +711,14 @@ pub fn preview_jpeg(virtual_path: &str, level: PreviewLevel) -> Result<Vec<u8>, 
         return Ok(bytes);
     }
     let preview = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        bounded_tiff_embedded_preview(&bytes, MAX_RAW_EMBEDDED_EDGE, MAX_RAW_EMBEDDED_ALLOC_BYTES)
-            .or_else(|| crate::decode::raw_processing::extract_embedded_preview(&bytes))
+        extract_raw_embedded_preview_bounded(
+            &bytes,
+            MAX_RAW_EMBEDDED_EDGE,
+            MAX_RAW_EMBEDDED_ALLOC_BYTES,
+        )
     }))
-    .ok()
-    .flatten()
-    .ok_or("no-local-preview")?;
+    .map_err(|_| "no-local-preview".to_string())?
+    .map_err(str::to_string)?;
     encode_jpeg(preview)
 }
 
@@ -425,7 +750,10 @@ pub async fn cull_preview(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_jpeg_bounded;
+    use super::{
+        EmbeddedPreviewOutcome, container_has_oversized_embedded_jpeg, decode_jpeg_bounded,
+        extract_raw_embedded_preview_bounded,
+    };
     use image::{DynamicImage, RgbImage};
 
     #[test]
@@ -436,14 +764,62 @@ mod tests {
             .encode_image(&img)
             .unwrap();
 
-        assert!(decode_jpeg_bounded(&jpeg, 64, 1 << 20).is_some());
+        assert!(matches!(
+            decode_jpeg_bounded(&jpeg, 64, 1 << 20),
+            EmbeddedPreviewOutcome::Decoded(_)
+        ));
         assert!(
-            decode_jpeg_bounded(&jpeg, 32, 1 << 20).is_none(),
-            "JPEG exceeding max_edge must be rejected before pixel decode"
+            matches!(
+                decode_jpeg_bounded(&jpeg, 32, 1 << 20),
+                EmbeddedPreviewOutcome::LimitExceeded
+            ),
+            "JPEG exceeding max_edge must return LimitExceeded before pixel decode"
         );
         assert!(
-            decode_jpeg_bounded(&jpeg, 64, 1024).is_none(),
-            "JPEG exceeding max_alloc must be rejected before pixel allocation"
+            matches!(
+                decode_jpeg_bounded(&jpeg, 64, 1024),
+                EmbeddedPreviewOutcome::LimitExceeded
+            ),
+            "JPEG exceeding max_alloc must return LimitExceeded before pixel allocation"
         );
+
+        // Container-wrapped oversized JPEG (e.g. non-TIFF CR3/RAF container),
+        // including extra fill bytes immediately after `0xFFD8` that `zune-jpeg`
+        // tolerates, is rejected before reaching `rawler`'s fallback decoder.
+        let mut padded_jpeg = vec![0xFF, 0xD8, 0x00];
+        padded_jpeg.extend_from_slice(&jpeg[2..]);
+        assert!(matches!(
+            decode_jpeg_bounded(&padded_jpeg, 32, 1 << 20),
+            EmbeddedPreviewOutcome::LimitExceeded
+        ));
+        let mut wrapped = b"NON_TIFF_RAW_CONTAINER_PREFIX_".to_vec();
+        wrapped.extend_from_slice(&padded_jpeg);
+        assert!(container_has_oversized_embedded_jpeg(&wrapped, 32, 1 << 20));
+        assert_eq!(
+            extract_raw_embedded_preview_bounded(&wrapped, 32, 1 << 20).unwrap_err(),
+            "embedded preview exceeds supported dimensions"
+        );
+
+        #[cfg(feature = "sync")]
+        {
+            // A TIFF/DNG whose embedded preview JPEG exceeds `max_edge` must
+            // fail closed as `LimitExceeded` instead of retrying through
+            // `rawler::extract_embedded_preview`.
+            let src = rrcloud_core::proxy::synthetic_proxy_dng_with_dims(
+                32,
+                24,
+                &rrcloud_core::as_shot::AsShotExposure {
+                    scene_referred: true,
+                    dng_baseline: None,
+                    highlight_preservation: 0.5,
+                },
+            );
+            let dng = rrcloud_core::proxy::generate_proxy(&src).unwrap().dng;
+            assert!(extract_raw_embedded_preview_bounded(&dng, 64, 1 << 20).is_ok());
+            assert_eq!(
+                extract_raw_embedded_preview_bounded(&dng, 16, 1 << 20).unwrap_err(),
+                "embedded preview exceeds supported dimensions"
+            );
+        }
     }
 }
