@@ -561,22 +561,37 @@ fn hash_decoded(hasher: &Hasher, encoded: &[u8]) -> Option<PixelHash> {
     Some(hasher.hash_image(&grey).as_bytes().to_vec())
 }
 
+/// The two bytes every complete JPEG ends with (the end-of-image marker).
+const JPEG_END: [u8; 2] = [0xFF, 0xD9];
+
 /// Reads a cached thumbnail, refusing anything that is not a small regular
-/// file.
+/// file holding a whole JPEG.
+///
+/// "Whole" matters because the grid writes these files in place
+/// (`fs::write`, and `fs::copy` for a stub's seeded thumbnail on Android)
+/// while detection may be reading them, and a killed app or a full disk
+/// leaves a cut-off file behind for good. The decoder accepts a cut-off
+/// JPEG and fills in the missing rows, which hashes far from the real
+/// picture and would split a burst. Both writers use the `image` encoder,
+/// whose output always ends with [`JPEG_END`], so a file without it is
+/// treated as not written yet: no pixels.
 fn read_thumbnail(path: &Path) -> Option<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMBNAIL_BYTES {
         return None;
     }
-    std::fs::read(path).ok()
+    let encoded = std::fs::read(path).ok()?;
+    encoded.ends_with(&JPEG_END).then_some(encoded)
 }
 
 /// Hashes keyed by thumbnail cache key. The key already folds in the path,
-/// the file's mtime, its adjustments and the render settings, so an entry
-/// can never describe stale pixels. It exists because the overlay gives up
-/// waiting after about a second and opens with single photos: the first call
-/// on a large shoot may finish too late to be used, and this makes the next
-/// open answer from memory instead of decoding every thumbnail again.
+/// the file's mtime, its adjustments and the render settings, and only a
+/// whole thumbnail is hashed ([`read_thumbnail`]), so an entry does not
+/// describe stale or half-written pixels. It exists because the overlay
+/// gives up waiting after about a second and opens with single photos: the
+/// first call on a large shoot may finish too late to be used, and this
+/// makes the next open answer from memory instead of decoding every
+/// thumbnail again.
 static HASH_MEMO: Lazy<Mutex<HashMap<String, PixelHash>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 

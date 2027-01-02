@@ -811,6 +811,43 @@ fn pixels_come_from_the_grids_thumbnail_cache_and_nowhere_else() {
     );
 }
 
+/// The grid writes thumbnails in place, so detection can read one that is
+/// only partly on disk. The decoder accepts a cut-off JPEG, and its hash is
+/// far from the real picture's; it must count as "no pixels" and must not be
+/// remembered, or the burst stays split for the rest of the session.
+#[test]
+fn a_partly_written_thumbnail_is_no_pixels_and_is_not_remembered() {
+    use rapidraw_lib::sync::cull_burst::thumbnail_cache_hash;
+    use rapidraw_lib::sync::{AppSettings, compute_thumbnail_cache_hash};
+
+    let library = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let settings = AppSettings::default();
+    let image = image_at(library.path(), "DSC_0001.jpg", 0);
+    let key = compute_thumbnail_cache_hash(&image, &[], &settings).expect("key");
+    let small = cache.path().join(format!("{key}_small.jpg"));
+
+    let img = image::GrayImage::from_fn(480, 320, |x, y| {
+        image::Luma([if (x / 60 + y / 40) % 2 == 0 { 220 } else { 40 }])
+    });
+    let mut thumb = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut thumb, 90)
+        .encode_image(&img)
+        .expect("encode");
+    assert!(thumb.ends_with(&[0xFF, 0xD9]), "encoder ends with EOI");
+
+    // Half the file, as a reader sees it in the middle of the grid's write.
+    fs::write(&small, &thumb[..thumb.len() / 2]).unwrap();
+    assert_eq!(thumbnail_cache_hash(&image, cache.path(), &settings), None);
+
+    // The write finishes under the same key: the real hash, not a memo of
+    // the half picture.
+    fs::write(&small, &thumb).unwrap();
+    let whole = hash_thumbnail(&thumb);
+    assert!(whole.is_some());
+    assert_eq!(thumbnail_cache_hash(&image, cache.path(), &settings), whole);
+}
+
 #[test]
 fn a_cache_key_that_needs_the_original_means_no_pixels() {
     use rapidraw_lib::sync::cull_burst::{cache_key_needs_original, thumbnail_cache_hash};

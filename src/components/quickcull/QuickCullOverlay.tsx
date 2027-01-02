@@ -159,6 +159,7 @@ export default function QuickCullOverlay() {
     useQuickCullStore();
   const imageList = useLibraryStore((s) => s.imageList);
   const imageRatings = useLibraryStore((s) => s.imageRatings);
+  const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const [stage, setStage] = useState<Size>({ w: 0, h: 0 });
   const [natural, setNatural] = useState<Size>({ w: 3, h: 2 });
@@ -548,8 +549,13 @@ export default function QuickCullOverlay() {
         handled();
         if (burst) stepFrame(-1);
       } else if (k === 'Enter') {
-        handled();
-        if (burst) leave();
+        // On a burst card Enter is "Next", once per press: a held key must not also leave the card after it has
+        // pressed a "Fix group" row, or run through several bursts. Anywhere else it keeps its default for a
+        // focused button of this overlay ("Done", "Undo last"), and is swallowed for anything focused underneath.
+        if (burst) {
+          handled();
+          if (!e.repeat) leave();
+        } else if (!rootRef.current?.contains(document.activeElement)) handled();
       } else if (k.toLowerCase() === 'g' && !mod) {
         handled();
         if (burst) set({ sheet: true });
@@ -647,7 +653,14 @@ export default function QuickCullOverlay() {
         : 'loading…';
 
   return (
-    <div className="fixed inset-0 z-[100] bg-black text-white flex flex-col select-none" role="dialog" aria-modal>
+    // The stage takes whatever height the bars leave, but never less than `min-h-[120px]`: in a window too short
+    // for that (a phone's split screen) the overlay scrolls, by dragging on a bar, rather than clipping the buttons.
+    <div
+      ref={rootRef}
+      className="fixed inset-0 z-[100] bg-black text-white flex flex-col select-none overflow-x-hidden overflow-y-auto"
+      role="dialog"
+      aria-modal
+    >
       {/* Top bar */}
       <div
         className={`flex items-center ${burst ? 'gap-2' : 'gap-3'} px-3 py-2 text-sm shrink-0`}
@@ -695,7 +708,7 @@ export default function QuickCullOverlay() {
       {/* Stage */}
       <div
         ref={stageRef}
-        className="relative flex-1 overflow-hidden touch-none"
+        className="relative flex-1 min-h-[120px] overflow-hidden touch-none"
         onPointerMoveCapture={(e) => (pointerPos.current = { x: e.clientX, y: e.clientY })}
         {...(done ? {} : gestures.handlers)}
       >
@@ -837,9 +850,10 @@ export default function QuickCullOverlay() {
             </div>
             {view.s > ZOOM_EPS && (
               // Zoom is held across the frames of a burst and swipes are off while zoomed, so the way back to fit
-              // must be a visible control, not only a double-tap.
+              // must be a visible control, not only a double-tap. It sits left of the "next frame" chevron's column,
+              // which it would cover on a short stage.
               <button
-                className="absolute top-2 right-2 min-h-11 px-3 flex items-center gap-1.5 rounded-xl bg-black/60 text-sm"
+                className="absolute top-2 right-14 min-h-11 px-3 flex items-center gap-1.5 rounded-xl bg-black/60 text-sm"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={reset}
                 aria-label="Fit picture to screen (Z)"
@@ -872,7 +886,7 @@ export default function QuickCullOverlay() {
         {loading && <div className="absolute bottom-3 left-1/2 -translate-x-1/2 text-xs text-white/70">Loading…</div>}
       </div>
 
-      {/* Burst card: filmstrip, then "Fix group" and the wide "Next". */}
+      {/* Burst card: filmstrip. */}
       {burst && (
         <>
           <BurstFilmstrip
@@ -883,106 +897,116 @@ export default function QuickCullOverlay() {
             onAdd={canAdd ? addNext : null}
             addAt={addAt}
           />
-          <div className="flex items-stretch gap-2 px-3 pt-1 shrink-0">
-            <button
-              className="min-h-12 px-3 flex items-center gap-1.5 rounded-xl bg-white/10 text-sm whitespace-nowrap"
-              onClick={() => set({ sheet: true })}
-              aria-label="Fix group (G)"
-            >
-              <Wrench size={18} />
-              Fix group
-            </button>
-            <button
-              className="min-h-12 flex-1 flex items-center justify-center gap-2 rounded-xl bg-white text-black font-medium"
-              onClick={leave}
-              aria-label="Next (Enter)"
-            >
-              Next
-              <ArrowRight size={18} />
-            </button>
-          </div>
         </>
       )}
 
-      {/* Single photo: start a burst by hand. */}
-      {!done && !comparing && !burst && (
-        <div className="flex justify-end px-3 shrink-0">
-          <button
-            className="min-h-11 px-3 flex items-center gap-1.5 rounded-xl bg-white/10 text-sm whitespace-nowrap disabled:opacity-30"
-            onClick={addNext}
-            disabled={!canAdd}
-            aria-label="Group with next photo (G)"
-            title="Show this photo and the next one together as a burst"
-          >
-            <Group size={18} />
-            Group with next
-          </button>
-        </div>
-      )}
-
-      {/* Bottom bar. On a burst card it is tighter, so five buttons stay on one row of a 360 px phone. */}
+      {/* The rows under the picture. Stacked normally; in a short window (a phone on its side) they share one row
+          when there is the width for it, which gives the height back to the picture. */}
       {!done && (
         <div
-          className={`flex items-center justify-center ${
-            burst ? 'gap-2 whitespace-nowrap [&>button]:px-2 [&>button]:min-w-11' : 'gap-4'
-          } px-3 py-3 shrink-0`}
+          className="flex flex-col shrink-0 [@media(max-height:480px)]:flex-row [@media(max-height:480px)]:flex-wrap [@media(max-height:480px)]:items-end [@media(max-height:480px)]:justify-center"
           style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
         >
-          <button
-            className="flex flex-col items-center gap-1 px-4 py-2 rounded-xl bg-amber-500/20 text-amber-300"
-            onClick={() => decide('archive')}
-            aria-label="Archive (←)"
-          >
-            <Archive size={22} />
-            <span className="text-xs">Archive</span>
-          </button>
-          <button
-            className="flex flex-col items-center gap-1 px-3 py-2 rounded-xl bg-white/10 disabled:opacity-30"
-            onClick={undoLast}
-            disabled={undo.length === 0}
-            aria-label="Undo (Ctrl+Z)"
-          >
-            <Undo2 size={20} />
-            <span className="text-xs">Undo</span>
-          </button>
-          <button
-            className="flex flex-col items-center gap-1 px-3 py-2 rounded-xl bg-white/10"
-            onClick={() => decide('skip')}
-            aria-label={burst ? 'Later: leave this burst (↑)' : 'Skip (↑)'}
-          >
-            <ChevronUp size={20} />
-            <span className="text-xs">{burst ? 'Later' : 'Skip'}</span>
-          </button>
-          {stub && best?.kind !== 'full' && (
-            <button
-              className="flex flex-col items-center gap-1 px-3 py-2 rounded-xl bg-sky-500/20 text-sky-300"
-              onClick={() => setRequested('full')}
-              aria-label="Load full original (downloads it)"
-              title="Downloads the original from the cloud (F)"
-            >
-              <CloudDownload size={20} />
-              <span className="text-xs">Load full</span>
-            </button>
+          {/* Burst card: "Fix group" and the wide "Next". */}
+          {burst && (
+            <div className="flex items-stretch gap-2 px-3 pt-1 shrink-0 [@media(max-height:480px)]:flex-1 [@media(max-height:480px)]:min-w-60">
+              <button
+                className="min-h-12 px-3 flex items-center gap-1.5 rounded-xl bg-white/10 text-sm whitespace-nowrap"
+                onClick={() => set({ sheet: true })}
+                aria-label="Fix group (G)"
+              >
+                <Wrench size={18} />
+                Fix group
+              </button>
+              <button
+                className="min-h-12 flex-1 flex items-center justify-center gap-2 rounded-xl bg-white text-black font-medium"
+                onClick={leave}
+                aria-label="Next (Enter)"
+              >
+                Next
+                <ArrowRight size={18} />
+              </button>
+            </div>
           )}
-          {smallPreview && best?.kind !== 'render' && (
-            <button
-              className="flex flex-col items-center gap-1 px-3 py-2 rounded-xl bg-sky-500/20 text-sky-300"
-              onClick={() => setRequested('render')}
-              aria-label="Render full resolution"
-              title="This raw's embedded preview is small; render the original at full resolution"
-            >
-              <Maximize size={20} />
-              <span className="text-xs">Full res</span>
-            </button>
+
+          {/* Single photo: start a burst by hand. */}
+          {!comparing && !burst && (
+            <div className="flex justify-end px-3 shrink-0">
+              <button
+                className="min-h-11 px-3 flex items-center gap-1.5 rounded-xl bg-white/10 text-sm whitespace-nowrap disabled:opacity-30"
+                onClick={addNext}
+                disabled={!canAdd}
+                aria-label="Group with next photo (G)"
+                title="Show this photo and the next one together as a burst"
+              >
+                <Group size={18} />
+                Group with next
+              </button>
+            </div>
           )}
-          <button
-            className="flex flex-col items-center gap-1 px-4 py-2 rounded-xl bg-green-500/20 text-green-300"
-            onClick={() => decide('keep')}
-            aria-label="Keep (→)"
+
+          {/* Bottom bar. On a burst card it is tighter, so five buttons stay on one row of a 360 px phone. */}
+          <div
+            className={`flex items-center justify-center ${
+              burst ? 'gap-2 whitespace-nowrap [&>button]:px-2 [&>button]:min-w-11' : 'gap-4'
+            } px-3 pt-3 shrink-0`}
           >
-            <Check size={22} />
-            <span className="text-xs">Keep</span>
-          </button>
+            <button
+              className="flex flex-col items-center gap-1 px-4 py-2 rounded-xl bg-amber-500/20 text-amber-300"
+              onClick={() => decide('archive')}
+              aria-label="Archive (←)"
+            >
+              <Archive size={22} />
+              <span className="text-xs">Archive</span>
+            </button>
+            <button
+              className="flex flex-col items-center gap-1 px-3 py-2 rounded-xl bg-white/10 disabled:opacity-30"
+              onClick={undoLast}
+              disabled={undo.length === 0}
+              aria-label="Undo (Ctrl+Z)"
+            >
+              <Undo2 size={20} />
+              <span className="text-xs">Undo</span>
+            </button>
+            <button
+              className="flex flex-col items-center gap-1 px-3 py-2 rounded-xl bg-white/10"
+              onClick={() => decide('skip')}
+              aria-label={burst ? 'Later: leave this burst (↑)' : 'Skip (↑)'}
+            >
+              <ChevronUp size={20} />
+              <span className="text-xs">{burst ? 'Later' : 'Skip'}</span>
+            </button>
+            {stub && best?.kind !== 'full' && (
+              <button
+                className="flex flex-col items-center gap-1 px-3 py-2 rounded-xl bg-sky-500/20 text-sky-300"
+                onClick={() => setRequested('full')}
+                aria-label="Load full original (downloads it)"
+                title="Downloads the original from the cloud (F)"
+              >
+                <CloudDownload size={20} />
+                <span className="text-xs">Load full</span>
+              </button>
+            )}
+            {smallPreview && best?.kind !== 'render' && (
+              <button
+                className="flex flex-col items-center gap-1 px-3 py-2 rounded-xl bg-sky-500/20 text-sky-300"
+                onClick={() => setRequested('render')}
+                aria-label="Render full resolution"
+                title="This raw's embedded preview is small; render the original at full resolution"
+              >
+                <Maximize size={20} />
+                <span className="text-xs">Full res</span>
+              </button>
+            )}
+            <button
+              className="flex flex-col items-center gap-1 px-4 py-2 rounded-xl bg-green-500/20 text-green-300"
+              onClick={() => decide('keep')}
+              aria-label="Keep (→)"
+            >
+              <Check size={22} />
+              <span className="text-xs">Keep</span>
+            </button>
+          </div>
         </div>
       )}
 

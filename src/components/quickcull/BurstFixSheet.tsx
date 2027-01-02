@@ -34,7 +34,7 @@ const Row = ({
   <button
     type="button"
     data-row
-    className="w-full min-h-[60px] flex items-center gap-3 px-4 py-2 rounded-xl bg-white/10 text-left disabled:opacity-40"
+    className="w-full min-h-[60px] shrink-0 flex items-center gap-3 px-4 py-2 rounded-xl bg-white/10 text-left disabled:opacity-40"
     onClick={onClick}
     disabled={disabled}
   >
@@ -74,7 +74,9 @@ export default function BurstFixSheet({
         return;
       }
       if (e.key !== 'Tab') return;
-      const stops = [...(dialog.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])];
+      const stops = [
+        ...(dialog.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled):not([tabindex="-1"])') ?? []),
+      ];
       if (stops.length === 0) return;
       const at = stops.indexOf(document.activeElement as HTMLButtonElement);
       const to = e.shiftKey ? (at <= 0 ? stops.length - 1 : at - 1) : at < 0 || at === stops.length - 1 ? 0 : at + 1;
@@ -88,14 +90,17 @@ export default function BurstFixSheet({
     };
   }, []);
   return (
-    <div ref={dialog} className="absolute inset-0 z-10 flex flex-col justify-end" role="dialog" aria-label="Fix group">
-      <button type="button" className="flex-1 bg-black/60" onClick={onClose} aria-label="Close" />
+    // `fixed`, not `absolute`: the overlay scrolls in a very short window, and the sheet must cover the screen, not
+    // the scrolled content. In a window shorter than the sheet the rows scroll under the header, so Cancel stays
+    // in reach and no row is cut off.
+    <div ref={dialog} className="fixed inset-0 z-10 flex flex-col justify-end" role="dialog" aria-label="Fix group">
+      <button type="button" tabIndex={-1} className="flex-1 bg-black/60" onClick={onClose} aria-label="Close" />
       <div
         ref={rows}
-        className="bg-neutral-900 rounded-t-2xl px-3 pt-3 flex flex-col gap-2"
+        className="max-h-full overflow-y-auto scroll-pt-16 bg-neutral-900 rounded-t-2xl px-3 flex flex-col gap-2"
         style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
       >
-        <div className="flex items-center justify-between pl-1">
+        <div className="sticky top-0 z-10 shrink-0 flex items-center justify-between pl-1 pt-3 bg-neutral-900">
           <p className="text-sm text-white/70">
             Fix group · frame {frameNumber} / {frameCount}
           </p>
