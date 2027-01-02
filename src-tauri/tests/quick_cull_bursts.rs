@@ -751,6 +751,16 @@ fn listing(dir: &Path) -> Vec<(String, u64, SystemTime)> {
     entries
 }
 
+/// Leaves the sidecar the grid leaves after making a thumbnail: EXIF stored,
+/// no adjustments.
+fn store_exif(image: &str) {
+    fs::write(
+        format!("{image}.rrdata"),
+        r#"{"exif":{"Make":"NIKON CORPORATION","Model":"NIKON Z 8"}}"#,
+    )
+    .unwrap();
+}
+
 #[test]
 fn pixels_come_from_the_grids_thumbnail_cache_and_nowhere_else() {
     use rapidraw_lib::sync::cull_burst::thumbnail_cache_hash;
@@ -762,11 +772,16 @@ fn pixels_come_from_the_grids_thumbnail_cache_and_nowhere_else() {
     let cached = image_at(library.path(), "DSC_0001.jpg", 0);
     let medium_only = image_at(library.path(), "DSC_0002.jpg", 100);
     let uncached = image_at(library.path(), "DSC_0003.jpg", 200);
+    // The grid stores a frame's EXIF when it makes the thumbnail; a frame
+    // without it would be refused (see the cache-key test below).
+    for path in [&cached, &medium_only, &uncached] {
+        store_exif(path);
+    }
 
     // Plant thumbnails under the key the grid itself computes for an
-    // unedited image (no sidecar: empty adjustments).
+    // unedited image (a sidecar with EXIF and no adjustments).
     let thumb = jpeg(|x, y| if (x / 24 + y / 16) % 2 == 0 { 220 } else { 40 });
-    let key = |path: &str| compute_thumbnail_cache_hash(path, &[], &settings).expect("key");
+    let key = |path: &str| compute_thumbnail_cache_hash(path, b"null", &settings).expect("key");
     let small = cache.path().join(format!("{}_small.jpg", key(&cached)));
     fs::write(&small, &thumb).unwrap();
     fs::write(
@@ -800,6 +815,7 @@ fn pixels_come_from_the_grids_thumbnail_cache_and_nowhere_else() {
     // mtime gives the image a new cache key, so the in-process memo of the
     // good hash above cannot answer for it.
     let touched = image_at(library.path(), "DSC_0001.jpg", 5_000);
+    store_exif(&touched);
     fs::write(
         cache.path().join(format!("{}_small.jpg", key(&touched))),
         b"not a jpeg",
@@ -824,7 +840,8 @@ fn a_partly_written_thumbnail_is_no_pixels_and_is_not_remembered() {
     let cache = tempfile::tempdir().unwrap();
     let settings = AppSettings::default();
     let image = image_at(library.path(), "DSC_0001.jpg", 0);
-    let key = compute_thumbnail_cache_hash(&image, &[], &settings).expect("key");
+    store_exif(&image);
+    let key = compute_thumbnail_cache_hash(&image, b"null", &settings).expect("key");
     let small = cache.path().join(format!("{key}_small.jpg"));
 
     let img = image::GrayImage::from_fn(480, 320, |x, y| {
@@ -867,20 +884,28 @@ fn a_cache_key_that_needs_the_original_means_no_pixels() {
 
     let image = image_at(library.path(), "DSC_0001.jpg", 0);
     let thumb = jpeg(|x, y| if (x / 24 + y / 16) % 2 == 0 { 220 } else { 40 });
-    for settings in [&plain, &per_camera] {
-        let key = compute_thumbnail_cache_hash(&image, &[], settings).expect("key");
-        fs::write(cache.path().join(format!("{key}_small.jpg")), &thumb).unwrap();
+    for adjustments in [&[][..], b"null"] {
+        for settings in [&plain, &per_camera] {
+            let key = compute_thumbnail_cache_hash(&image, adjustments, settings).expect("key");
+            fs::write(cache.path().join(format!("{key}_small.jpg")), &thumb).unwrap();
+        }
     }
 
-    assert!(!cache_key_needs_original(Path::new(&image), &plain));
-    assert!(thumbnail_cache_hash(&image, cache.path(), &plain).is_some());
-    // No EXIF sidecar beside the image: finding the camera would mean
-    // opening the original, so the frame simply has no pixels.
-    assert!(cache_key_needs_original(Path::new(&image), &per_camera));
-    assert_eq!(
-        thumbnail_cache_hash(&image, cache.path(), &per_camera),
-        None
-    );
+    // No stored EXIF beside the image: if per-camera rules are live, finding
+    // the camera means opening the original. Whether they are live is
+    // upstream's own state (a rule can be saved while detection runs on an
+    // older snapshot), so the frame has no pixels under either snapshot.
+    for settings in [&plain, &per_camera] {
+        assert!(cache_key_needs_original(Path::new(&image), settings));
+        assert_eq!(thumbnail_cache_hash(&image, cache.path(), settings), None);
+    }
+    // With the EXIF the grid stores when it makes a thumbnail, the lookup is
+    // a plain sidecar read and the frame has its pixels.
+    store_exif(&image);
+    for settings in [&plain, &per_camera] {
+        assert!(!cache_key_needs_original(Path::new(&image), settings));
+        assert!(thumbnail_cache_hash(&image, cache.path(), settings).is_some());
+    }
     // A zero-byte stub is never read by upstream either, so it is exempt.
     let stub = library.path().join("DSC_0002.jpg");
     fs::write(&stub, b"").unwrap();

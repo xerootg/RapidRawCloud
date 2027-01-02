@@ -622,17 +622,14 @@ enum ExifLookup {
 /// skips them, so this mirrors its decisions step by step and reports
 /// [`ExifLookup::WouldWrite`] wherever it would write.
 ///
-/// `probe_cache` runs upstream's EXIF cache probe (`get_exif_from_rrcache`)
-/// for real, which is the only way to tell [`ExifLookup::Found`] from
+/// Upstream's EXIF cache probe (`get_exif_from_rrcache`) is run for real:
+/// it is the only way to tell [`ExifLookup::Found`] from
 /// [`ExifLookup::Missing`] for an image whose EXIF is not in its `.rrdata`.
 /// The probe never touches the library folder, but it is not free of side
 /// effects: it drops an entry whose image has since changed, and upstream's
-/// flush thread then rewrites that folder's JSON in the app cache directory.
-/// So it is only run where the answer is needed (per-camera develop
-/// defaults, where upstream runs the same probe anyway). Without it the
-/// cache counts as a miss, which errs towards [`ExifLookup::WouldWrite`]
-/// for an image that has both a cache entry and a legacy `.rrexif`.
-fn exif_lookup(source: &Path, probe_cache: bool) -> ExifLookup {
+/// flush thread then rewrites that folder's JSON in the app cache directory
+/// (the same thing listing the folder does).
+fn exif_lookup(source: &Path) -> ExifLookup {
     use crate::metadata::exif_processing::get_rrexif_path;
     use crate::metadata::sidecar::{ImageMetadata, get_primary_sidecar_path};
 
@@ -660,7 +657,7 @@ fn exif_lookup(source: &Path, probe_cache: bool) -> ExifLookup {
             }
         }
     }
-    if probe_cache && crate::metadata::exif_cache::get_exif_from_rrcache(source).is_some() {
+    if crate::metadata::exif_cache::get_exif_from_rrcache(source).is_some() {
         return ExifLookup::Found;
     }
     let migrates_legacy = std::fs::read_to_string(get_rrexif_path(source))
@@ -685,29 +682,26 @@ fn exif_lookup(source: &Path, probe_cache: bool) -> ExifLookup {
 /// lookup would write is refused under every setting, not only when the
 /// snapshot has per-camera rules.
 ///
-/// *Reading the original* does depend on them. The key folds in the develop
-/// defaults, and with per-camera rules configured upstream finds the camera
-/// in the image's EXIF: from the EXIF sidecar or cache when there is one,
-/// otherwise by mapping the original and parsing it (a 100 MP raw per frame,
-/// for every frame of a numbered library). A stub with nothing to look up is
-/// exempt: upstream does not read a zero-byte placeholder, and its seeded
-/// thumbnail is the whole point. This half follows the snapshot, so a first
-/// per-camera rule saved in the middle of a run can still make upstream
-/// parse the EXIF of originals that run reaches afterwards; that is a read,
-/// once per file, and the next run sees the rule.
+/// *Reading the original* is refused the same way, for the same reason.
+/// The key folds in the develop defaults, and with per-camera rules
+/// configured upstream finds the camera in the image's EXIF: from the EXIF
+/// sidecar or cache when there is one, otherwise by mapping the original
+/// and parsing it (a 100 MP raw per frame, for every frame of a numbered
+/// library). Whether rules are configured is again upstream's live state,
+/// not `settings`, so a local frame with no stored EXIF is refused under
+/// every setting. That costs little: the grid stores a frame's EXIF when it
+/// reads the file to make the thumbnail this module is about to look for,
+/// so a frame with pixels to offer nearly always has it. A stub with
+/// nothing to look up is exempt: upstream does not read a zero-byte
+/// placeholder, and its seeded thumbnail is the whole point.
 pub fn cache_key_needs_original(
     source: &Path,
-    settings: &crate::app::settings::AppSettings,
+    _settings: &crate::app::settings::AppSettings,
 ) -> bool {
-    let defaults = &settings.develop_defaults;
-    let per_camera = !defaults.cameras.is_empty()
-        && (defaults.apply_to_non_raw || crate::decode::formats::is_raw_file(source));
-    match exif_lookup(source, per_camera) {
+    match exif_lookup(source) {
         ExifLookup::Found => false,
         ExifLookup::WouldWrite => true,
-        ExifLookup::Missing => {
-            per_camera && std::fs::metadata(source).is_ok_and(|meta| meta.len() > 0)
-        }
+        ExifLookup::Missing => std::fs::metadata(source).is_ok_and(|meta| meta.len() > 0),
     }
 }
 
