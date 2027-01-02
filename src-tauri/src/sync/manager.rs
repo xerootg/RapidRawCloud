@@ -1832,8 +1832,8 @@ mod imp {
         BackendProfile, CANCEL_POLL_INTERVAL, CancelFlag, ExpectedDownload, PreviewFetch,
         PreviewLeaseSet, ThumbFetch, TransferConfig, TransferError, admit_local_proxy,
         bucket_key_for, download_item, enforce_preview_store_budget_reporting_with_leases,
-        fetch_stub_medium_thumb, fetch_stub_preview_cancellable, fetch_stub_small_thumb,
-        fetch_stub_thumbs, install_cached_stub_preview, local_target_path,
+        fetch_stub_medium_thumb, fetch_stub_preview, fetch_stub_preview_cancellable,
+        fetch_stub_small_thumb, fetch_stub_thumbs, install_cached_stub_preview, local_target_path,
         preview_budget_remaining, preview_store_usage_bytes, probe_backend, pump_downloads,
         pump_stub_previews_budgeted_with_leases, pump_stub_thumbs_budgeted, pump_uploads,
         repair_stub_state_drift, stored_backend_profile, stub_preview_path, stub_preview_present,
@@ -3451,13 +3451,14 @@ mod imp {
             match rrcloud_core::proxy::read_as_shot_exposure_from_path(&dng_path) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    let prev_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                    if rrcloud_core::transfer::invalidate_cached_stub_preview_version(
-                        &dng_path,
-                        Some(&file),
-                        true,
-                    ) {
-                        self.note_preview_bytes_delta(0, prev_len);
+                    let (_, reclaimed) =
+                        rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+                            &dng_path,
+                            Some(&file),
+                            true,
+                        );
+                    if reclaimed > 0 {
+                        self.note_preview_bytes_delta(0, reclaimed);
                     }
                     return None;
                 }
@@ -3649,13 +3650,14 @@ mod imp {
                     && match Self::check_proxy_exposure(&dng_path, path) {
                         ProxyExposureCheck::Fresh => true,
                         ProxyExposureCheck::ConfirmedStale => {
-                            let prev_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                            if rrcloud_core::transfer::invalidate_cached_stub_preview_version(
-                                &dng_path,
-                                Some(&file),
-                                true,
-                            ) {
-                                self.note_preview_bytes_delta(0, prev_len);
+                            let (_, reclaimed) =
+                                rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+                                    &dng_path,
+                                    Some(&file),
+                                    true,
+                                );
+                            if reclaimed > 0 {
+                                self.note_preview_bytes_delta(0, reclaimed);
                             }
                             false
                         }
@@ -3760,6 +3762,7 @@ mod imp {
             cid: &ContentId,
             alias_path: &Path,
             image_path: &Path,
+            replaced_file: bool,
         ) {
             if let Ok(mut map) = self.seeded_medium_aliases.lock() {
                 map.insert(
@@ -3767,11 +3770,12 @@ mod imp {
                     (cid.clone(), image_path.to_path_buf()),
                 );
             }
-            rrcloud_core::transfer::record_seeded_medium_alias_locked(
+            let _ = rrcloud_core::transfer::record_seeded_medium_alias_with_gen_locked(
                 &self.thumb_store_dir(),
                 cid,
                 alias_path,
                 Some(image_path),
+                replaced_file,
             );
         }
 
@@ -3810,9 +3814,15 @@ mod imp {
                 return;
             };
             let mut alias_paths = Vec::with_capacity(evicted.len());
+            let mut evicted_entries = Vec::with_capacity(evicted.len());
             let mut image_paths = Vec::new();
             for item in evicted {
-                alias_paths.push(item.alias_path.to_string_lossy().into_owned());
+                let alias_str = item.alias_path.to_string_lossy().into_owned();
+                evicted_entries.push(serde_json::json!({
+                    "aliasPath": alias_str,
+                    "generation": item.generation,
+                }));
+                alias_paths.push(alias_str);
                 if let Some(img) = item.image_path {
                     image_paths.push(img.to_string_lossy().into_owned());
                 }
@@ -3820,6 +3830,7 @@ mod imp {
             let _ = app.emit(
                 "sync-medium-thumbnails-evicted",
                 serde_json::json!({
+                    "evicted": evicted_entries,
                     "aliasPaths": alias_paths,
                     "imagePaths": image_paths,
                 }),
@@ -3913,9 +3924,14 @@ mod imp {
                             Some(thumbs_dir),
                             &alias_path,
                         );
+                        let generation =
+                            rrcloud_core::transfer::retire_medium_alias_generation_locked(
+                                &alias_path,
+                            );
                         unlinked.then(|| rrcloud_core::transfer::EvictedMediumAlias {
                             alias_path: alias_path.clone(),
                             image_path: Some(image_path),
+                            generation,
                         })
                     })
                 {
@@ -3968,9 +3984,14 @@ mod imp {
                             Some(thumbs_dir),
                             &alias_path,
                         );
+                        let generation =
+                            rrcloud_core::transfer::retire_medium_alias_generation_locked(
+                                &alias_path,
+                            );
                         unlinked.then(|| rrcloud_core::transfer::EvictedMediumAlias {
                             alias_path: alias_path.clone(),
                             image_path: Some(image_path),
+                            generation,
                         })
                     })
                 {
@@ -4025,9 +4046,14 @@ mod imp {
                                     Some(thumbs_dir),
                                     &path,
                                 );
+                                let generation =
+                                    rrcloud_core::transfer::retire_medium_alias_generation_locked(
+                                        &path,
+                                    );
                                 return Some(rrcloud_core::transfer::EvictedMediumAlias {
                                     alias_path: path.clone(),
                                     image_path: live_owner.map(|(_, img)| img),
+                                    generation,
                                 });
                             }
                             None
@@ -4185,13 +4211,43 @@ mod imp {
             }
         }
 
-        /// Returns `true` when `dng_path` lacks a valid, up-to-date as-shot
-        /// exposure record for the resident original at `image_path` (§4.4).
-        fn proxy_exposure_is_stale(dng_path: &Path, image_path: &Path) -> bool {
-            !matches!(
-                Self::check_proxy_exposure(dng_path, image_path),
-                ProxyExposureCheck::Fresh
-            )
+        fn try_fetch_fresh_remote_proxy_for_eviction(
+            &self,
+            previews_dir: &Path,
+            dng_path: &Path,
+            image_path: &Path,
+            content_id: &ContentId,
+        ) {
+            let mut s3_config = self.s3.config().clone();
+            s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
+            s3_config.request_timeout = Some(std::time::Duration::from_secs(30));
+            let bucket = self.bucket.clone();
+            let dir_dl = previews_dir.to_path_buf();
+            let cid_dl = content_id.clone();
+            let fetched = run_blocking(async move {
+                let s3 = S3Client::new(s3_config).map_err(se)?;
+                fetch_stub_preview(&s3, &bucket, &dir_dl, &cid_dl)
+                    .await
+                    .map_err(se)
+            });
+            if matches!(fetched, Ok(PreviewFetch::Fetched)) {
+                let added = std::fs::metadata(dng_path).map(|m| m.len()).unwrap_or(0);
+                self.note_preview_bytes_delta(added, 0);
+                if matches!(
+                    Self::check_proxy_exposure(dng_path, image_path),
+                    ProxyExposureCheck::ConfirmedStale
+                ) {
+                    let (_, reclaimed) =
+                        rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+                            dng_path, None, true,
+                        );
+                    if reclaimed > 0 {
+                        self.note_preview_bytes_delta(0, reclaimed);
+                    }
+                } else {
+                    self.enforce_preview_budget_on_open(content_id);
+                }
+            }
         }
 
         /// §4.3 importing-client generation: decode the local original at
@@ -4246,18 +4302,40 @@ mod imp {
                 if !refresh_stale {
                     return Ok(true);
                 }
-                if !Self::proxy_exposure_is_stale(&dng_path, image_path) {
-                    return Ok(true);
+                match Self::check_proxy_exposure(&dng_path, image_path) {
+                    ProxyExposureCheck::Fresh => return Ok(true),
+                    ProxyExposureCheck::UnverifiedIo => return Ok(false),
+                    ProxyExposureCheck::ConfirmedStale => {}
                 }
                 // The cached preview predates the current exposure record:
                 // check Low-RAM, available-RAM, and MemoryBudget admission
-                // BEFORE reading or decoding the full original RAW, and report
-                // `Ok(false)` when refresh cannot run so eviction is deferred.
-                let Some(res) = self.try_reserve_proxy_generation_ram(image_path, &record, None)
-                else {
-                    return Ok(false);
-                };
-                _refresh_mem_reservation = res;
+                // BEFORE reading or decoding the full original RAW. When local
+                // regeneration cannot run (e.g. Low-RAM mode permanently leaves
+                // proxy derivation to the worker), discard the confirmed-stale
+                // local preview, pull any fresh worker preview from S3, and let
+                // verified original eviction proceed under the same policy as
+                // an original without a cached preview.
+                match self.try_reserve_proxy_generation_ram(image_path, &record, None) {
+                    Some(res) => {
+                        _refresh_mem_reservation = res;
+                    }
+                    None => {
+                        let (_, reclaimed) =
+                            rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+                                &dng_path, None, false,
+                            );
+                        if reclaimed > 0 {
+                            self.note_preview_bytes_delta(0, reclaimed);
+                        }
+                        self.try_fetch_fresh_remote_proxy_for_eviction(
+                            &dir,
+                            &dng_path,
+                            image_path,
+                            &content_id,
+                        );
+                        return Ok(true);
+                    }
+                }
             } else if refresh_stale {
                 return Ok(true);
             }
@@ -5063,7 +5141,7 @@ mod imp {
                     let p =
                         self.link_thumb_into_cache_at(&durable, &target, cache_thumbnails_dir)?;
                     if let Some(ref cid) = parsed_cid {
-                        self.note_seeded_medium_alias_locked(cid, &p, image_path);
+                        self.note_seeded_medium_alias_locked(cid, &p, image_path, true);
                     }
                     Ok::<PathBuf, SyncError>(p)
                 })?
@@ -5279,7 +5357,9 @@ mod imp {
                             rrcloud_core::transfer::with_medium_alias_lock(&target, || {
                                 if !force_regenerate && target.is_file() {
                                     crate::app::storage::mark_used(&target);
-                                    self.note_seeded_medium_alias_locked(&cid, &target, image_path);
+                                    self.note_seeded_medium_alias_locked(
+                                        &cid, &target, image_path, false,
+                                    );
                                     target.clone()
                                 } else {
                                     match self.link_thumb_into_cache_at(
@@ -5289,7 +5369,7 @@ mod imp {
                                     ) {
                                         Ok(p) => {
                                             self.note_seeded_medium_alias_locked(
-                                                &cid, &p, image_path,
+                                                &cid, &p, image_path, true,
                                             );
                                             p
                                         }
@@ -6056,6 +6136,10 @@ mod imp {
             let thumbs_dir = self.thumb_store_dir();
             let budget_bytes = self.preview_budget_bytes();
 
+            #[cfg(unix)]
+            let pre_pump_inodes = Self::snapshot_medium_inodes(&thumbs_dir, &previews_dir);
+            let mut pump_evicted_mediums = false;
+
             // §4.3: an unpinned stub's budgeted `_medium.jpg` is fetched only
             // inside the `preview_prefetch_months` recency window, the same
             // rule the smart-preview pump below applies (zero means pinned
@@ -6076,6 +6160,7 @@ mod imp {
                 .await
                 {
                     Ok(summary) => {
+                        pump_evicted_mediums |= !summary.evicted_medium_stems.is_empty();
                         if !summary.fetched.is_empty() || summary.not_published > 0 {
                             log::info!(
                                 "stub thumbs: fetched {} set(s), {} not published yet",
@@ -6110,9 +6195,6 @@ mod imp {
                 } else {
                     STUB_PREVIEWS_PER_CYCLE
                 };
-                #[cfg(unix)]
-                let pre_pump_inodes = Self::snapshot_medium_inodes(&thumbs_dir, &previews_dir);
-                let mut pump_evicted_mediums = false;
                 match pump_stub_previews_budgeted_with_leases(
                     &self.db,
                     self.s3.as_ref(),
@@ -6128,7 +6210,7 @@ mod imp {
                 .await
                 {
                     Ok(summary) => {
-                        pump_evicted_mediums = !summary.evicted_medium_stems.is_empty();
+                        pump_evicted_mediums |= !summary.evicted_medium_stems.is_empty();
                         if !summary.fetched.is_empty() || summary.not_published > 0 {
                             log::info!(
                                 "stub previews: prefetched {} proxy(s), {} not published yet",

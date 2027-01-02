@@ -531,20 +531,15 @@ pub fn invalidate_proxy_handle(handle: &ProxyHandle) {
 pub fn invalidate_proxy_handle_with(handle: &ProxyHandle, confirmed_invalid: bool) {
     #[cfg(feature = "sync")]
     {
-        let prev_len = handle
-            ._open_file
-            .as_deref()
-            .and_then(|f| f.metadata().ok())
-            .or_else(|| std::fs::metadata(&handle.dng_path).ok())
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if rrcloud_core::transfer::invalidate_cached_stub_preview_version(
+        let (_, reclaimed) = rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
             &handle.dng_path,
             handle._open_file.as_deref(),
             confirmed_invalid,
-        ) && let Some(mgr) = super::global_manager()
+        );
+        if reclaimed > 0
+            && let Some(mgr) = super::global_manager()
         {
-            mgr.note_cached_preview_removed(prev_len);
+            mgr.note_cached_preview_removed(reclaimed);
         }
     }
     #[cfg(not(feature = "sync"))]
@@ -874,6 +869,52 @@ pub fn stub_thumbnails(
 /// Refreshes the durable `_medium.jpg` thumbnail's LRU mtime when `image_path`
 /// is a cloud stub served through the thumbnail worker's disk-cache hit path
 /// (`library/thumbnails.rs`). Fast no-op for non-stubs and when `sync` is off.
+/// Returns `true` for transient decode cancellations that must not be persisted
+/// in the video engine's `failed_stills` failure cache.
+pub fn is_transient_still_decode_error(error: &str) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        error.eq_ignore_ascii_case("load cancelled") || error.contains("Load cancelled")
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Validates a thumbnail worker disk-cache hit on `medium_path` under the
+/// per-alias lock, refreshes any durable stub medium thumbnail mtime for
+/// `image_path`, and ensures `medium_path`'s live generation is initialized
+/// (returning `false` if `medium_path` was unlinked concurrently).
+pub fn note_thumbnail_cache_hit(image_path: &Path, medium_path: &Path) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        imp::touch_stub_medium_thumb(image_path);
+        rrcloud_core::transfer::ensure_medium_alias_generation(medium_path)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (image_path, medium_path);
+        true
+    }
+}
+
+/// Monotonic generation token for `medium_path` attached to
+/// `thumbnail-generated` payloads so delayed `sync-medium-thumbnails-evicted`
+/// notifications never clear a newer recreation at the same cache path.
+pub fn medium_thumbnail_generation(medium_path: &Path) -> Option<u64> {
+    #[cfg(feature = "sync")]
+    {
+        rrcloud_core::transfer::current_medium_alias_generation(medium_path)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = medium_path;
+        None
+    }
+}
+
 pub fn touch_stub_medium_thumb(image_path: &Path) {
     #[cfg(feature = "sync")]
     {
@@ -1672,6 +1713,7 @@ mod imp {
             } else {
                 rrcloud_core::transfer::clear_seeded_medium_alias_locked(None, medium_path);
             }
+            let _ = rrcloud_core::transfer::bump_medium_alias_generation_locked(medium_path);
         });
     }
 

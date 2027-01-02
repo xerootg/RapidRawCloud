@@ -3346,5 +3346,187 @@ async fn worker_reconciliation_regenerates_legacy_preview_without_as_shot_record
         alias_keep.is_file(),
         "targeted stem pruning must leave unrelated aliases untouched"
     );
+    assert!(
+        targeted[0].generation > 0,
+        "evicted alias notification must carry a non-zero generation"
+    );
+    let evicted_gen = targeted[0].generation;
+    std::fs::write(&alias_evict, vec![6u8; 1024]).unwrap();
+    rrcloud_core::transfer::record_seeded_medium_alias(thumbs_dir.path(), &zb_cid, &alias_evict);
+    let recreated_gen =
+        rrcloud_core::transfer::current_medium_alias_generation(&alias_evict).expect("gen");
+    assert!(
+        recreated_gen > evicted_gen,
+        "recreated alias generation ({recreated_gen}) must exceed evicted generation ({evicted_gen})"
+    );
     let _ = rrcloud_core::transfer::drain_evicted_medium_aliases(thumbs_dir.path());
+
+    // `invalidate_cached_stub_preview_reclaimed` returns `(false, 0)` on a
+    // deletion failure (e.g. non-removable directory at `dng_path`) rather than
+    // claiming bytes were unlinked.
+    let unremovable_dng = previews_dir
+        .path()
+        .join(format!("{}_dir.pxy.dng", cid.as_str()));
+    std::fs::create_dir_all(&unremovable_dng).unwrap();
+    assert_eq!(
+        rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+            &unremovable_dng,
+            None,
+            true,
+        ),
+        (false, 0),
+        "failed remove_file must not report invalidation or subtract bytes"
+    );
+    std::fs::remove_dir(&unremovable_dng).unwrap();
+}
+
+#[tokio::test]
+async fn thumb_pump_replaces_older_unpinned_mediums_and_remote_size_hints_expire_after_shrink() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("thumb-replace-and-hint-expiry");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+    let now_unix = 1_800_000_000i64;
+
+    // 1. Seed an older unpinned stub whose 300-byte `_medium.jpg` fills a
+    // 350-byte budget, then add a newer unpinned stub with a 300-byte
+    // `_medium.jpg`: `pump_stub_thumbs_budgeted` must fetch the newer medium
+    // thumbnail and evict the older unpinned one to stay within budget.
+    let cid_old = seed_stub(&db, "2026/older.NEF", now_unix - 3_600, false);
+    for (cid, med_len) in [(&cid_old, 300usize)] {
+        s3.put_object(
+            &bucket,
+            &thumb_key(cid, ThumbSize::Small),
+            Bytes::from_static(b"small"),
+            &opts,
+        )
+        .await
+        .unwrap();
+        s3.put_object(
+            &bucket,
+            &thumb_key(cid, ThumbSize::Medium),
+            Bytes::from(vec![1u8; med_len]),
+            &opts,
+        )
+        .await
+        .unwrap();
+    }
+    let ts1 = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 350)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ts1.failed.is_empty());
+    assert!(stub_thumb_path(thumbs.path(), &cid_old, ThumbSize::Medium).is_file());
+
+    let cid_new = seed_stub(&db, "2026/newer.NEF", now_unix, false);
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid_new, ThumbSize::Small),
+        Bytes::from_static(b"small"),
+        &opts,
+    )
+    .await
+    .unwrap();
+    // First publish an oversized 600-byte medium thumb so `.medsize` is written.
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid_new, ThumbSize::Medium),
+        Bytes::from(vec![2u8; 600]),
+        &opts,
+    )
+    .await
+    .unwrap();
+    let ts_over = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 350)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ts_over.failed.is_empty());
+    let new_med_hint = thumbs.path().join(format!("{}.medsize", cid_new.as_str()));
+    assert!(new_med_hint.is_file(), "oversized medium writes .medsize");
+    assert!(!stub_thumb_path(thumbs.path(), &cid_new, ThumbSize::Medium).exists());
+
+    // Worker replaces `cid_new`'s medium thumb with a smaller 300-byte version,
+    // and `.medsize` ages past `STUB_THUMB_RETRY_AFTER`: remote prefetch must
+    // revalidate, install `cid_new`'s medium thumb, and evict `cid_old`!
+    s3.put_object(
+        &bucket,
+        &thumb_key(&cid_new, ThumbSize::Medium),
+        Bytes::from(vec![3u8; 300]),
+        &opts,
+    )
+    .await
+    .unwrap();
+    rrcloud_core::mtime::set_mtime(
+        &new_med_hint,
+        std::time::SystemTime::now()
+            - rrcloud_core::transfer::STUB_THUMB_RETRY_AFTER
+            - Duration::from_secs(5),
+    )
+    .unwrap();
+    let ts2 = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 350)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ts2.failed.is_empty());
+    assert!(
+        stub_thumb_path(thumbs.path(), &cid_new, ThumbSize::Medium).is_file(),
+        "expired .medsize must let a shrunken newer medium thumb replace an older unpinned entry"
+    );
+    assert!(
+        !stub_thumb_path(thumbs.path(), &cid_old, ThumbSize::Medium).exists(),
+        "older unpinned medium thumb must be evicted to keep the store within budget"
+    );
+    assert_eq!(ts2.evicted_medium_stems, vec![cid_old.as_str().to_owned()]);
+
+    // 2. Local backfill (`admit_local_proxy`) keeps honoring an aged `.pxysize`
+    // hint without expiring so local RAW decodes are never repeated.
+    let aged_pxy_hint = previews
+        .path()
+        .join(format!("{}.pxysize", cid_old.as_str()));
+    std::fs::write(&aged_pxy_hint, "50000").unwrap();
+    rrcloud_core::mtime::set_mtime(
+        &aged_pxy_hint,
+        std::time::SystemTime::now() - Duration::from_secs(86_400),
+    )
+    .unwrap();
+    assert_eq!(
+        rrcloud_core::transfer::admit_local_proxy(
+            previews.path(),
+            thumbs.path(),
+            &cid_old,
+            false,
+            1024,
+        ),
+        rrcloud_core::transfer::LocalProxyAdmission::EvictedOverBudget,
+        "local backfill hint must remain persistent across hint expiry windows"
+    );
 }

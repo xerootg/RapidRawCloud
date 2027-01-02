@@ -429,21 +429,28 @@ pub async fn sync_retire_device(
 /// `debouncedSave` flush points so the editor-open path's queued sidecar is
 /// admitted promptly on image-switch / back-to-library. When `leave_editor` is
 /// `Some(true)` (leaving the Editor back to the Library), Low-RAM mode also
-/// releases resident editor CPU/GPU buffers immediately.
+/// releases resident editor CPU/GPU buffers on a blocking worker thread so GPU
+/// render locks never stall the main window's Library transition.
 #[tauri::command]
-pub fn sync_flush_path(
+pub async fn sync_flush_path(
     path: Option<String>,
     leave_editor: Option<bool>,
     editor_session_id: Option<u64>,
-    state: State<'_, AppState>,
     app: AppHandle,
-) {
-    if let Some(path) = path.filter(|p| !p.is_empty()) {
-        state.sync_manager.note_flush_hint(&PathBuf::from(path));
-    }
-    if leave_editor == Some(true) {
-        crate::sync::hooks::leave_editor(&app, editor_session_id);
-    }
+) -> Result<(), String> {
+    use tauri::Manager;
+    tokio::task::spawn_blocking(move || {
+        if let Some(path) = path.filter(|p| !p.is_empty())
+            && let Some(state) = app.try_state::<AppState>()
+        {
+            state.sync_manager.note_flush_hint(&PathBuf::from(path));
+        }
+        if leave_editor == Some(true) {
+            crate::sync::hooks::leave_editor(&app, editor_session_id);
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Allocates a fresh webview session epoch for `EDITOR_SESSION_GATE` on

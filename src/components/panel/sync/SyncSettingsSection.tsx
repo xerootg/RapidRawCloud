@@ -119,15 +119,23 @@ export default function SyncSettingsSection() {
         setPairState('applying');
         setPairMessage('Finishing sign-in…');
         try {
-          const applied = await invoke<SyncSettings>(Invokes.SyncPairComplete, {
-            callbackUrl: event.payload,
-          });
-          updateForm(applied);
-          setReconfigError('');
-          publishReconciledSync(applied);
-          setPairState('done');
-          setPairMessage('Paired! Cloud sync is configured.');
+          const outcome = await invoke<{ sync: SyncSettings; reconfigureError?: string | null }>(
+            Invokes.SyncPairComplete,
+            {
+              callbackUrl: event.payload,
+            },
+          );
+          updateForm(outcome.sync);
+          publishReconciledSync(outcome.sync);
           await refreshStatus();
+          if (outcome.reconfigureError) {
+            setPairState('error');
+            setPairMessage(`Paired and saved settings, but engine reconfiguration failed: ${outcome.reconfigureError}`);
+          } else {
+            setReconfigError('');
+            setPairState('done');
+            setPairMessage('Paired! Cloud sync is configured.');
+          }
         } catch (err) {
           setPairState('error');
           setPairMessage(String(err));

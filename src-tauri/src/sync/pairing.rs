@@ -314,10 +314,22 @@ pub async fn sync_pair_begin(discovery_url: String, app: AppHandle) -> Result<St
     Ok(authorize_url)
 }
 
+/// Result returned by [`sync_pair_complete`] once credentials and settings have
+/// been persisted: carries `reconfigure_error` separately so the webview always
+/// reconciles the newly saved `sync` settings into its save queue even when the
+/// live engine rejected reconfiguration.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairCompleteOutcome {
+    pub sync: SyncSettings,
+    pub reconfigure_error: Option<String>,
+}
+
 /// Completes a pair flow from the `rapidraw://auth-callback?...` URL the
 /// deep link delivered: code exchange (PKCE), config fetch, then apply —
 /// credentials into the platform store, settings persisted, and the engine
-/// reconfigured. Returns the applied [`SyncSettings`] so the UI can refresh.
+/// reconfigured. Returns the applied [`SyncSettings`] (plus any post-save
+/// reconfiguration error) so the UI and settings queue always reconcile.
 ///
 /// If no library folder is open yet, settings + credentials are still fully
 /// applied and the engine picks them up when a library opens — the returned
@@ -328,7 +340,7 @@ pub async fn sync_pair_complete(
     callback_url: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<SyncSettings, String> {
+) -> Result<PairCompleteOutcome, String> {
     let (code, cb_state) = parse_callback(&callback_url)?;
     let pending = PENDING
         .lock()
@@ -419,6 +431,7 @@ pub async fn sync_pair_complete(
         .cloned()
         .or_else(|| app_settings.last_root_path.clone())
         .map(std::path::PathBuf::from);
+    let mut reconfigure_error = None;
     if let Some(sync_root) = sync_root {
         let state_dir = app
             .path()
@@ -440,19 +453,23 @@ pub async fn sync_pair_complete(
             // raced the half-hourly SyncCycleWorker and the UI showed a
             // scary "state db is already open in another process" even
             // though the pair had succeeded. Any OTHER configure failure
-            // (bad endpoint, unwritable state dir, ...) still surfaces.
+            // (bad endpoint, unwritable state dir, ...) still surfaces
+            // alongside `applied_sync` so the webview reconciles saved state.
             if e.contains("already open in another process") {
                 log::warn!(
                     "pair: configure deferred (state db busy — a background \
                      sync cycle holds it); settings + credentials applied: {e}"
                 );
             } else {
-                return Err(e);
+                reconfigure_error = Some(e);
             }
         }
     }
 
-    Ok(applied_sync)
+    Ok(PairCompleteOutcome {
+        sync: applied_sync,
+        reconfigure_error,
+    })
 }
 
 #[cfg(test)]

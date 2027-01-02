@@ -791,11 +791,12 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
         .expect("once RAM frees up, the retryable headroom check succeeds");
 
     // 5. Evicting a resident original whose `.pxy.dng` is a legacy file lacking
-    // an as-shot record under tight MemoryBudget / Low-RAM mode defers eviction
-    // rather than truncating the original behind a stale preview, and
-    // `editor_proxy_handle` refuses (and invalidates) stale previews both from
-    // local cache and when fetched again from S3 so opens fall back to the
-    // original.
+    // an as-shot record under tight MemoryBudget / Low-RAM mode discards the
+    // confirmed-stale local preview, attempts a bounded fetch of any fresh
+    // worker preview in S3, and still evicts the verified original cleanly when
+    // S3 holds only a stale legacy preview (never wedging upgraded libraries
+    // above `cache_size_gb`). Both resident and stub opens reject stale S3
+    // previews and record `<cid>.noproxy`.
     let mut legacy_proxy = raw_a.clone();
     let creator = b"RapidRawCloud\0";
     let creator_at = legacy_proxy
@@ -817,20 +818,10 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
         .expect("publish legacy proxy without as-shot record");
 
     mgr.set_memory_budget_limit(Some(64));
-    mgr.run_evictor_with_budget(0)
-        .await
-        .expect("evict attempt under tight MemoryBudget");
-    assert_eq!(
-        std::fs::metadata(&original)
-            .expect("resident original")
-            .len(),
-        raw_a.len() as u64,
-        "eviction must defer when an existing preview is stale and cannot be refreshed within RAM budget"
-    );
     assert!(
         mgr.editor_proxy_handle(&original, true, Some(&live_load()))
             .is_none(),
-        "stale cached preview must be rejected so open falls back to the original"
+        "stale cached preview on resident original must be rejected so open falls back to the original"
     );
     assert!(
         !proxy_a.exists(),
@@ -839,29 +830,87 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
     let noproxy_marker = previews.join(format!("{cid_a}.noproxy"));
     std::fs::remove_file(&noproxy_marker)
         .expect("invalidation must record <cid>.noproxy before retry");
-    assert!(
-        mgr.editor_proxy_handle(&original, true, Some(&live_load()))
-            .is_none(),
-        "re-fetched stale preview from S3 must also be rejected"
-    );
 
-    // Once the stale local preview is gone, eviction to a 0-byte stub succeeds,
-    // and even a re-fetch on the stub refuses the stale S3 preview (falling back
-    // to original hydration, which `check_editor_stub_headroom` guards).
+    // Re-seed the stale local preview and run `run_evictor_with_budget(0)`
+    // under Low-RAM / tight MemoryBudget: the evictor discards the stale local
+    // preview, rejects the stale S3 preview (recording `<cid>.noproxy`), and
+    // evicts the verified original to a 0-byte stub instead of staying wedged.
+    std::fs::write(&proxy_a, &legacy_proxy).expect("re-seed legacy proxy before eviction");
     mgr.run_evictor_with_budget(0)
         .await
-        .expect("evict original once stale local preview is invalidated");
+        .expect("evict original under tight MemoryBudget when cached preview is stale");
+    assert!(
+        !proxy_a.exists(),
+        "evictor must discard confirmed-stale local preview"
+    );
     assert_eq!(
         std::fs::metadata(&original).expect("evicted stub").len(),
         0,
-        "original evicts cleanly once no stale local preview blocks it"
+        "verified original must evict cleanly instead of wedging above cache budget"
     );
     std::fs::remove_file(&noproxy_marker)
-        .expect("retry on resident file must re-record <cid>.noproxy before stub retry");
+        .expect("evictor's rejected S3 fetch must record <cid>.noproxy");
     assert!(
         mgr.editor_proxy_handle(&original, true, Some(&live_load()))
             .is_none(),
         "stub must also reject a re-fetched preview lacking an as-shot exposure record"
+    );
+    std::fs::remove_file(&noproxy_marker).expect("stub retry must re-record <cid>.noproxy");
+
+    // Also verify the worker-upgraded path: once S3 holds a fresh preview with
+    // `AsShotExposure`, evicting a hydrated original under Low-RAM mode with a
+    // stale local preview replaces `proxy_a` with the fresh worker preview!
+    mgr.release_for_background()
+        .expect("release for budget reopen");
+    mgr.configure(
+        make_settings(1, Some(true)),
+        creds(),
+        root.path().to_path_buf(),
+        state.path().to_path_buf(),
+    )
+    .expect("reconfigure with 1 GB preview budget");
+    mgr.ensure_local(&original, "test-hydrate")
+        .expect("re-hydrate original");
+    std::fs::write(&proxy_a, &legacy_proxy).expect("seed stale local proxy before S3 refresh");
+    let fresh_worker_proxy = rrcloud_core::proxy::generate_proxy(&raw_a)
+        .expect("generate real worker preview for raw_a")
+        .dng;
+    garage
+        .client()
+        .put_object(
+            &bucket,
+            &preview_key(&cid_obj),
+            Bytes::from(fresh_worker_proxy),
+            &PutObjectOptions::default(),
+        )
+        .await
+        .expect("publish fresh worker preview with as-shot record");
+    mgr.run_evictor_with_budget(0)
+        .await
+        .expect("evict original while pulling fresh worker preview");
+    assert_eq!(std::fs::metadata(&original).expect("evicted stub").len(), 0);
+    assert!(
+        proxy_a.is_file(),
+        "evictor must replace discarded stale local preview with fresh S3 worker preview"
+    );
+    let handle = mgr
+        .editor_proxy_handle(&original, false, Some(&live_load()))
+        .expect("stub opens fresh worker preview");
+    drop(handle);
+    std::fs::remove_file(&proxy_a).expect("remove proxy_a for stub headroom test");
+    garage
+        .client()
+        .put_object(
+            &bucket,
+            &preview_key(&cid_obj),
+            Bytes::from(legacy_proxy),
+            &PutObjectOptions::default(),
+        )
+        .await
+        .expect("restore stale S3 preview for headroom fallback test");
+    assert!(
+        mgr.editor_proxy_handle(&original, false, Some(&live_load()))
+            .is_none()
     );
     sync::hooks::set_available_memory_override_for_tests(Some(1024));
     assert!(

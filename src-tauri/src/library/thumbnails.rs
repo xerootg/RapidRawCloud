@@ -870,10 +870,13 @@ pub fn generate_single_thumbnail_and_cache(
     let small_path = thumb_cache_dir.join(format!("{}_small.jpg", cache_hash));
     let medium_path = thumb_cache_dir.join(format!("{}_medium.jpg", cache_hash));
 
-    if !force_regenerate && small_path.exists() && medium_path.exists() {
+    if !force_regenerate
+        && small_path.exists()
+        && medium_path.exists()
+        && crate::sync::hooks::note_thumbnail_cache_hit(&source_path, &medium_path)
+    {
         crate::app::storage::mark_used(&small_path);
         crate::app::storage::mark_used(&medium_path);
-        crate::sync::hooks::touch_stub_medium_thumb(&source_path);
         return Some((
             small_path.to_string_lossy().into_owned(),
             medium_path.to_string_lossy().into_owned(),
@@ -1150,12 +1153,15 @@ pub(crate) fn emit_thumbnail_seeded(
     small_thumbnail_path: &str,
     medium_thumbnail_path: &str,
 ) {
+    let preview_generation =
+        crate::sync::hooks::medium_thumbnail_generation(Path::new(medium_thumbnail_path));
     let _ = app_handle.emit(
         "thumbnail-generated",
         serde_json::json!({
             "path": path,
             "thumbnailPath": small_thumbnail_path,
             "previewPath": medium_thumbnail_path,
+            "previewGeneration": preview_generation,
         }),
     );
 }
@@ -1168,12 +1174,15 @@ pub fn emit_thumbnail_generated(
     rating: u8,
     is_edited: bool,
 ) {
+    let preview_generation =
+        crate::sync::hooks::medium_thumbnail_generation(Path::new(medium_thumbnail_path));
     let _ = app_handle.emit(
         "thumbnail-generated",
         serde_json::json!({
             "path": path,
             "thumbnailPath": small_thumbnail_path,
             "previewPath": medium_thumbnail_path,
+            "previewGeneration": preview_generation,
             "rating": rating,
             "is_edited": is_edited
         }),

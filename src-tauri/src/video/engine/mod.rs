@@ -1284,7 +1284,9 @@ impl Engine {
         file: Option<ffmpeg::FileKey>,
         result: Result<T, String>,
     ) -> Result<T, String> {
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && !crate::sync::hooks::is_transient_still_decode_error(error)
+        {
             self.failed_stills
                 .insert(path.to_string(), (file, error.clone()));
         }

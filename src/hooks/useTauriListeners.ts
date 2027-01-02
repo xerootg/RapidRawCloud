@@ -119,6 +119,8 @@ export function useTauriListeners({
 
   const thumbnailBuffer = useRef<Record<string, string>>({});
   const mediumThumbnailBuffer = useRef<Record<string, string>>({});
+  const mediumThumbnailGenRef = useRef<Record<string, number>>({});
+  const evictedMediumUrlGenRef = useRef<Record<string, number>>({});
   const ratingBuffer = useRef<Record<string, number>>({});
   const editStatusBuffer = useRef<Record<string, boolean>>({});
   const metadataBuffer = useRef<Record<string, { flag: any; tags: any; needs_ai: boolean }>>({});
@@ -155,6 +157,8 @@ export function useTauriListeners({
 
       thumbnailBuffer.current = {};
       mediumThumbnailBuffer.current = {};
+      mediumThumbnailGenRef.current = {};
+      evictedMediumUrlGenRef.current = {};
       ratingBuffer.current = {};
       editStatusBuffer.current = {};
       metadataBuffer.current = {};
@@ -251,13 +255,28 @@ export function useTauriListeners({
       }),
       listen('thumbnail-generated', (event: any) => {
         if (!isEffectActive) return;
-        const { path, thumbnailPath, previewPath, rating, is_edited, data } = event.payload;
+        const { path, thumbnailPath, previewPath, previewGeneration, rating, is_edited, data } = event.payload;
 
         if (thumbnailPath && previewPath) {
-          thumbnailBuffer.current[path] = convertFileSrc(thumbnailPath.replace(/\\/g, '/'));
-          mediumThumbnailBuffer.current[path] = convertFileSrc(previewPath.replace(/\\/g, '/'));
+          const smallUrl = convertFileSrc(thumbnailPath.replace(/\\/g, '/'));
+          const previewUrl = convertFileSrc(previewPath.replace(/\\/g, '/'));
+          const gen = typeof previewGeneration === 'number' ? previewGeneration : undefined;
+          const evictedGen = evictedMediumUrlGenRef.current[previewUrl];
+          thumbnailBuffer.current[path] = smallUrl;
+          if (gen !== undefined && evictedGen !== undefined && gen <= evictedGen) {
+            mediumThumbnailBuffer.current[path] = smallUrl;
+            mediumThumbnailGenRef.current[path] = gen;
+          } else {
+            if (gen !== undefined) {
+              mediumThumbnailGenRef.current[path] = gen;
+            } else {
+              delete mediumThumbnailGenRef.current[path];
+            }
+            mediumThumbnailBuffer.current[path] = previewUrl;
+          }
           refs.current.markGenerated(path);
         } else if (data) {
+          delete mediumThumbnailGenRef.current[path];
           thumbnailBuffer.current[path] = data;
           mediumThumbnailBuffer.current[path] = data;
           refs.current.markGenerated(path);
@@ -632,13 +651,52 @@ export function useTauriListeners({
             : { path: payload?.path ?? null, message: String(payload?.message ?? payload) };
         useSyncStore.getState().setError(error);
       }),
-      listen<{ aliasPaths?: string[]; imagePaths?: string[] }>('sync-medium-thumbnails-evicted', (event) => {
+      listen<{
+        evicted?: Array<{ aliasPath: string; generation?: number }>;
+        aliasPaths?: string[];
+        imagePaths?: string[];
+      }>('sync-medium-thumbnails-evicted', (event) => {
         if (!isEffectActive) return;
-        const aliasPaths = event.payload?.aliasPaths ?? [];
-        if (aliasPaths.length === 0) return;
-        const evictedUrls = new Set(aliasPaths.map((p) => convertFileSrc(p.replace(/\\/g, '/'))));
+        const evictedItems = event.payload?.evicted ?? [];
+        const fallbackPaths = event.payload?.aliasPaths ?? [];
+        if (evictedItems.length === 0 && fallbackPaths.length === 0) return;
+
+        const evictedGenByUrl = new Map<string, number>();
+        if (Object.keys(evictedMediumUrlGenRef.current).length > 2048) {
+          evictedMediumUrlGenRef.current = {};
+        }
+        for (const item of evictedItems) {
+          if (!item?.aliasPath) continue;
+          const url = convertFileSrc(item.aliasPath.replace(/\\/g, '/'));
+          const gen = typeof item.generation === 'number' && item.generation > 0 ? item.generation : undefined;
+          const effectiveGen = gen ?? Number.MAX_SAFE_INTEGER;
+          const prev = evictedGenByUrl.get(url);
+          if (prev === undefined || effectiveGen > prev) {
+            evictedGenByUrl.set(url, effectiveGen);
+          }
+          if (gen !== undefined) {
+            const prevRecorded = evictedMediumUrlGenRef.current[url];
+            if (prevRecorded === undefined || gen > prevRecorded) {
+              evictedMediumUrlGenRef.current[url] = gen;
+            }
+          }
+        }
+        for (const p of fallbackPaths) {
+          const url = convertFileSrc(p.replace(/\\/g, '/'));
+          if (!evictedGenByUrl.has(url)) {
+            evictedGenByUrl.set(url, Number.MAX_SAFE_INTEGER);
+          }
+        }
+
+        const shouldEvict = (imgPath: string, url: string): boolean => {
+          const evictedGen = evictedGenByUrl.get(url);
+          if (evictedGen === undefined) return false;
+          const currentGen = mediumThumbnailGenRef.current[imgPath];
+          return currentGen === undefined || currentGen <= evictedGen;
+        };
+
         for (const [imgPath, url] of Object.entries(mediumThumbnailBuffer.current)) {
-          if (evictedUrls.has(url)) {
+          if (shouldEvict(imgPath, url)) {
             delete mediumThumbnailBuffer.current[imgPath];
           }
         }
@@ -646,7 +704,7 @@ export function useTauriListeners({
           let changed = false;
           const next: Record<string, string> = {};
           for (const [imgPath, url] of Object.entries(state.mediumThumbnails)) {
-            if (evictedUrls.has(url)) {
+            if (shouldEvict(imgPath, url)) {
               changed = true;
             } else {
               next[imgPath] = url;
@@ -698,6 +756,8 @@ export function useTauriListeners({
       }
       thumbnailBuffer.current = {};
       mediumThumbnailBuffer.current = {};
+      mediumThumbnailGenRef.current = {};
+      evictedMediumUrlGenRef.current = {};
       ratingBuffer.current = {};
       editStatusBuffer.current = {};
       metadataBuffer.current = {};
