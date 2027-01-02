@@ -262,6 +262,8 @@ fn process_preview_job(
                 active_waveform_channel: channel_filter,
                 sender: tx,
                 space: render.output_space,
+                expected_generation: Some(image_generation),
+                session_id: expected_session_id,
             })
     } else {
         None
@@ -458,6 +460,14 @@ pub fn start_analytics_worker(app_handle: tauri::AppHandle) {
             }
             last_run = Some(std::time::Instant::now());
 
+            let state = app_handle.state::<AppState>();
+            if job
+                .expected_generation
+                .is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+            {
+                continue;
+            }
+
             let frame = job.frame.into_srgb();
             let histogram_data = calculate_histogram(&frame).ok();
 
@@ -468,11 +478,17 @@ pub fn start_analytics_worker(app_handle: tauri::AppHandle) {
             };
 
             if histogram_data.is_some() || waveform_data.is_some() {
-                let state = app_handle.state::<AppState>();
+                if job
+                    .expected_generation
+                    .is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+                {
+                    continue;
+                }
                 let channel = state.analytics_channel.lock().unwrap().clone();
                 if let Some(channel) = channel {
                     let packet = encode_analytics_packet(
                         &job.path,
+                        job.session_id,
                         1.0 / frame.peak,
                         histogram_data.as_ref(),
                         waveform_data.as_ref(),

@@ -2576,6 +2576,7 @@ mod imp {
                     if let Some(bytes) = measured {
                         cfg.seed_preview_usage_if_unset(bytes);
                     }
+                    cfg.enforce_preview_budget(None);
                     cfg.flush_evicted_medium_alias_events(None);
                 }
             });
@@ -4115,8 +4116,11 @@ mod imp {
                             }
                             return None;
                         }
-                        let was_file = alias_path.is_file();
-                        let unlinked = std::fs::remove_file(&alias_path).is_ok() || was_file;
+                        let unlinked = match std::fs::remove_file(&alias_path) {
+                            Ok(()) => true,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(_) => return None,
+                        };
                         if let Ok(mut map) = self.seeded_medium_aliases.lock() {
                             map.remove(&alias_path);
                         }
@@ -4175,8 +4179,11 @@ mod imp {
                             }
                             return None;
                         }
-                        let was_file = alias_path.is_file();
-                        let unlinked = std::fs::remove_file(&alias_path).is_ok() || was_file;
+                        let unlinked = match std::fs::remove_file(&alias_path) {
+                            Ok(()) => true,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(_) => return None,
+                        };
                         if let Ok(mut map) = self.seeded_medium_aliases.lock() {
                             map.remove(&alias_path);
                         }
@@ -6207,6 +6214,10 @@ mod imp {
             &self,
             cancel: &CancelFlag,
         ) -> Result<SyncStatus, SyncError> {
+            // Enforce local `preview_budget_gb` ahead of any network step so a
+            // reduced budget reclaims local disk space even when offline or
+            // when `ensure_backend` cannot reach the remote.
+            self.enforce_preview_budget(None);
             let backend = self.ensure_backend().await?;
             if cancel.is_cancelled() {
                 return Ok(self.status_snapshot(0, 0));
@@ -6900,6 +6911,7 @@ mod imp {
             let dir = tempfile::tempdir().unwrap();
             let med = dir.path().join("hash123_medium.jpg");
             let generation = crate::sync::hooks::write_local_medium_thumbnail(&med, b"jpeg-bytes")
+                .expect("write medium")
                 .expect("minted generation");
             assert!(generation > 0);
             assert!(rrcloud_core::transfer::has_tracked_medium_alias_generation(

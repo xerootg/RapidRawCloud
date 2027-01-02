@@ -84,6 +84,8 @@ pub fn send(
             active_waveform_channel: app_settings.active_waveform_channel.filter(|_| playing),
             sender,
             space,
+            expected_generation: None,
+            session_id: None,
         },
         width: size.0,
         height: size.1,

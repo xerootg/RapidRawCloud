@@ -17,6 +17,7 @@ import { getVideo } from '../store/useVideoStore';
 import { photoEditorImage, shownContent } from '../store/videoIntegration';
 import { adjustmentsFromMetadata, fetchImageDefaults } from '../utils/developDefaults';
 import { globalImageCache } from '../utils/ImageLRUCache';
+import { isWireEditorSessionOpen } from '../utils/backendPayload';
 
 const THUMBNAIL_REFRESH_LIMIT = 500;
 
@@ -40,6 +41,9 @@ const parseAnalyticsPacket = async (buffer: ArrayBuffer) => {
   const pathLength = readU32();
   const path = new TextDecoder().decode(new Uint8Array(buffer, offset, pathLength));
   offset += pathLength;
+  const sidLo = readU32();
+  const sidHi = readU32();
+  const wireSessionId = sidHi * 4294967296 + sidLo;
   const sdrWhite = view.getFloat32(offset, true);
   offset += 4;
 
@@ -71,7 +75,7 @@ const parseAnalyticsPacket = async (buffer: ArrayBuffer) => {
     waveform = { width, height, rgb, luma, parade, vectorscope };
   }
 
-  return { path, sdrWhite, histogram, waveform };
+  return { path, wireSessionId, sdrWhite, histogram, waveform };
 };
 
 interface TauriListenerProps {
@@ -747,8 +751,9 @@ export function useTauriListeners({
     const analyticsChannel = new Channel<ArrayBuffer>();
     analyticsChannel.onmessage = async (buffer) => {
       const sequence = ++analyticsSequence;
-      const { path, sdrWhite, histogram, waveform } = await parseAnalyticsPacket(buffer);
+      const { path, wireSessionId, sdrWhite, histogram, waveform } = await parseAnalyticsPacket(buffer);
       if (!isEffectActive || sequence < latestAppliedAnalytics) return;
+      if (wireSessionId > 0 && !isWireEditorSessionOpen(wireSessionId, path)) return;
       if (path !== useEditorStore.getState().selectedImage?.path && path !== getVideo().session?.path) return;
       latestAppliedAnalytics = sequence;
       const update: { histogram?: any; waveform?: WaveformData; scopeWhite: number } = { scopeWhite: sdrWhite };

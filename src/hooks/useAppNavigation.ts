@@ -285,7 +285,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         setUI({ activeView: 'editor' });
       }
 
-      if (selectedImage?.path === path) return;
+      if (selectedImage?.path === path && (!lowMem || wasEditorVisible)) return;
 
       debouncedSave.flush();
       // §3.7: flush hint for the image we are switching away from.
@@ -382,7 +382,10 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
             if (!isEditorSessionOpen(sessionId, path) || selectedImagePathRef.current !== path) return;
             isBackendReadyRef.current = true;
             currentResRef.current = 0;
-            setEditor({ originalSize: { width: _result.width, height: _result.height } });
+            setEditor((state) => ({
+              originalSize: { width: _result.width, height: _result.height },
+              displayRevision: state.displayRevision + 1,
+            }));
             notifyEmbeddedPreview(_result);
           })
           .catch((err: any) => {

@@ -460,6 +460,8 @@ fn complete_analytics_readback(readback: AnalyticsReadback) {
             },
             compute_waveform: analytics.compute_waveform,
             active_waveform_channel: analytics.active_waveform_channel,
+            expected_generation: analytics.expected_generation,
+            session_id: analytics.session_id,
         });
     }
 }

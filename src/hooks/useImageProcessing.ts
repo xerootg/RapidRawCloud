@@ -360,7 +360,10 @@ export function useImageProcessing(
           if (sessionId === null) return;
           const jobId = ++uncroppedJobIdRef.current;
           const { payload, markSent } = prepareAdjustmentsPayload(adj);
-          invokeGenerateUncroppedPreview<ArrayBuffer>({ jsAdjustments: payload, targetResolution }, sessionId)
+          invokeGenerateUncroppedPreview<ArrayBuffer>(
+            { jsAdjustments: payload, targetResolution, expectedPath: requestedImage.path },
+            sessionId,
+          )
             .then(async (buffer) => {
               markSent();
               if (!buffer || buffer.byteLength === 0 || !isEditorSessionOpen(sessionId, requestedImage.path)) {
@@ -385,6 +388,9 @@ export function useImageProcessing(
               });
             })
             .catch((err) => {
+              if (lastUncroppedRequestRef.current?.path === requestedImage.path) {
+                lastUncroppedRequestRef.current = null;
+              }
               if (err !== 'Load cancelled') {
                 console.error(err);
               }

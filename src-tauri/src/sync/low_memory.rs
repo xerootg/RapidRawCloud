@@ -115,6 +115,8 @@ struct EditorSessionGate {
     epoch: u64,
     active: u64,
     closed_through: u64,
+    active_session: Option<u64>,
+    published_session: Option<u64>,
 }
 
 impl EditorSessionGate {
@@ -124,6 +126,8 @@ impl EditorSessionGate {
         let floor = self.epoch.saturating_mul(SESSION_EPOCH_STRIDE);
         self.closed_through = self.closed_through.max(floor);
         self.active = self.active.max(floor);
+        self.active_session = None;
+        self.published_session = None;
         self.epoch
     }
 
@@ -134,12 +138,20 @@ impl EditorSessionGate {
             }
             self.active = sid;
         }
+        self.active_session = session_id;
         true
     }
 
     fn can_publish(&self, session_id: Option<u64>) -> bool {
         match session_id {
             Some(sid) => sid > self.closed_through && sid >= self.active,
+            None => true,
+        }
+    }
+
+    fn owns_published_image(&self, session_id: Option<u64>) -> bool {
+        match session_id {
+            Some(sid) => self.can_publish(Some(sid)) && self.published_session == Some(sid),
             None => true,
         }
     }
@@ -154,6 +166,7 @@ impl EditorSessionGate {
                 return false;
             }
         }
+        self.published_session = None;
         true
     }
 }
@@ -173,6 +186,8 @@ static EDITOR_SESSION_GATE: Mutex<EditorSessionGate> = Mutex::new(EditorSessionG
     epoch: 0,
     active: 0,
     closed_through: 0,
+    active_session: None,
+    published_session: None,
 });
 
 /// Allocates a fresh webview session epoch when the frontend boots or reloads,
@@ -572,7 +587,16 @@ fn admit_load<T>(
     if !gate.try_enter(session_id) {
         return Err("Load cancelled".to_string());
     }
+    gate.published_session = None;
     Ok(reset())
+}
+
+fn clear_open_image_ptr_and_trim_cache(cache: &Mutex<DecodedImageCache>, strict: bool) {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
+    if strict {
+        cache.set_capacity(LOW_MEM_IMAGE_CACHE_CAPACITY);
+    }
 }
 
 /// Admits a new `load_image` invocation under `EDITOR_SESSION_GATE`, claims the
@@ -588,10 +612,14 @@ pub fn begin_editor_load<'a>(
     session_id: Option<u64>,
 ) -> Result<(usize, crate::decode::image_preload::LoadGuard<'a>), String> {
     admit_load(&EDITOR_SESSION_GATE, session_id, || {
-        // The reset drops the previous `original_image`, so no cache entry is
-        // shared with the editor until this load caches one.
-        OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
-        crate::sync::hooks::reset_editor_for_load(state, source_path_str)
+        let out = crate::sync::hooks::reset_editor_for_load(state, source_path_str);
+        // Advance `load_image_generation` FIRST (inside `reset_editor_for_load`),
+        // then clear `OPEN_IMAGE_PTR` and trim `decoded_image_cache` while
+        // holding the cache insertion lock so an older decode that passed
+        // `token_cancelled` before the bump cannot leave its abandoned frame
+        // protected in `OPEN_IMAGE_PTR`.
+        clear_open_image_ptr_and_trim_cache(&state.decoded_image_cache, is_active());
+        out
     })
 }
 
@@ -663,18 +691,24 @@ fn admit_video_frame(
     epoch: &AtomicUsize,
     photo_generation: &AtomicUsize,
     session_id: Option<u64>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let previous = gate.active;
+    let prev_session = gate.active_session;
     if !gate.try_enter(session_id) {
         return Err("Frame install cancelled".to_string());
+    }
+    let switched_session = gate.active != previous || prev_session != session_id;
+    if switched_session {
+        gate.published_session = None;
     }
     if gate.active != previous {
         epoch.fetch_add(1, Ordering::SeqCst);
         // Cancel any in-flight photo download/develop from the previous session
         // immediately rather than letting it run until this video frame installs.
         photo_generation.fetch_add(1, Ordering::SeqCst);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Whether a video frame admitted at `token` may still be installed. Only
@@ -695,12 +729,15 @@ pub fn begin_video_frame(app: &tauri::AppHandle, session_id: Option<u64>) -> Res
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let state = app.state::<AppState>();
-    admit_video_frame(
+    let bumped_photo_gen = admit_video_frame(
         &mut gate,
         &state.image_load_epoch,
         &state.load_image_generation,
         session_id,
     )?;
+    if bumped_photo_gen {
+        clear_open_image_ptr_and_trim_cache(&state.decoded_image_cache, is_active());
+    }
     Ok(crate::video::commands::current_load_epoch(app))
 }
 
@@ -717,7 +754,7 @@ pub fn begin_video_frame(app: &tauri::AppHandle, session_id: Option<u64>) -> Res
 /// newer `load_image` from clearing that load's caches. Returns whether the
 /// frame was installed.
 pub fn install_video_frame(state: &AppState, frame: LoadedImage, load_epoch: usize) -> bool {
-    let _gate = EDITOR_SESSION_GATE
+    let mut gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if !video_frame_current(&state.image_load_epoch, load_epoch) {
@@ -726,6 +763,7 @@ pub fn install_video_frame(state: &AppState, frame: LoadedImage, load_epoch: usi
     let frame_ptr = Arc::as_ptr(&frame.image) as usize;
     let installed = crate::video::install_frame(state, frame, load_epoch);
     if installed {
+        gate.published_session = gate.active_session;
         // The frame replaces whatever the editor held; it is not in
         // `decoded_image_cache`, so no entry is shared with the editor.
         OPEN_IMAGE_PTR.store(frame_ptr, Ordering::SeqCst);
@@ -753,7 +791,7 @@ pub fn publish_loaded_image(
     my_generation: usize,
     loaded: LoadedImage,
 ) -> Result<(), String> {
-    let gate = EDITOR_SESSION_GATE
+    let mut gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if !gate.can_publish(session_id)
@@ -761,6 +799,7 @@ pub fn publish_loaded_image(
     {
         return Err("Load cancelled".to_string());
     }
+    gate.published_session = session_id;
     OPEN_IMAGE_PTR.store(Arc::as_ptr(&loaded.image) as usize, Ordering::SeqCst);
     *state
         .original_image
@@ -769,10 +808,9 @@ pub fn publish_loaded_image(
     Ok(())
 }
 
-/// Validates under `EDITOR_SESSION_GATE` that `session_id` is still the active
-/// unclosed editor session and `expected_path` (when supplied) matches the
-/// currently loaded `original_image`, returning the `load_image_generation`
-/// captured atomically under that same gate.
+/// Validates under `EDITOR_SESSION_GATE` that `session_id` owns the currently
+/// published `original_image` and `expected_path` (when supplied) matches it,
+/// returning the `load_image_generation` captured atomically under that gate.
 pub fn admit_editor_preview_job(
     state: &AppState,
     expected_path: Option<&str>,
@@ -781,7 +819,7 @@ pub fn admit_editor_preview_job(
     let gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !gate.can_publish(session_id) {
+    if !gate.owns_published_image(session_id) {
         return Err("Superseded or worker failed".to_string());
     }
     let loaded_guard = state
@@ -798,17 +836,18 @@ pub fn admit_editor_preview_job(
 }
 
 /// Atomically snapshots `(original_image, load_image_generation)` under
-/// `EDITOR_SESSION_GATE` while verifying `session_id` is still allowed to
-/// publish, so an editor switch or Low-RAM teardown cannot bump
-/// `load_image_generation` between cloning the image and reading its generation.
+/// `EDITOR_SESSION_GATE` while verifying `session_id` owns the published image
+/// and `expected_path` matches, so neither a closed session nor an unloaded
+/// frontend cache-hit session can render another photo's buffer.
 pub fn snapshot_editor_image(
     state: &AppState,
+    expected_path: Option<&str>,
     session_id: Option<u64>,
 ) -> Result<(LoadedImage, usize), String> {
     let gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !gate.can_publish(session_id) {
+    if !gate.owns_published_image(session_id) {
         return Err("Load cancelled".to_string());
     }
     let loaded = state
@@ -817,6 +856,9 @@ pub fn snapshot_editor_image(
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .ok_or_else(|| "No original image loaded".to_string())?;
+    if expected_path.is_some_and(|p| p != loaded.path) {
+        return Err("Load cancelled".to_string());
+    }
     let generation = state.load_image_generation.load(Ordering::SeqCst);
     Ok((loaded, generation))
 }
@@ -833,7 +875,7 @@ pub fn snapshot_preview_job_image(
     let gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !gate.can_publish(expected_session_id) {
+    if !gate.owns_published_image(expected_session_id) {
         return Err("Superseded or worker failed".to_string());
     }
     let generation = state.load_image_generation.load(Ordering::SeqCst);
@@ -884,7 +926,7 @@ pub fn can_publish_editor_render(
     let gate = EDITOR_SESSION_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !gate.can_publish(session_id) {
+    if !gate.owns_published_image(session_id) {
         return false;
     }
     expected_generation.is_none_or(|g| state.load_image_generation.load(Ordering::SeqCst) == g)
@@ -978,7 +1020,7 @@ pub fn cache_pristine(
 /// Tears the editor down and returns a weak handle to the frame it held, so
 /// the caller can tell when the last render that captured it has finished
 /// ([`sweep_when_stragglers_finish`]).
-fn clear_editor_buffers_locked(state: &AppState) -> Option<Weak<DynamicImage>> {
+fn clear_editor_buffers_locked(state: &AppState) -> (Option<Weak<DynamicImage>>, bool) {
     // Cancel any in-flight `load_image` / `load_image_from_proxy` so it cannot
     // repopulate caches after teardown, and remember the generation so a
     // preview render that outlives the teardown can be swept afterwards.
@@ -989,7 +1031,6 @@ fn clear_editor_buffers_locked(state: &AppState) -> Option<Weak<DynamicImage>> {
     // point is dropped instead of becoming `original_image` again.
     state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
     TEARDOWN_GENERATION.store(teardown_generation, Ordering::SeqCst);
-    OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
     state.image_preloader.cancel_preloads(true);
     let closed = state
         .original_image
@@ -997,18 +1038,21 @@ fn clear_editor_buffers_locked(state: &AppState) -> Option<Weak<DynamicImage>> {
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .map(|loaded| Arc::downgrade(&loaded.image));
-    state
-        .decoded_image_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    {
+        let mut decoded_cache = state
+            .decoded_image_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
+        decoded_cache.clear();
+    }
     state
         .thumbnail_source_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    clear_render_buffers(state);
-    closed
+    let cleared_viewer = clear_render_buffers(state);
+    (closed, cleared_viewer)
 }
 
 fn clear_wgpu_display_frame(display: &mut crate::render::gpu::display::WgpuDisplay) {
@@ -1028,13 +1072,29 @@ fn reset_viewer_session_for_teardown(session: &mut crate::app::state::ViewerSess
     session.source = None;
 }
 
+fn notify_software_viewer_cleared(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    if app
+        .get_webview_window(crate::platform::viewer_window::VIEWER_LABEL)
+        .is_some()
+    {
+        let _ = app.emit_to(
+            crate::platform::viewer_window::VIEWER_LABEL,
+            "viewer-updated",
+            (),
+        );
+    }
+}
+
 /// Drops everything a preview render writes: the per-target `CachedPreview` /
 /// `GpuImageCache` slots, mask and stage caches, the compute processor, the
 /// patch cache, both main and secondary Viewer `WgpuDisplay` textures, and the
 /// secondary Viewer's last-shown frame state so reopening the same photo
-/// requests a fresh Viewer frame. Shared by the teardown and by
+/// requests a fresh Viewer frame. Returns `true` when the software Viewer held
+/// a frame/shown state that was cleared so the caller can emit
+/// `"viewer-updated"` after releasing locks. Shared by the teardown and by
 /// [`sweep_after_preview_job`].
-fn clear_render_buffers(state: &AppState) {
+fn clear_render_buffers(state: &AppState) -> bool {
     crate::render::cache_utils::clear_source_caches(state);
     *state
         .gpu_processor
@@ -1072,7 +1132,9 @@ fn clear_render_buffers(state: &AppState) {
         }
     }
     let mut viewer = state.viewer.lock().unwrap_or_else(|e| e.into_inner());
+    let had_viewer_frame = viewer.session.frame.is_some() || viewer.session.shown.is_some();
     reset_viewer_session_for_teardown(&mut viewer.session);
+    had_viewer_frame
 }
 
 /// Whether the editor is still in the torn-down state left by the most recent
@@ -1106,20 +1168,27 @@ pub fn sweep_after_preview_job(state: &AppState) {
     if !is_active() {
         return;
     }
-    let _gate = EDITOR_SESSION_GATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let has_original = state
-        .original_image
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    if post_teardown_sweep_needed(
-        TEARDOWN_GENERATION.load(Ordering::SeqCst),
-        state.load_image_generation.load(Ordering::SeqCst),
-        has_original,
-    ) {
-        clear_render_buffers(state);
+    let cleared_viewer = {
+        let _gate = EDITOR_SESSION_GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let has_original = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if post_teardown_sweep_needed(
+            TEARDOWN_GENERATION.load(Ordering::SeqCst),
+            state.load_image_generation.load(Ordering::SeqCst),
+            has_original,
+        ) {
+            clear_render_buffers(state)
+        } else {
+            false
+        }
+    };
+    if cleared_viewer && let Some(app) = crate::render::gpu::context::app_handle() {
+        notify_software_viewer_cleared(app);
     }
 }
 
@@ -1223,14 +1292,19 @@ pub fn release_editor_memory(app: &tauri::AppHandle, editor_session_id: Option<u
             if let Some(state) = app.try_state::<AppState>() {
                 state.load_image_generation.fetch_add(1, Ordering::SeqCst);
                 state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
+                clear_open_image_ptr_and_trim_cache(&state.decoded_image_cache, is_active());
                 state.image_preloader.cancel_preloads(true);
             }
         }
         LeaveAction::TearDownBuffers => {
-            let closed = app
+            let (closed, cleared_viewer) = app
                 .try_state::<AppState>()
-                .and_then(|state| clear_editor_buffers_locked(&state));
+                .map(|state| clear_editor_buffers_locked(&state))
+                .unwrap_or((None, false));
             drop(gate);
+            if cleared_viewer {
+                notify_software_viewer_cleared(app);
+            }
             sweep_when_stragglers_finish(app, closed);
         }
     }
@@ -1429,7 +1503,7 @@ mod tests {
         let mut gate = EditorSessionGate::default();
         // What `begin_video_frame` does: admit, then read the token.
         let admit = |gate: &mut EditorSessionGate, sid: Option<u64>| {
-            admit_video_frame(gate, &epoch, &photo_gen, sid).map(|()| epoch.load(Ordering::SeqCst))
+            admit_video_frame(gate, &epoch, &photo_gen, sid).map(|_| epoch.load(Ordering::SeqCst))
         };
 
         // Two seeks of one session are both installable: commands of the
@@ -1851,9 +1925,58 @@ mod tests {
         assert!(!gate.can_publish(Some(s1)));
         assert!(gate.try_enter(Some(s2)));
         assert!(
-            !gate.can_publish(Some(s1)),
+            !gate.owns_published_image(Some(s2)),
+            "unloaded session s2 must not read s1's previously published image"
+        );
+        gate.published_session = Some(s2);
+        assert!(
+            !gate.can_publish(Some(s1)) && !gate.owns_published_image(Some(s1)),
             "delayed adjustment/uncropped render from s1 must be rejected after s2 reopens"
         );
-        assert!(gate.can_publish(Some(s2)));
+        assert!(gate.can_publish(Some(s2)) && gate.owns_published_image(Some(s2)));
+    }
+
+    #[test]
+    fn bumping_generation_before_clearing_open_ptr_under_cache_lock_prevents_stale_exemption() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let fingerprint = DecodeFingerprint::for_file(&manifest, &AppSettings::default())
+            .expect("Cargo.toml metadata");
+        let generation = Arc::new(AtomicUsize::new(20));
+        let stale_tok = Some((Arc::clone(&generation), 20));
+        let cache = Mutex::new(DecodedImageCache::new(1));
+        let frame = Arc::new(DynamicImage::new_rgb8(1, 1));
+        let frame_ptr = Arc::as_ptr(&frame) as usize;
+
+        // Older load finishes under generation 20 and claims `OPEN_IMAGE_PTR`.
+        assert!(insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &stale_tok,
+            true,
+            "abandoned.raw".to_string(),
+            fingerprint.clone(),
+            frame,
+            HashMap::new(),
+        ));
+        assert_eq!(OPEN_IMAGE_PTR.load(Ordering::SeqCst), frame_ptr);
+
+        // Newer `begin_editor_load` advances `generation` FIRST, then clears
+        // `OPEN_IMAGE_PTR` and trims under the `decoded_image_cache` lock:
+        // `OPEN_IMAGE_PTR` is guaranteed `0` afterwards, and any late insert
+        // from generation 20 is rejected under the same lock.
+        generation.fetch_add(1, Ordering::SeqCst);
+        clear_open_image_ptr_and_trim_cache(&cache, true);
+        assert_eq!(OPEN_IMAGE_PTR.load(Ordering::SeqCst), 0);
+        assert!(!insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &stale_tok,
+            true,
+            "abandoned-late.raw".to_string(),
+            fingerprint,
+            Arc::new(DynamicImage::new_rgb8(1, 1)),
+            HashMap::new(),
+        ));
+        assert_eq!(OPEN_IMAGE_PTR.load(Ordering::SeqCst), 0);
     }
 }

@@ -197,6 +197,7 @@ pub struct WaveformData {
 
 pub fn encode_analytics_packet(
     path: &str,
+    session_id: Option<u64>,
     sdr_white: f32,
     histogram: Option<&HistogramData>,
     waveform: Option<&WaveformData>,
@@ -205,10 +206,13 @@ pub fn encode_analytics_packet(
     let wave_len = waveform.map_or(0, |w| {
         w.rgb.len() + w.luma.len() + w.parade.len() + w.vectorscope.len()
     });
-    let mut out = Vec::with_capacity(path.len() + 4 * 256 * 4 + wave_len + 40);
+    let mut out = Vec::with_capacity(path.len() + 4 * 256 * 4 + wave_len + 48);
 
     put_u32(&mut out, path.len());
     out.extend_from_slice(path.as_bytes());
+    let sid = session_id.unwrap_or(0);
+    out.extend_from_slice(&(sid as u32).to_le_bytes());
+    out.extend_from_slice(&((sid >> 32) as u32).to_le_bytes());
     out.extend_from_slice(&sdr_white.to_le_bytes());
 
     match histogram {

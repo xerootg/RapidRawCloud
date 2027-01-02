@@ -277,6 +277,8 @@ pub struct AnalyticsJob {
     pub frame: AnalyticsFrame,
     pub compute_waveform: bool,
     pub active_waveform_channel: Option<String>,
+    pub expected_generation: Option<usize>,
+    pub session_id: Option<u64>,
 }
 
 pub struct AnalyticsConfig {
@@ -285,6 +287,8 @@ pub struct AnalyticsConfig {
     pub active_waveform_channel: Option<String>,
     pub sender: Sender<AnalyticsJob>,
     pub space: OutputColorSpace,
+    pub expected_generation: Option<usize>,
+    pub session_id: Option<u64>,
 }
 
 pub struct ThumbnailProgressTracker {

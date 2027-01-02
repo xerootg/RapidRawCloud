@@ -342,12 +342,13 @@ pub fn warp_grid(
 pub async fn generate_uncropped_preview(
     js_adjustments: serde_json::Value,
     target_resolution: Option<u32>,
+    expected_path: Option<String>,
     session_id: Option<u64>,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<Response, String> {
     let (loaded_image, my_generation) =
-        crate::sync::hooks::snapshot_editor_image(&state, session_id)?;
+        crate::sync::hooks::snapshot_editor_image(&state, expected_path.as_deref(), session_id)?;
     let context = get_or_init_gpu_context(&state, &app_handle)?;
     let mut adjustments_clone = js_adjustments.clone();
     hydrate_adjustments(&state, &mut adjustments_clone);

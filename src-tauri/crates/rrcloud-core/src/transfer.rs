@@ -2798,11 +2798,14 @@ fn within_prefetch_window(
     prefetch_months > 0 && mtime_unix >= cutoff_unix
 }
 
-/// One stub the thumb pump may fetch for.
+/// One stub the thumb pump may fetch for (deduplicated per `ContentId` after
+/// sorting so multiple copies of the same photo consume at most one fetch slot
+/// per pass while preserving medium eligibility and all sharing `relkey`s).
 struct ThumbCandidate {
     pinned: bool,
     mtime_unix: i64,
     relkey: RelKey,
+    extra_relkeys: Vec<RelKey>,
     content_id: ContentId,
     /// `true` when this pass may fetch the stub's `_medium.jpg`: it is in
     /// neither store directory, and the stub is pinned or inside the §4.3
@@ -2821,6 +2824,30 @@ fn sort_thumb_candidates(list: &mut [ThumbCandidate]) {
             .then_with(|| b.mtime_unix.cmp(&a.mtime_unix))
             .then_with(|| a.relkey.cmp(&b.relkey))
     });
+}
+
+/// Keeps only the highest-priority candidate per `ContentId` in an
+/// already-sorted candidate list, merging `wants_medium` (when
+/// `merge_wants_medium` is set) and accumulating duplicate `relkey`s so every
+/// sharing stub path is recorded in `summary.fetched` on a single fetch.
+fn dedup_thumb_candidates(list: &mut Vec<ThumbCandidate>, merge_wants_medium: bool) {
+    let mut by_cid: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut deduped: Vec<ThumbCandidate> = Vec::with_capacity(list.len());
+    for cand in list.drain(..) {
+        if let Some(&idx) = by_cid.get(cand.content_id.as_str()) {
+            let winner = &mut deduped[idx];
+            if merge_wants_medium {
+                winner.wants_medium |= cand.wants_medium;
+            }
+            winner.extra_relkeys.push(cand.relkey);
+            winner.extra_relkeys.extend(cand.extra_relkeys);
+        } else {
+            let idx = deduped.len();
+            by_cid.insert(cand.content_id.as_str().to_owned(), idx);
+            deduped.push(cand);
+        }
+    }
+    *list = deduped;
 }
 
 /// Budget-aware [`pump_stub_thumbs`]:
@@ -2921,6 +2948,7 @@ pub async fn pump_stub_thumbs_budgeted(
             pinned: record.pinned,
             mtime_unix,
             relkey: rk,
+            extra_relkeys: Vec::new(),
             content_id: cid,
             wants_medium,
         };
@@ -2932,6 +2960,7 @@ pub async fn pump_stub_thumbs_budgeted(
     }
 
     sort_thumb_candidates(&mut missing_small);
+    dedup_thumb_candidates(&mut missing_small, true);
 
     let mut fetches = 0usize;
     let mut fetched_set: std::collections::HashSet<RelKey> = std::collections::HashSet::new();
@@ -2952,6 +2981,11 @@ pub async fn pump_stub_thumbs_budgeted(
                 if fetched_set.insert(candidate.relkey.clone()) {
                     summary.fetched.push(candidate.relkey.clone());
                 }
+                for extra in &candidate.extra_relkeys {
+                    if fetched_set.insert(extra.clone()) {
+                        summary.fetched.push(extra.clone());
+                    }
+                }
                 // Only a stub whose medium tile is really missing (and in
                 // the window) goes on to pass 2: queueing every stub here
                 // would download a second copy of a medium tile that lives
@@ -2961,7 +2995,12 @@ pub async fn pump_stub_thumbs_budgeted(
                 }
             }
             Ok(ThumbFetch::NotPublished) => summary.not_published += 1,
-            Ok(ThumbFetch::Present | ThumbFetch::Throttled) => {}
+            Ok(ThumbFetch::Present) => {
+                if candidate.wants_medium {
+                    missing_medium_only.push(candidate);
+                }
+            }
+            Ok(ThumbFetch::Throttled) => {}
             Err(e) => {
                 log::warn!("stub thumbs (small): {}: {e}", candidate.relkey);
                 summary.failed.push((candidate.relkey, e));
@@ -2978,6 +3017,7 @@ pub async fn pump_stub_thumbs_budgeted(
     // or out-of-window unpinned `_medium.jpg` entries when the store is full
     // (never evicting `.pxy.dng` smart previews from the thumb pump).
     sort_thumb_candidates(&mut missing_medium_only);
+    dedup_thumb_candidates(&mut missing_medium_only, false);
     let empty_leases: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut fetched_medium_this_pass: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -3005,6 +3045,7 @@ pub async fn pump_stub_thumbs_budgeted(
             pinned,
             mtime_unix: cand_mtime,
             relkey: rk,
+            extra_relkeys,
             content_id: cid,
             ..
         } = candidate;
@@ -3168,6 +3209,11 @@ pub async fn pump_stub_thumbs_budgeted(
                 }
                 if fetched_set.insert(rk.clone()) {
                     summary.fetched.push(rk);
+                }
+                for extra in extra_relkeys {
+                    if fetched_set.insert(extra.clone()) {
+                        summary.fetched.push(extra);
+                    }
                 }
             }
             Ok(ThumbFetch::NotPublished) => summary.not_published += 1,
@@ -4000,12 +4046,17 @@ pub async fn pump_stub_previews_budgeted_with_leases(
         }
     }
 
-    // Pinned items first, then most recent photos first, deterministic relkey tiebreak.
+    // Pinned items first, then most recent photos first, deterministic relkey
+    // tiebreak; deduplicate by `ContentId` after sorting so multiple copies of
+    // the same RAW are represented by their pinned or newest copy and consume
+    // at most one fetch slot per distinct preview object.
     candidates.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
     });
+    let mut seen_preview_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    candidates.retain(|(_, _, _, cid)| seen_preview_cids.insert(cid.as_str().to_owned()));
 
     let mut fetched_this_pass: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut leased_snapshot: std::collections::HashSet<String> = leases.map_or_else(
@@ -4969,8 +5020,11 @@ fn prune_alias_candidate(
             return None;
         }
 
-        let was_file = target_alias.is_file();
-        let unlinked = std::fs::remove_file(&target_alias).is_ok() || was_file;
+        let unlinked = match std::fs::remove_file(&target_alias) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return None,
+        };
         let _ = std::fs::remove_file(&rec_path);
         remove_cid_reverse_marker(thumbs_dir, &owner_cid, key);
         if let Some(stem) = hinted_stem {

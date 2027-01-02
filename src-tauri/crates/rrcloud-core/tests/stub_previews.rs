@@ -3649,3 +3649,136 @@ fn medium_alias_generations_retire_on_disk_cache_unlink_and_clear() {
         "clearing the cache directory must drop remaining tracked entries under it"
     );
 }
+
+#[tokio::test]
+async fn duplicate_copies_share_one_fetch_slot_in_thumb_and_preview_pumps() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("dedup-cid-pumps");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+    let now_unix = 1_800_000_000i64;
+
+    // Three copies of photo A share `cid_a` (one copy is recent, two are older),
+    // plus one distinct recent photo B (`cid_b`). With `max_fetches = 2`, a
+    // non-deduplicating pump would spend both slots on copies of A and never
+    // reach B!
+    let (b3_a, cid_a) = cid_of(b"shared-photo-a");
+    for (name, mtime) in [
+        ("2020/a_old1.NEF", now_unix - 5 * 365 * 86_400),
+        ("2021/a_old2.NEF", now_unix - 4 * 365 * 86_400),
+        ("2026/a_recent.NEF", now_unix - 86_400),
+    ] {
+        let mut rec = h::item_record(
+            Kind::Original,
+            ItemState::Stub,
+            10_000_000,
+            mtime * 1_000_000_000,
+            db.device_id(),
+        );
+        rec.blake3 = Some(b3_a.clone());
+        rec.w = Some(6000);
+        rec.h = Some(4000);
+        assert!(db.insert_item(&rel(name), &rec).unwrap());
+    }
+    let cid_b = seed_stub(&db, "2026/b_distinct.NEF", now_unix - 2 * 86_400, false);
+
+    let proxy_bytes = valid_proxy_bytes();
+    for cid in [&cid_a, &cid_b] {
+        s3.put_object(
+            &bucket,
+            &thumb_key(cid, ThumbSize::Small),
+            Bytes::from_static(b"small-jpg"),
+            &opts,
+        )
+        .await
+        .unwrap();
+        s3.put_object(
+            &bucket,
+            &thumb_key(cid, ThumbSize::Medium),
+            Bytes::from_static(b"medium-jpg"),
+            &opts,
+        )
+        .await
+        .unwrap();
+        s3.put_object(
+            &bucket,
+            &preview_key(cid),
+            Bytes::from(proxy_bytes.clone()),
+            &opts,
+        )
+        .await
+        .unwrap();
+    }
+
+    // `max_fetches = 2` for thumbs: Pass 1 fetches small for `cid_a` (1 slot,
+    // seeding all 3 copy relkeys and preserving `wants_medium` from the recent
+    // copy) AND small for `cid_b` (2nd slot)!
+    let ts1 = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 10 * 1024 * 1024)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(stub_small_thumb_present(thumbs.path(), &cid_a));
+    assert!(
+        stub_small_thumb_present(thumbs.path(), &cid_b),
+        "deduplicating cid_a copies must leave the second slot for cid_b"
+    );
+    assert_eq!(
+        ts1.fetched.len(),
+        4,
+        "all 3 sharing relkeys of cid_a plus cid_b must be reported fetched"
+    );
+
+    // Next thumb pass with `max_fetches = 2` fetches medium for both `cid_a`
+    // and `cid_b`!
+    let ts2 = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 10 * 1024 * 1024)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(ts2.failed.is_empty());
+    assert!(stub_thumb_path(thumbs.path(), &cid_a, ThumbSize::Medium).is_file());
+    assert!(stub_thumb_path(thumbs.path(), &cid_b, ThumbSize::Medium).is_file());
+
+    // Preview pump with `max_fetches = 2` must fetch smart previews for BOTH
+    // `cid_a` and `cid_b` rather than spending multiple slots on `cid_a`!
+    let ps = pump_stub_previews_budgeted_with_leases(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), 10 * 1024 * 1024)),
+        None,
+        12,
+        now_unix,
+        &CancelFlag::new(),
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(ps.failed.is_empty());
+    assert!(stub_preview_present(previews.path(), &cid_a));
+    assert!(
+        stub_preview_present(previews.path(), &cid_b),
+        "deduplicating preview candidates by ContentId must allow cid_b to prefetch in the 2nd slot"
+    );
+}

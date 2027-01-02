@@ -805,7 +805,8 @@ fn generate_project_thumbnail(
     )?;
     let small_len = fs::copy(cover_small, &small_path).ok()?;
     let medium_bytes = fs::read(cover_medium).ok()?;
-    let generation = crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_bytes);
+    let generation =
+        crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_bytes).ok()?;
     crate::app::storage::record_thumbnail_write(small_len + medium_bytes.len() as u64);
     Some((
         small_path.to_string_lossy().into_owned(),
@@ -947,9 +948,9 @@ pub fn generate_single_thumbnail_and_cache(
             encode_thumbnail(&thumb_image, target_width_medium),
         )
     {
-        let _ = fs::write(&small_path, &small_data);
+        fs::write(&small_path, &small_data).ok()?;
         let generation =
-            crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_data);
+            crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_data).ok()?;
         crate::app::storage::record_thumbnail_write((small_data.len() + medium_data.len()) as u64);
         return Some((
             small_path.to_string_lossy().into_owned(),

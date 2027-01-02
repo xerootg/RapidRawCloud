@@ -549,15 +549,16 @@ pub fn admit_editor_preview_job(
 }
 
 /// Atomically snapshots `(original_image, load_image_generation)` under the
-/// editor session lock for `generate_uncropped_preview` while checking
-/// `session_id`.
+/// editor session lock for `generate_uncropped_preview` while checking that
+/// `session_id` owns the published image and `expected_path` matches.
 pub fn snapshot_editor_image(
     state: &crate::app::state::AppState,
+    expected_path: Option<&str>,
     session_id: Option<u64>,
 ) -> Result<(crate::app::state::LoadedImage, usize), String> {
     #[cfg(feature = "sync")]
     {
-        crate::sync::low_memory::snapshot_editor_image(state, session_id)
+        crate::sync::low_memory::snapshot_editor_image(state, expected_path, session_id)
     }
     #[cfg(not(feature = "sync"))]
     {
@@ -569,6 +570,9 @@ pub fn snapshot_editor_image(
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| "No original image loaded".to_string())?;
+        if expected_path.is_some_and(|p| p != loaded.path) {
+            return Err("Load cancelled".to_string());
+        }
         let generation = state.load_image_generation.load(Ordering::SeqCst);
         Ok((loaded, generation))
     }
@@ -1107,21 +1111,62 @@ pub fn touch_stub_medium_thumb(image_path: &Path) {
     }
 }
 
-/// Writes a locally rendered `$APPCACHE/thumbnails/<hash>_medium.jpg` under the
-/// per-alias lock so writing a hydrated/local medium thumbnail never truncates
-/// an old hardlink in place or races an eviction pass, clears any old
-/// stub-alias ownership record for `medium_path`, and returns the minted
-/// generation token captured before releasing the lock.
-pub fn write_local_medium_thumbnail(medium_path: &Path, medium_data: &[u8]) -> Option<u64> {
+/// Atomically writes a locally rendered `$APPCACHE/thumbnails/<hash>_medium.jpg`
+/// via temp-sibling + rename under the per-alias lock so writing a
+/// hydrated/local medium thumbnail never truncates an old hardlink in place or
+/// races an eviction pass, clears any old stub-alias ownership record, and
+/// mints a generation token only after the atomic replacement succeeds.
+pub fn write_local_medium_thumbnail(
+    medium_path: &Path,
+    medium_data: &[u8],
+) -> std::io::Result<Option<u64>> {
     #[cfg(feature = "sync")]
     {
-        Some(imp::write_local_medium_thumbnail(medium_path, medium_data))
+        imp::write_local_medium_thumbnail(medium_path, medium_data).map(Some)
     }
     #[cfg(not(feature = "sync"))]
     {
-        let _ = std::fs::write(medium_path, medium_data);
-        None
+        write_medium_thumbnail_atomic(medium_path, medium_data).map(|()| None)
     }
+}
+
+fn write_medium_thumbnail_atomic(medium_path: &Path, medium_data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = medium_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = medium_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "medium.jpg".to_owned());
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".rr.thumb-{name}-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = file.write_all(medium_data).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, medium_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// The raw `_medium.jpg` thumbnail bytes for the cloud stub at `image_path`
@@ -1887,16 +1932,20 @@ mod imp {
         }
     }
 
-    pub fn write_local_medium_thumbnail(medium_path: &Path, medium_data: &[u8]) -> u64 {
+    pub fn write_local_medium_thumbnail(
+        medium_path: &Path,
+        medium_data: &[u8],
+    ) -> std::io::Result<u64> {
         rrcloud_core::transfer::with_medium_alias_lock(medium_path, || {
-            let _ = std::fs::remove_file(medium_path);
-            let _ = std::fs::write(medium_path, medium_data);
+            super::write_medium_thumbnail_atomic(medium_path, medium_data)?;
             if let Some(mgr) = global_manager() {
                 mgr.clear_seeded_medium_alias_locked(medium_path);
             } else {
                 rrcloud_core::transfer::clear_seeded_medium_alias_locked(None, medium_path);
             }
-            rrcloud_core::transfer::bump_medium_alias_generation_locked(medium_path)
+            Ok(rrcloud_core::transfer::bump_medium_alias_generation_locked(
+                medium_path,
+            ))
         })
     }
 

@@ -146,6 +146,12 @@ export const currentEditorSessionId = (path: string): number | null =>
 export const isEditorSessionOpen = (id: number, path: string): boolean =>
   openSession !== null && openSession.id === id && openSession.path === path;
 
+export const isWireEditorSessionOpen = (wireSessionId: number, path: string): boolean =>
+  openSession !== null &&
+  resolvedEditorEpoch !== null &&
+  resolvedEditorEpoch * SESSION_EPOCH_STRIDE + openSession.id === wireSessionId &&
+  openSession.path === path;
+
 export const closeEditorSession = (): number => {
   const id = openSession?.id ?? lastEditorSessionId;
   openSession = null;
