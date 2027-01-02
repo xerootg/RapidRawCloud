@@ -332,6 +332,14 @@ pub fn thumbnail_source_cache_limits(defaults: (usize, usize)) -> (usize, usize)
     }
 }
 
+pub fn admit_thumbnail_source(entry_bytes: usize, max_entries: usize, max_bytes: usize) -> bool {
+    if is_active() {
+        max_entries > 0 && entry_bytes <= max_bytes
+    } else {
+        max_entries > 0
+    }
+}
+
 /// Drops the oldest entries of an oldest-first cache until it holds at most
 /// `max_entries` entries and at most `max_bytes` bytes in total. Unlike
 /// upstream's `DecodedImageCache::evict`, neither "newest" nor the `current`
@@ -1129,10 +1137,56 @@ mod tests {
         );
 
         set_active(true);
+        assert!(admit_thumbnail_source(16 << 20, 1, 32 << 20));
+        assert!(!admit_thumbnail_source(64 << 20, 1, 32 << 20));
         assert!(thumbnail_worker_enabled(0, 4));
         assert!(thumbnail_worker_enabled(1, 4));
         assert!(!thumbnail_worker_enabled(2, 4));
         assert!(!thumbnail_worker_enabled(3, 4));
+
+        // Compacted `Half` entry under 192 MiB that expands above 192 MiB on
+        // `DecodedImageCache::get()` must be returned to the caller without
+        // staying retained in the cache when Low-RAM mode is active.
+        set_active(false);
+        assert!(
+            admit_thumbnail_source(300 << 20, 8, 256 << 20),
+            "Low-RAM Off retains upstream single-entry admission"
+        );
+        let fp = {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), b"raw").unwrap();
+            DecodeFingerprint::for_file(tmp.path(), &AppSettings::default()).unwrap()
+        };
+        let mut decoded_cache = DecodedImageCache::new(2);
+        let full_img = Arc::new(DynamicImage::ImageRgb32F(image::Rgb32FImage::new(
+            6000, 3200,
+        )));
+        assert!(full_img.as_bytes().len() > LOW_MEM_DECODED_CACHE_BUDGET_BYTES);
+        let half = crate::render::cache_utils::HalfImage::from_image(&full_img).unwrap();
+        decoded_cache.insert(
+            "compacted.nef".into(),
+            fp.clone(),
+            Arc::clone(&full_img),
+            HashMap::new(),
+        );
+        drop(full_img);
+        let source = decoded_cache.take_for_compaction("compacted.nef").unwrap();
+        decoded_cache.store_compacted("compacted.nef", &source, half);
+        drop(source);
+
+        set_active(true);
+        OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
+        decoded_cache.set_capacity(1);
+        assert!(
+            decoded_cache.contains("compacted.nef", &fp),
+            "115 MiB compacted Half entry initially fits under 192 MiB"
+        );
+        let expanded = decoded_cache.get("compacted.nef", &fp);
+        assert!(expanded.is_some(), "get() still returns the expanded image");
+        assert!(
+            !decoded_cache.contains("compacted.nef", &fp),
+            "230 MiB expanded Full buffer must not stay cached above the 192 MiB Low-RAM cap"
+        );
         ACTIVE_STATE.store(prev, Ordering::Relaxed);
     }
 

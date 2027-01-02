@@ -5,6 +5,7 @@ import { AppSettings } from '../types/settings';
 import { SupportedTypes } from '../types/library';
 import { Invokes } from '../types/invokes';
 import { DEFAULT_THEME_ID } from '../utils/themes';
+import { computeSettingsPatch, enqueueSettingsTask } from '../utils/settingsQueue';
 
 interface SettingsState {
   appSettings: AppSettings | null;
@@ -46,17 +47,24 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       return;
     }
 
+    const applyPatch = computeSettingsPatch(get().appSettings, newSettings);
     if (newSettings.theme && newSettings.theme !== get().theme) {
       set({ theme: newSettings.theme });
     }
-
-    const { searchCriteria: _searchCriteria, ...settingsToSave } = newSettings as any;
     set({ appSettings: newSettings });
 
-    try {
-      await invoke(Invokes.SaveSettings, { settings: settingsToSave });
-    } catch (err) {
-      console.error('Failed to save settings:', err);
-    }
+    await enqueueSettingsTask(async () => {
+      const merged = applyPatch(get().appSettings);
+      if (merged.theme && merged.theme !== get().theme) {
+        set({ theme: merged.theme });
+      }
+      set({ appSettings: merged });
+      const { searchCriteria: _searchCriteria, ...settingsToSave } = merged as any;
+      try {
+        await invoke(Invokes.SaveSettings, { settings: settingsToSave });
+      } catch (err) {
+        console.error('Failed to save settings:', err);
+      }
+    });
   },
 }));

@@ -548,7 +548,7 @@ fn generate_thumbnail_data_with_metadata(
                 THUMBNAIL_SOURCE_CACHE_BYTES,
             ));
             let base_bytes = bytes(&base);
-            if max_entries > 0 && base_bytes <= max_bytes {
+            if crate::sync::hooks::admit_thumbnail_source(base_bytes, max_entries, max_bytes) {
                 let mut total: usize = cache.values().map(|entry| bytes(entry)).sum();
                 while !cache.is_empty()
                     && (cache.len() >= max_entries || total + base_bytes > max_bytes)
@@ -872,6 +872,8 @@ pub fn generate_single_thumbnail_and_cache(
 
     if !force_regenerate && small_path.exists() && medium_path.exists() {
         crate::app::storage::mark_used(&small_path);
+        crate::app::storage::mark_used(&medium_path);
+        crate::sync::hooks::touch_stub_medium_thumb(&source_path);
         return Some((
             small_path.to_string_lossy().into_owned(),
             medium_path.to_string_lossy().into_owned(),
@@ -892,16 +894,19 @@ pub fn generate_single_thumbnail_and_cache(
         .map(|m| m.len() == 0)
         .unwrap_or(false);
     if is_cloud_placeholder(&source_path) || is_empty_source {
-        return crate::sync::hooks::stub_thumbnails(&source_path, thumb_cache_dir).map(
-            |(small, medium)| {
-                (
-                    small.to_string_lossy().into_owned(),
-                    medium.to_string_lossy().into_owned(),
-                    rating,
-                    is_edited,
-                )
-            },
-        );
+        return crate::sync::hooks::stub_thumbnails(
+            &source_path,
+            thumb_cache_dir,
+            force_regenerate,
+        )
+        .map(|(small, medium)| {
+            (
+                small.to_string_lossy().into_owned(),
+                medium.to_string_lossy().into_owned(),
+                rating,
+                is_edited,
+            )
+        });
     }
 
     let target_width_small = settings.small_thumbnail_resolution.unwrap_or(480);

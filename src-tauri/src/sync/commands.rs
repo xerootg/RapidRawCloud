@@ -432,13 +432,15 @@ pub async fn sync_retire_device(
 /// releases resident editor CPU/GPU buffers immediately.
 #[tauri::command]
 pub fn sync_flush_path(
-    path: String,
+    path: Option<String>,
     leave_editor: Option<bool>,
     editor_session_id: Option<u64>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) {
-    state.sync_manager.note_flush_hint(&PathBuf::from(path));
+    if let Some(path) = path.filter(|p| !p.is_empty()) {
+        state.sync_manager.note_flush_hint(&PathBuf::from(path));
+    }
     if leave_editor == Some(true) {
         crate::sync::hooks::leave_editor(&app, editor_session_id);
     }

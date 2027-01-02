@@ -506,6 +506,7 @@ impl DecodedImageCache {
             image: CachedImage::Full(Arc::clone(&image)),
             ..entry
         });
+        self.enforce_low_mem_limits();
         Some((image, exif))
     }
 
@@ -585,6 +586,10 @@ impl DecodedImageCache {
         {
             self.items.remove(pos);
         }
+        self.enforce_low_mem_limits();
+    }
+
+    fn enforce_low_mem_limits(&mut self) {
         crate::sync::hooks::enforce_decoded_cache_limits(
             self.capacity(),
             *DECODED_CACHE_BUDGET_BYTES,

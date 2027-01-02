@@ -3733,10 +3733,18 @@ pub async fn pump_stub_previews_budgeted_with_leases(
             if !eligible_state {
                 continue;
             }
-            let (Some(w), Some(h)) = (record.w, record.h) else {
-                continue;
-            };
-            if w == 0 || h == 0 {
+            let has_dims = record
+                .w
+                .zip(record.h)
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| {
+                    db.get_preview_dims(&cid)
+                        .ok()
+                        .flatten()
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                })
+                .is_some();
+            if !has_dims {
                 continue;
             }
             if !within_prefetch_window(record.pinned, mtime_unix, prefetch_months, now_unix) {

@@ -682,10 +682,11 @@ pub fn preview_jpeg(virtual_path: &str, level: PreviewLevel) -> Result<Vec<u8>, 
                         Ok(EmbeddedPreviewOutcome::Decoded(preview)) => {
                             return encode_jpeg(preview);
                         }
-                        Ok(EmbeddedPreviewOutcome::LimitExceeded) => {
-                            return Err("embedded preview exceeds supported dimensions".into());
-                        }
-                        Ok(EmbeddedPreviewOutcome::NotFound) | Err(_) => {}
+                        Ok(
+                            EmbeddedPreviewOutcome::LimitExceeded
+                            | EmbeddedPreviewOutcome::NotFound,
+                        )
+                        | Err(_) => {}
                     }
                 }
                 // Fall back directly to the bucket's `_medium.jpg` thumbnail

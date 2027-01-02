@@ -161,17 +161,18 @@ export const livePreviewUrls = (): Array<string | null | undefined> => {
   return [finalPreviewUrl, uncroppedAdjustedPreviewUrl, originalPreview?.url, interactivePatch?.url];
 };
 
-export const flushEditorPath = (path: string, leavingSessionId?: number) => {
+export const flushEditorPath = (path: string | null | undefined, leavingSessionId?: number) => {
+  const cleanPath = path && path.length > 0 ? path : null;
   if (leavingSessionId !== undefined) {
     void wireEditorSessionId(leavingSessionId).then((editorSessionId) => {
-      invoke(Invokes.SyncFlushPath, { path, leaveEditor: true, editorSessionId }).catch(() => {});
+      invoke(Invokes.SyncFlushPath, { path: cleanPath, leaveEditor: true, editorSessionId }).catch(() => {});
     });
-  } else {
-    invoke(Invokes.SyncFlushPath, { path }).catch(() => {});
+  } else if (cleanPath) {
+    invoke(Invokes.SyncFlushPath, { path: cleanPath }).catch(() => {});
   }
 };
 
-export const leaveEditorSession = (path: string, previewUrls: Array<string | null | undefined>) => {
+export const leaveEditorSession = (path: string | null | undefined, previewUrls: Array<string | null | undefined>) => {
   previewUrls.forEach(releasePreviewUrl);
   flushEditorPath(path, closeEditorSession());
 };
@@ -179,7 +180,7 @@ export const leaveEditorSession = (path: string, previewUrls: Array<string | nul
 export const leaveEditorAfter = (path: string | null | undefined, close: () => void) => {
   const previewUrls = livePreviewUrls();
   close();
-  if (path) leaveEditorSession(path, previewUrls);
+  leaveEditorSession(path, previewUrls);
 };
 
 let editorLeave: (() => void) | null = null;

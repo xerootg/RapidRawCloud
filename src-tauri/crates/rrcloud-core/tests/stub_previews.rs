@@ -3008,3 +3008,62 @@ async fn converge_dirty_recovers_preview_dimensions_when_preview_arrived_first()
         "converge_dirty must recover dimensions recorded when Kind::Preview arrived first"
     );
 }
+
+#[tokio::test]
+async fn preview_pump_prefetches_eligible_item_via_preview_dims_table_when_record_dims_missing() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("pump-preview-dims-fallback");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+
+    let dev_a = dev(DEV_A);
+    let (_da, _pa, db) = open_db(&dev_a);
+
+    let raw = proxy_bytes_with_dims(32, 24);
+    let b3 = Blake3Hex::from_bytes(&raw);
+    let cid = ContentId::from_blake3(&b3);
+    let proxy = rrcloud_core::proxy::generate_proxy(&raw).unwrap().dng;
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid),
+        Bytes::from(proxy),
+        &PutObjectOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // Simulate a record whose `(w, h)` on `ItemRecord` remained `None` (e.g.
+    // `Kind::Preview` arrived while upload was in progress) while the
+    // content-keyed `preview_dims` table already holds `(32, 24)`.
+    let rk = rel("2026/in_progress_dims.nef");
+    let mut rec = h::item_record(
+        Kind::Original,
+        ItemState::Stub,
+        raw.len() as u64,
+        1_760_000_000 * 1_000_000_000,
+        db.device_id(),
+    );
+    rec.content_id = Some(cid.clone());
+    rec.blake3 = Some(b3);
+    assert!(db.insert_item(&rk, &rec).unwrap());
+    db.set_preview_dims(&cid, (32, 24)).unwrap();
+
+    let summary = rrcloud_core::transfer::pump_stub_previews_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), 64 << 20)),
+        12,
+        1_760_000_100,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.fetched, vec![rk]);
+    assert!(stub_preview_present(previews.path(), &cid));
+}

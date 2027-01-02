@@ -732,6 +732,23 @@ pub fn thumbnail_source_cache_limits(defaults: (usize, usize)) -> (usize, usize)
     }
 }
 
+/// Whether `thumbnail_source_cache` should admit a working image of
+/// `entry_bytes`. Under Low-RAM mode a single oversized working image
+/// (`entry_bytes > max_bytes`) is rejected outright; with Low-RAM Off (and when
+/// `sync` is off) upstream's single-entry admission policy stands (`max_entries
+/// > 0`), evicting older entries while still caching the active working image.
+pub fn admit_thumbnail_source(entry_bytes: usize, max_entries: usize, max_bytes: usize) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::admit_thumbnail_source(entry_bytes, max_entries, max_bytes)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (entry_bytes, max_bytes);
+        max_entries > 0
+    }
+}
+
 /// Effective `(lut_bytes, swatch_lut_bytes)` budgets for `LutCache`.
 pub fn lut_cache_budgets(defaults: (usize, usize)) -> (usize, usize) {
     #[cfg(feature = "sync")]
@@ -831,15 +848,30 @@ pub fn proxy_as_shot(proxy_bytes: &[u8]) -> Option<crate::decode::as_shot::AsSho
 pub fn stub_thumbnails(
     image_path: &Path,
     cache_thumbnails_dir: &Path,
+    force_regenerate: bool,
 ) -> Option<(PathBuf, PathBuf)> {
     #[cfg(feature = "sync")]
     {
-        imp::stub_thumbnails(image_path, cache_thumbnails_dir)
+        imp::stub_thumbnails(image_path, cache_thumbnails_dir, force_regenerate)
     }
     #[cfg(not(feature = "sync"))]
     {
-        let _ = (image_path, cache_thumbnails_dir);
+        let _ = (image_path, cache_thumbnails_dir, force_regenerate);
         None
+    }
+}
+
+/// Refreshes the durable `_medium.jpg` thumbnail's LRU mtime when `image_path`
+/// is a cloud stub served through the thumbnail worker's disk-cache hit path
+/// (`library/thumbnails.rs`). Fast no-op for non-stubs and when `sync` is off.
+pub fn touch_stub_medium_thumb(image_path: &Path) {
+    #[cfg(feature = "sync")]
+    {
+        imp::touch_stub_medium_thumb(image_path);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = image_path;
     }
 }
 
@@ -1590,11 +1622,20 @@ mod imp {
     pub fn stub_thumbnails(
         image_path: &Path,
         cache_thumbnails_dir: &Path,
+        force_regenerate: bool,
     ) -> Option<(PathBuf, PathBuf)> {
         // §3.5 thumb seeding for cloud stubs: link (fetching on demand) the
         // bucket's thumbs into the webview cache. No configured manager ⇒
         // `None`, so the generator's placeholder path is unchanged.
-        global_manager().and_then(|mgr| mgr.stub_thumbnails(image_path, cache_thumbnails_dir))
+        global_manager().and_then(|mgr| {
+            mgr.stub_thumbnails_with(image_path, cache_thumbnails_dir, force_regenerate)
+        })
+    }
+
+    pub fn touch_stub_medium_thumb(image_path: &Path) {
+        if let Some(mgr) = global_manager() {
+            mgr.touch_stub_medium_thumb(image_path);
+        }
     }
 
     pub fn stub_medium_thumb_bytes(image_path: &Path) -> Option<Vec<u8>> {

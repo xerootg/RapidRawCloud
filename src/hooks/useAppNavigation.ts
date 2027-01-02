@@ -148,7 +148,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     // project close, or Low-RAM mode keeps its frames and preview URLs.
     const previewUrls = livePreviewUrls();
     const projectPath = enterLibrary();
-    if (projectPath) leaveEditorSession(projectPath, previewUrls);
+    if (projectPath || lowMemoryActive()) leaveEditorSession(projectPath, previewUrls);
     useLibraryStore.getState().setLibrary({
       rootPaths: [],
       currentFolderPath: null,
@@ -234,8 +234,10 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     // reopen is never cleared. In normal mode Back retains the selected photo,
     // so the frontend session stays open and only the flush hint is sent.
     const leavingPath = selectedImage?.path ?? projectPath;
-    if (leavingPath) {
-      flushEditorPath(leavingPath, tearingDownOccupant ? leavingSessionId : undefined);
+    if (tearingDownOccupant) {
+      flushEditorPath(leavingPath, leavingSessionId);
+    } else if (leavingPath) {
+      flushEditorPath(leavingPath);
     }
 
     const isStillVisible =
@@ -543,8 +545,9 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
         // different photos, and no occupant is left behind in the Library.
         const selectedImage = preserveEditor ? null : useEditorStore.getState().selectedImage;
 
-        if (!preserveEditor && projectPath && !selectedImage) {
-          // Low-RAM mode: a closed video project leaves its frames resident.
+        if (!preserveEditor && !selectedImage && (projectPath || lowMemoryActive())) {
+          // Low-RAM mode: a closed video project or failed/uncommitted photo
+          // open leaves no selected path, so still send session teardown.
           leaveEditorSession(projectPath, previewUrls);
         }
 

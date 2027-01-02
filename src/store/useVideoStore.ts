@@ -28,6 +28,7 @@ import { Adjustments, INITIAL_ADJUSTMENTS } from '../utils/adjustments';
 import {
   forgetSentPatches,
   editorSessionFor,
+  isEditorSessionOpen,
   leaveEditorAfter,
   leaveEditorSession,
   leaveEditorToLibrary,
@@ -639,21 +640,22 @@ const publishInstalledFrame = () => {
 const installRender = async (project: VideoProject, path: string, time: number, target: string, below?: string) => {
   const sessionId = editorSessionFor(path);
   const titleKeys = await ensureTitleRasters(project, project.settings.height);
-  installed = await withRevision(project, async (revision) => {
+  if (!isEditorSessionOpen(sessionId, path)) return;
+  const next = await withRevision(project, async (revision) => {
     const key = `${path}#${revision}@${time}`;
     if (installed?.key === key) return { ...installed, target };
-    return {
-      key,
-      path,
-      target,
-      frame: await videoInstallFrame<InstalledFrame>(sessionId, {
-        revision,
-        time,
-        below,
-        view: { targetResolution: null, contentPath: path, titleKeys, useProxies: false, lookOverrides: {} },
-      }),
-    };
+    if (!isEditorSessionOpen(sessionId, path)) return null;
+    const frame = await videoInstallFrame<InstalledFrame>(sessionId, {
+      revision,
+      time,
+      below,
+      view: { targetResolution: null, contentPath: path, titleKeys, useProxies: false, lookOverrides: {} },
+    });
+    return isEditorSessionOpen(sessionId, path) ? { key, path, target, frame } : null;
   });
+  if (next && isEditorSessionOpen(sessionId, path)) {
+    installed = next;
+  }
 };
 
 const installFrame = async (
@@ -684,9 +686,11 @@ const installFrame = async (
   if (media.kind === 'sequence' && project) {
     await installRender(sequenceProject(project, media.id), path, time, target);
   } else {
+    const sessionId = info.isStill ? openEditorSession(path) : editorSessionFor(path);
     const frame = info.isStill
-      ? await loadImage<InstalledFrame>(path, openEditorSession(path))
-      : await videoSeek<InstalledFrame>(request, editorSessionFor(path));
+      ? await loadImage<InstalledFrame>(path, sessionId)
+      : await videoSeek<InstalledFrame>(request, sessionId);
+    if (!isEditorSessionOpen(sessionId, path)) return;
     installed = { key, path, target, frame };
   }
 };

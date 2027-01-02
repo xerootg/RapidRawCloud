@@ -8,6 +8,7 @@ import { useSyncStore } from '../../../store/useSyncStore';
 import { useSyncActions } from '../../../hooks/useSyncActions';
 import { Invokes } from '../../../types/invokes';
 import { SyncSettings } from '../../../types/sync';
+import { enqueueSettingsTask, stripSearchCriteria } from '../../../utils/settingsQueue';
 import DeviceManagementPanel from './DeviceManagementPanel';
 import RecentlyDeletedView from './RecentlyDeletedView';
 import DiagnosticsSection from './DiagnosticsSection';
@@ -56,7 +57,6 @@ export default function SyncSettingsSection() {
   const [pairMessage, setPairMessage] = useState('');
   const ignoreSyncRef = useRef<SyncSettings | null>(null);
   const formRef = useRef<SyncSettings>(form);
-  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingSavesRef = useRef(0);
 
   const updateForm = (updater: SyncSettings | ((prev: SyncSettings) => SyncSettings)) => {
@@ -70,14 +70,12 @@ export default function SyncSettingsSection() {
   const enqueueSave = (work: () => Promise<void>) => {
     pendingSavesRef.current += 1;
     setSavingSettings(true);
-    const run = saveQueueRef.current.then(work, work);
-    saveQueueRef.current = run.finally(() => {
+    return enqueueSettingsTask(work).finally(() => {
       pendingSavesRef.current -= 1;
       if (pendingSavesRef.current === 0) {
         setSavingSettings(false);
       }
     });
-    return run;
   };
 
   const persistSyncSettings = async (nextSync: SyncSettings) => {
@@ -87,12 +85,11 @@ export default function SyncSettingsSection() {
       useSettingsStore.getState().setTheme(latest.theme);
     }
     const nextSettings = { ...latest, sync: nextSync };
-    const { searchCriteria: _searchCriteria, ...settingsToSave } = nextSettings as typeof nextSettings & {
-      searchCriteria?: unknown;
-    };
-    await invoke(Invokes.SaveSettings, { settings: settingsToSave });
+    await invoke(Invokes.SaveSettings, { settings: stripSearchCriteria(nextSettings) });
+    const current = useSettingsStore.getState().appSettings ?? latest;
+    const committed = { ...current, sync: nextSync };
     ignoreSyncRef.current = nextSync;
-    setAppSettings(nextSettings);
+    setAppSettings(committed);
   };
 
   useEffect(() => {
