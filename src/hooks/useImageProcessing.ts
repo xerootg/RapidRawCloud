@@ -353,20 +353,25 @@ export function useImageProcessing(
   const throttledUncroppedPreview = useMemo(
     () =>
       throttle(
-        (adj: Adjustments, targetResolution: number) => {
-          const requestedImage = useEditorStore.getState().selectedImage;
-          if (!requestedImage?.isReady || editorFramePending()) return;
-          const sessionId = currentEditorSessionId(requestedImage.path);
-          if (sessionId === null) return;
+        (requestedPath: string, sessionId: number, adj: Adjustments, targetResolution: number) => {
+          const currentImage = useEditorStore.getState().selectedImage;
+          if (
+            !currentImage?.isReady ||
+            currentImage.path !== requestedPath ||
+            !isEditorSessionOpen(sessionId, requestedPath) ||
+            editorFramePending()
+          ) {
+            return;
+          }
           const jobId = ++uncroppedJobIdRef.current;
           const { payload, markSent } = prepareAdjustmentsPayload(adj);
           invokeGenerateUncroppedPreview<ArrayBuffer>(
-            { jsAdjustments: payload, targetResolution, expectedPath: requestedImage.path },
+            { jsAdjustments: payload, targetResolution, expectedPath: requestedPath },
             sessionId,
           )
             .then(async (buffer) => {
               markSent();
-              if (!buffer || buffer.byteLength === 0 || !isEditorSessionOpen(sessionId, requestedImage.path)) {
+              if (!buffer || buffer.byteLength === 0 || !isEditorSessionOpen(sessionId, requestedPath)) {
                 return;
               }
               const url = URL.createObjectURL(new Blob([buffer], { type: 'image/jpeg' }));
@@ -375,8 +380,8 @@ export function useImageProcessing(
               await image.decode().catch(() => {});
               if (
                 jobId < latestUncroppedJobIdRef.current ||
-                useEditorStore.getState().selectedImage?.path !== requestedImage.path ||
-                !isEditorSessionOpen(sessionId, requestedImage.path)
+                useEditorStore.getState().selectedImage?.path !== requestedPath ||
+                !isEditorSessionOpen(sessionId, requestedPath)
               ) {
                 URL.revokeObjectURL(url);
                 return;
@@ -388,7 +393,7 @@ export function useImageProcessing(
               });
             })
             .catch((err) => {
-              if (lastUncroppedRequestRef.current?.path === requestedImage.path) {
+              if (lastUncroppedRequestRef.current?.path === requestedPath) {
                 lastUncroppedRequestRef.current = null;
               }
               if (err !== 'Load cancelled') {
@@ -460,9 +465,12 @@ export function useImageProcessing(
     const path = selectedImage?.path;
     if (activeView !== 'editor' || activePanel !== Panel.Crop || !selectedImage?.isReady || !path) {
       lastUncroppedRequestRef.current = null;
+      throttledUncroppedPreview.cancel();
       return;
     }
     if (editorFramePending()) return;
+    const sessionId = currentEditorSessionId(path);
+    if (sessionId === null) return;
     const last = lastUncroppedRequestRef.current?.path === path ? lastUncroppedRequestRef.current : null;
     const res = Math.max(uncroppedTargetRes, last?.res ?? 0);
     if (
@@ -473,7 +481,7 @@ export function useImageProcessing(
     )
       return;
     lastUncroppedRequestRef.current = { path, adjustments, res, revision: displayRevision };
-    throttledUncroppedPreview(adjustments, res);
+    throttledUncroppedPreview(path, sessionId, adjustments, res);
   }, [
     activeView,
     adjustments,

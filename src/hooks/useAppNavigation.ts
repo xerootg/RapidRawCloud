@@ -274,7 +274,15 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
       // move the Library selection themselves, so nothing else is lost.
       const lowMem = lowMemoryActive();
       if (!openInEditor && useUIStore.getState().activeView !== 'editor' && lowMem) return;
-      if (routeLibraryOpen(path, openInEditor)) return;
+      const preRouteUrls = livePreviewUrls();
+      const routed = routeLibraryOpen(path, openInEditor);
+      const stillLiveAfterRoute = new Set(livePreviewUrls().filter((u): u is string => Boolean(u)));
+      preRouteUrls.forEach((url) => {
+        if (url && !stillLiveAfterRoute.has(url) && !globalImageCache.isProtected(url)) {
+          releasePreviewUrl(url);
+        }
+      });
+      if (routed) return;
       const generation = ++imageSelectGeneration;
       const { selectedImage, isSliderDragging, resetHistory, stashHistory, setEditor } = useEditorStore.getState();
       const { setLibrary } = useLibraryStore.getState();

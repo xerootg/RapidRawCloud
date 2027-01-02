@@ -673,16 +673,11 @@ pub fn invalidate_proxy_handle(handle: &ProxyHandle) {
 pub fn invalidate_proxy_handle_with(handle: &ProxyHandle, confirmed_invalid: bool) {
     #[cfg(feature = "sync")]
     {
-        let (_, reclaimed) = rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+        let _ = rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
             &handle.dng_path,
             handle._open_file.as_deref(),
             confirmed_invalid,
         );
-        if reclaimed > 0
-            && let Some(mgr) = super::global_manager()
-        {
-            mgr.note_cached_preview_removed(reclaimed);
-        }
     }
     #[cfg(not(feature = "sync"))]
     {
@@ -1992,10 +1987,10 @@ mod imp {
     }
 
     pub fn on_thumbnail_cache_cleared(thumb_cache_dir: &Path) {
-        rrcloud_core::transfer::clear_medium_alias_registry_under(thumb_cache_dir);
         if let Some(mgr) = global_manager() {
             mgr.clear_seeded_medium_aliases_under(thumb_cache_dir);
         }
+        rrcloud_core::transfer::clear_medium_alias_registry_under(thumb_cache_dir);
     }
 
     pub fn stub_medium_thumb_bytes(image_path: &Path) -> Option<Vec<u8>> {

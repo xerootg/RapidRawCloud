@@ -2581,11 +2581,14 @@ async fn fetch_stub_thumbs_selected(
                         *rem -= len;
                     }
                 }
-                write_atomic(&dest, &bytes)?;
-                let _ = std::fs::remove_file(&marker);
                 if size == ThumbSize::Medium {
+                    let _ = write_budgeted_medium_jpeg(thumbs_dir, &dest, &bytes)
+                        .map_err(|e| io_err(&dest, e))?;
                     let _ = std::fs::remove_file(medium_size_hint_path(thumbs_dir, content_id));
+                } else {
+                    write_atomic(&dest, &bytes)?;
                 }
+                let _ = std::fs::remove_file(&marker);
                 fetched_any = true;
             }
             Err(e) if e.is_no_such_key() => {
@@ -2700,15 +2703,156 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), TransferError> {
     Ok(())
 }
 
-/// Coordinates `.pxy.dng` atomic renames and failed-decode invalidations so
-/// [`invalidate_cached_stub_preview_version`] only removes and negative-caches
-/// the exact file version that failed decoding, never a newer replacement
-/// installed concurrently.
-static PREVIEW_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Coordinates budgeted preview-store (`*.pxy.dng` and `*_medium.jpg`) atomic
+/// installs, unlinks, failed-decode invalidations, and directory-usage scans so
+/// cached resident byte totals stay synchronized with on-disk files.
+#[derive(Default)]
+struct PreviewCacheAccounting {
+    totals: std::collections::HashMap<(PathBuf, PathBuf), u64>,
+}
+
+impl PreviewCacheAccounting {
+    fn note_dir_delta(&mut self, dir: &Path, added: u64, removed: u64) {
+        if added == 0 && removed == 0 {
+            return;
+        }
+        for ((previews_dir, thumbs_dir), used) in &mut self.totals {
+            if previews_dir == dir || thumbs_dir == dir {
+                *used = used.saturating_add(added).saturating_sub(removed);
+            }
+        }
+    }
+
+    fn set_total(&mut self, previews_dir: &Path, thumbs_dir: &Path, total: u64) {
+        self.totals.insert(
+            (previews_dir.to_path_buf(), thumbs_dir.to_path_buf()),
+            total,
+        );
+    }
+
+    fn get_total(&self, previews_dir: &Path, thumbs_dir: &Path) -> Option<u64> {
+        self.totals
+            .get(&(previews_dir.to_path_buf(), thumbs_dir.to_path_buf()))
+            .copied()
+    }
+
+    fn clear_total(&mut self, previews_dir: &Path, thumbs_dir: &Path) {
+        self.totals
+            .remove(&(previews_dir.to_path_buf(), thumbs_dir.to_path_buf()));
+    }
+}
+
+static PREVIEW_CACHE_ACCOUNTING: std::sync::OnceLock<std::sync::Mutex<PreviewCacheAccounting>> =
+    std::sync::OnceLock::new();
+
+fn lock_preview_cache_accounting() -> std::sync::MutexGuard<'static, PreviewCacheAccounting> {
+    PREVIEW_CACHE_ACCOUNTING
+        .get_or_init(|| std::sync::Mutex::new(PreviewCacheAccounting::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Atomically writes `bytes` to `dest` inside budgeted `store_dir` (`thumbs_dir`
+/// or `previews_dir`) and updates any cached preview-store byte totals under
+/// the accounting lock, returning the previous file size replaced (`0` if new).
+pub fn write_budgeted_medium_jpeg(
+    store_dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+) -> std::io::Result<u64> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = write_temp_sibling(dest, bytes).map_err(|e| match e {
+        TransferError::Io { source, .. } => source,
+        other => std::io::Error::other(other.to_string()),
+    })?;
+    let mut acct = lock_preview_cache_accounting();
+    let prev_len = std::fs::metadata(dest)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    acct.note_dir_delta(store_dir, bytes.len() as u64, prev_len);
+    Ok(prev_len)
+}
+
+/// Measures `preview_store_usage_bytes` and records the exact total under the
+/// preview-store accounting lock so concurrent installs or removals cannot lose
+/// or double-count byte deltas.
+pub fn measure_preview_store_usage_synchronized(
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+) -> std::io::Result<u64> {
+    let mut acct = lock_preview_cache_accounting();
+    let total = preview_store_usage_bytes(previews_dir, thumbs_dir)?;
+    acct.set_total(previews_dir, thumbs_dir, total);
+    Ok(total)
+}
+
+/// Returns the synchronized cached byte total for `(previews_dir, thumbs_dir)`,
+/// measuring and caching it under the accounting lock on first access.
+pub fn cached_or_measure_preview_store_usage(
+    previews_dir: &Path,
+    thumbs_dir: &Path,
+) -> std::io::Result<u64> {
+    let mut acct = lock_preview_cache_accounting();
+    if let Some(total) = acct.get_total(previews_dir, thumbs_dir) {
+        return Ok(total);
+    }
+    let total = preview_store_usage_bytes(previews_dir, thumbs_dir)?;
+    acct.set_total(previews_dir, thumbs_dir, total);
+    Ok(total)
+}
+
+/// Clears any cached byte total entry for `(previews_dir, thumbs_dir)`.
+pub fn clear_cached_preview_store_usage(previews_dir: &Path, thumbs_dir: &Path) {
+    lock_preview_cache_accounting().clear_total(previews_dir, thumbs_dir);
+}
+
+fn rejected_preview_hashes_path(previews_dir: &Path, content_id: &ContentId) -> PathBuf {
+    previews_dir.join(format!("{}.badpxy", content_id.as_str()))
+}
+
+fn is_rejected_preview_hash(
+    previews_dir: &Path,
+    content_id: &ContentId,
+    candidate: &Blake3Hex,
+) -> bool {
+    std::fs::read_to_string(rejected_preview_hashes_path(previews_dir, content_id))
+        .ok()
+        .is_some_and(|raw| raw.lines().any(|line| line.trim() == candidate.as_str()))
+}
+
+fn record_rejected_preview_hash_locked(dir: &Path, stem: &str, hash: &Blake3Hex) {
+    const MAX_REJECTED_HASHES: usize = 8;
+    let marker_path = dir.join(format!("{stem}.badpxy"));
+    let mut hashes: Vec<String> = std::fs::read_to_string(&marker_path)
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != hash.as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    hashes.push(hash.as_str().to_owned());
+    if hashes.len() > MAX_REJECTED_HASHES {
+        let drop_count = hashes.len() - MAX_REJECTED_HASHES;
+        hashes.drain(..drop_count);
+    }
+    let mut payload = hashes.join("\n");
+    payload.push('\n');
+    let _ = write_atomic(&marker_path, payload.as_bytes());
+}
 
 /// Atomically installs `bytes` at `<previews_dir>/<content_id>.pxy.dng` and
-/// clears its `.noproxy` and `.pxysize` markers under the preview-cache write
-/// lock shared with [`invalidate_cached_stub_preview_version`].
+/// clears its `.noproxy` and `.pxysize` markers under the preview-cache
+/// accounting lock shared with [`invalidate_cached_stub_preview_version`].
 pub fn install_cached_stub_preview(
     previews_dir: &Path,
     content_id: &ContentId,
@@ -2729,17 +2873,20 @@ fn install_cached_stub_preview_inner(
     std::fs::create_dir_all(previews_dir).map_err(|e| io_err(previews_dir, e))?;
     let dest = stub_preview_path(previews_dir, content_id);
     let tmp = write_temp_sibling(&dest, bytes)?;
-    let _guard = PREVIEW_CACHE_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut acct = lock_preview_cache_accounting();
     if cancel.is_some_and(CancelFlag::is_cancelled) {
         let _ = std::fs::remove_file(&tmp);
         return Err(TransferError::Cancelled);
     }
+    let prev_len = std::fs::metadata(&dest)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
     if let Err(e) = std::fs::rename(&tmp, &dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(&dest, e));
     }
+    acct.note_dir_delta(previews_dir, bytes.len() as u64, prev_len);
     let _ = std::fs::remove_file(stub_preview_missing_marker(previews_dir, content_id));
     let _ = std::fs::remove_file(preview_size_hint_path(previews_dir, content_id));
     Ok(())
@@ -3168,7 +3315,11 @@ pub async fn pump_stub_thumbs_budgeted(
                                 break;
                             }
                             let entry = &files[idx];
-                            match unlink_preview_store_file(None, &entry.stem, &entry.path) {
+                            match unlink_preview_store_file_accounted(
+                                None,
+                                &entry.stem,
+                                &entry.path,
+                            ) {
                                 Ok(UnlinkOutcome::Removed) => {
                                     used_bytes = used_bytes.saturating_sub(entry.len);
                                     write_size_hint(
@@ -3449,9 +3600,30 @@ pub fn invalidate_cached_stub_preview_reclaimed(
     failed_file: Option<&std::fs::File>,
     confirmed_invalid: bool,
 ) -> (bool, u64) {
-    let _guard = PREVIEW_CACHE_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    invalidate_or_reject_cached_stub_preview_inner(dng_path, failed_file, confirmed_invalid, false)
+}
+
+/// Removes a cached `.pxy.dng` confirmed to carry a stale exposure record for
+/// its content ID, durably recording that rejected `.pxy.dng`'s `Blake3Hex` in
+/// `<content_id>.badpxy` (and optionally touching `<content_id>.noproxy`) so
+/// subsequent fetches keep rejecting that exact preview version even after
+/// `.noproxy` expires or the original is evicted to a stub.
+pub fn reject_cached_stub_preview_reclaimed(
+    dng_path: &Path,
+    failed_file: Option<&std::fs::File>,
+    touch_retry_marker: bool,
+) -> (bool, u64) {
+    invalidate_or_reject_cached_stub_preview_inner(dng_path, failed_file, touch_retry_marker, true)
+}
+
+fn invalidate_or_reject_cached_stub_preview_inner(
+    dng_path: &Path,
+    failed_file: Option<&std::fs::File>,
+    touch_retry_marker: bool,
+    record_rejected_hash: bool,
+) -> (bool, u64) {
+    let mut acct = lock_preview_cache_accounting();
+    let mut rejected_hash: Option<Blake3Hex> = None;
     let reclaimed = match std::fs::metadata(dng_path) {
         Ok(path_meta) => {
             if let Some(open_file) = failed_file {
@@ -3459,10 +3631,13 @@ pub fn invalidate_cached_stub_preview_reclaimed(
                     return (false, 0);
                 }
             }
+            if record_rejected_hash {
+                rejected_hash = blake3_of_file(dng_path).ok();
+            }
             match std::fs::remove_file(dng_path) {
                 Ok(()) => path_meta.len(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if !confirmed_invalid {
+                    if !touch_retry_marker && !record_rejected_hash {
                         return (false, 0);
                     }
                     0
@@ -3471,20 +3646,30 @@ pub fn invalidate_cached_stub_preview_reclaimed(
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if !confirmed_invalid {
+            if !touch_retry_marker && !record_rejected_hash {
                 return (false, 0);
             }
             0
         }
         Err(_) => return (false, 0),
     };
-    if confirmed_invalid {
+    if reclaimed > 0 {
+        if let Some(dir) = dng_path.parent() {
+            acct.note_dir_delta(dir, 0, reclaimed);
+        }
+    }
+    if touch_retry_marker || rejected_hash.is_some() {
         if let (Some(dir), Some(name)) = (
             dng_path.parent(),
             dng_path.file_name().and_then(|n| n.to_str()),
         ) {
             if let Some(stem) = name.strip_suffix(PROXY_FILE_SUFFIX) {
-                touch_marker(&dir.join(format!("{stem}.noproxy")));
+                if let Some(ref h) = rejected_hash {
+                    record_rejected_preview_hash_locked(dir, stem, h);
+                }
+                if touch_retry_marker {
+                    touch_marker(&dir.join(format!("{stem}.noproxy")));
+                }
             }
         }
     }
@@ -3656,8 +3841,10 @@ async fn fetch_stub_preview_admitted(
     if cancel.is_cancelled() {
         return Err(TransferError::Cancelled);
     }
+    let body_hash = Blake3Hex::from_bytes(&bytes);
     if crate::proxy::validate_proxy_dng(&bytes).is_err()
         || crate::proxy::read_as_shot_exposure(&bytes).is_none()
+        || is_rejected_preview_hash(previews_dir, content_id, &body_hash)
     {
         if cancel.is_cancelled() {
             return Err(TransferError::Cancelled);
@@ -3838,6 +4025,25 @@ fn unlink_preview_store_file(
             Err(e) => Err(e),
         },
     }
+}
+
+fn unlink_preview_store_file_accounted(
+    leases: Option<&PreviewLeaseSet>,
+    stem: &str,
+    path: &Path,
+) -> std::io::Result<UnlinkOutcome> {
+    let mut acct = lock_preview_cache_accounting();
+    let prev_len = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    let out = unlink_preview_store_file(leases, stem, path)?;
+    if matches!(out, UnlinkOutcome::Removed) {
+        if let Some(dir) = path.parent() {
+            acct.note_dir_delta(dir, 0, prev_len);
+        }
+    }
+    Ok(out)
 }
 
 struct BudgetIndex {
@@ -4223,7 +4429,11 @@ pub async fn pump_stub_previews_budgeted_with_leases(
                                 break;
                             }
                             let entry = &files[idx];
-                            match unlink_preview_store_file(leases, &entry.stem, &entry.path) {
+                            match unlink_preview_store_file_accounted(
+                                leases,
+                                &entry.stem,
+                                &entry.path,
+                            ) {
                                 Ok(UnlinkOutcome::Removed) => {
                                     used_bytes = used_bytes.saturating_sub(entry.len);
                                     let hint = if entry.is_proxy {
@@ -4680,22 +4890,36 @@ pub fn has_tracked_medium_alias_generation(alias_path: &Path) -> bool {
         .contains_key(alias_path)
 }
 
-/// Removes every in-memory generation and seeded-alias entry whose alias path
-/// lies under `cache_dir` (called when the host app clears its entire thumbnail
-/// disk cache).
+/// Removes in-memory generation and seeded-alias records whose alias path lies
+/// under `cache_dir` and is still absent on disk while holding its per-alias
+/// lock (preserving any entry recreated concurrently after a cache clear).
 pub fn clear_medium_alias_registry_under(cache_dir: &Path) {
-    let mut reg = medium_alias_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reg.generations.retain(|p, _| !p.starts_with(cache_dir));
-    let removed_aliases: Vec<PathBuf> = reg
-        .by_alias
-        .keys()
-        .filter(|p| p.starts_with(cache_dir))
-        .cloned()
-        .collect();
-    for alias in removed_aliases {
-        let _ = remove_alias_from_registry(&mut reg, &alias);
+    let candidates: Vec<PathBuf> = {
+        let reg = medium_alias_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut set: std::collections::HashSet<PathBuf> = reg
+            .generations
+            .keys()
+            .filter(|p| p.starts_with(cache_dir))
+            .cloned()
+            .collect();
+        for p in reg.by_alias.keys().filter(|p| p.starts_with(cache_dir)) {
+            set.insert(p.clone());
+        }
+        set.into_iter().collect()
+    };
+    for alias in candidates {
+        with_medium_alias_lock(&alias, || {
+            if alias.is_file() {
+                return;
+            }
+            let mut reg = medium_alias_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.generations.remove(&alias);
+            let _ = remove_alias_from_registry(&mut reg, &alias);
+        });
     }
 }
 
@@ -5162,7 +5386,7 @@ pub fn prune_orphaned_medium_aliases(
     removed
 }
 
-fn evict_collected_preview_store_files(
+fn evict_collected_preview_store_files_unpruned(
     mut entries: Vec<PreviewStoreFile>,
     previews_dir: &Path,
     thumbs_dir: &Path,
@@ -5221,9 +5445,6 @@ fn evict_collected_preview_store_files(
             UnlinkOutcome::Leased => {}
         }
     }
-    if !evicted_medium_stems.is_empty() {
-        let _ = prune_medium_aliases_for_stems(thumbs_dir, previews_dir, &evicted_medium_stems);
-    }
     Ok(PreviewEvictionReport {
         used_bytes_after: total,
         reclaimed_bytes: reclaimed,
@@ -5241,15 +5462,25 @@ pub fn evict_preview_store_reporting_with_leases(
     protected: &std::collections::HashSet<ContentId>,
     leases: Option<&PreviewLeaseSet>,
 ) -> std::io::Result<PreviewEvictionReport> {
-    let entries = collect_preview_store_files(previews_dir, thumbs_dir)?;
-    evict_collected_preview_store_files(
-        entries,
-        previews_dir,
-        thumbs_dir,
-        budget_bytes,
-        protected,
-        leases,
-    )
+    let report = {
+        let mut acct = lock_preview_cache_accounting();
+        let entries = collect_preview_store_files(previews_dir, thumbs_dir)?;
+        let report = evict_collected_preview_store_files_unpruned(
+            entries,
+            previews_dir,
+            thumbs_dir,
+            budget_bytes,
+            protected,
+            leases,
+        )?;
+        acct.set_total(previews_dir, thumbs_dir, report.used_bytes_after);
+        report
+    };
+    if !report.evicted_medium_stems.is_empty() {
+        let _ =
+            prune_medium_aliases_for_stems(thumbs_dir, previews_dir, &report.evicted_medium_stems);
+    }
+    Ok(report)
 }
 
 pub fn evict_preview_store_with_leases(
@@ -5303,40 +5534,51 @@ pub fn enforce_preview_store_budget_reporting_with_leases(
     extra_protected: &std::collections::HashSet<ContentId>,
     leases: Option<&PreviewLeaseSet>,
 ) -> Result<PreviewEvictionReport, TransferError> {
-    let entries = collect_preview_store_files(previews_dir, thumbs_dir).map_err(|source| {
-        TransferError::Io {
-            path: previews_dir.to_path_buf(),
-            source,
+    let report = {
+        let mut acct = lock_preview_cache_accounting();
+        let entries = collect_preview_store_files(previews_dir, thumbs_dir).map_err(|source| {
+            TransferError::Io {
+                path: previews_dir.to_path_buf(),
+                source,
+            }
+        })?;
+        let used: u64 = entries.iter().map(|e| e.len).sum();
+        if used <= budget_bytes {
+            acct.set_total(previews_dir, thumbs_dir, used);
+            return Ok(PreviewEvictionReport {
+                used_bytes_after: used,
+                reclaimed_bytes: 0,
+                evicted_medium_stems: Vec::new(),
+            });
         }
-    })?;
-    let used: u64 = entries.iter().map(|e| e.len).sum();
-    if used <= budget_bytes {
-        return Ok(PreviewEvictionReport {
-            used_bytes_after: used,
-            reclaimed_bytes: 0,
-            evicted_medium_stems: Vec::new(),
-        });
-    }
-    let mut protected = extra_protected.clone();
-    for (_, record) in db.iter_items()? {
-        if !record.deleted && record.pinned && record.kind == Kind::Original {
-            if let Some(cid) = stub_content_id(&record) {
-                protected.insert(cid);
+        let mut protected = extra_protected.clone();
+        for (_, record) in db.iter_items()? {
+            if !record.deleted && record.pinned && record.kind == Kind::Original {
+                if let Some(cid) = stub_content_id(&record) {
+                    protected.insert(cid);
+                }
             }
         }
+        let report = evict_collected_preview_store_files_unpruned(
+            entries,
+            previews_dir,
+            thumbs_dir,
+            budget_bytes,
+            &protected,
+            leases,
+        )
+        .map_err(|source| TransferError::Io {
+            path: previews_dir.to_path_buf(),
+            source,
+        })?;
+        acct.set_total(previews_dir, thumbs_dir, report.used_bytes_after);
+        report
+    };
+    if !report.evicted_medium_stems.is_empty() {
+        let _ =
+            prune_medium_aliases_for_stems(thumbs_dir, previews_dir, &report.evicted_medium_stems);
     }
-    evict_collected_preview_store_files(
-        entries,
-        previews_dir,
-        thumbs_dir,
-        budget_bytes,
-        &protected,
-        leases,
-    )
-    .map_err(|source| TransferError::Io {
-        path: previews_dir.to_path_buf(),
-        source,
-    })
+    Ok(report)
 }
 
 /// Lease-synchronized [`enforce_preview_store_budget`] for background sync

@@ -171,11 +171,36 @@ export default function SyncSettingsSection() {
 
   const patch = (next: Partial<SyncSettings>) => updateForm((f) => ({ ...f, ...next }));
 
+  const sameSyncConfigIgnoringLowMem = (a: SyncSettings, b: SyncSettings): boolean =>
+    a.enabled === b.enabled &&
+    a.endpoint === b.endpoint &&
+    a.bucket === b.bucket &&
+    a.region === b.region &&
+    a.forcePathStyle === b.forcePathStyle &&
+    a.uploadRequiresUnmetered === b.uploadRequiresUnmetered &&
+    a.uploadRequiresCharging === b.uploadRequiresCharging &&
+    a.cacheSizeGb === b.cacheSizeGb &&
+    a.previewBudgetGb === b.previewBudgetGb &&
+    a.previewPrefetchMonths === b.previewPrefetchMonths &&
+    a.autoWatchDcim === b.autoWatchDcim &&
+    a.workerBackfill === b.workerBackfill &&
+    a.watchedMediaBuckets.length === b.watchedMediaBuckets.length &&
+    a.watchedMediaBuckets.every((bucket, idx) => bucket === b.watchedMediaBuckets[idx]);
+
   const persist = () => {
     const submitted = { ...formRef.current };
+    const submittedBase = (getCommittedAppSettings() ?? useSettingsStore.getState().appSettings)?.sync ?? DEFAULT_SYNC;
     return enqueueSave(async () => {
       setReconfigError('');
       const committedSync = (getCommittedAppSettings() ?? useSettingsStore.getState().appSettings)?.sync;
+      const latestBase = committedSync ?? DEFAULT_SYNC;
+      if (!sameSyncConfigIgnoringLowMem(submittedBase, latestBase)) {
+        updateForm(latestBase);
+        setReconfigError(
+          'Sync settings changed while this save was queued (for example from pairing); review the updated values before saving again.',
+        );
+        return;
+      }
       const snapshot: SyncSettings =
         committedSync && 'lowMemoryMode' in committedSync
           ? { ...submitted, lowMemoryMode: committedSync.lowMemoryMode }

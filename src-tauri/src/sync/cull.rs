@@ -401,7 +401,10 @@ fn bounded_tiff_embedded_preview(
     max_alloc: u64,
 ) -> EmbeddedPreviewOutcome {
     let le = match buf.get(..4) {
-        Some([0x49, 0x49, 0x2A, 0x00]) => true,
+        Some([0x49, 0x49, 0x2A, 0x00])
+        | Some([0x49, 0x49, 0x55, 0x00])
+        | Some([0x49, 0x49, 0x52, 0x4F])
+        | Some([0x49, 0x49, 0x52, 0x53]) => true,
         Some([0x4D, 0x4D, 0x00, 0x2A]) => false,
         _ => return EmbeddedPreviewOutcome::NotFound,
     };
@@ -505,6 +508,9 @@ fn bounded_tiff_embedded_preview(
                     let bc = rd_scalar(e).unwrap_or(val);
                     old_jpeg = old_jpeg.map(|s| (s.0, bc)).or(Some((0, bc)));
                 }
+                0x002E if count > 16 => {
+                    candidates.push((val, count));
+                }
                 330 => {
                     if count == 1 {
                         queue.push(rd_scalar(e).unwrap_or(val));
@@ -607,45 +613,91 @@ fn bounded_tiff_embedded_preview(
     })
 }
 
-/// Scans RAW containers (`.CR3`, `.RAF`, MakerNote-embedded previews, etc.) in
-/// a single linear `O(N)` pass for any embedded lossy JPEG frame header
-/// (`0xFFD8` followed by a valid `SOFn` segment) whose dimensions or decoded
-/// byte footprint exceed `(max_edge, max_alloc)`, before handing `buf` to
-/// `rawler`'s embedded preview extractor (which calls
-/// `image::load_from_memory_with_format` internally without limits).
-fn container_has_oversized_embedded_jpeg(buf: &[u8], max_edge: u32, max_alloc: u64) -> bool {
-    let mut seen_soi = false;
-    let mut i = 0usize;
-    while i + 1 < buf.len() {
-        if buf[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        while i < buf.len() && buf[i] == 0xFF {
-            i += 1;
-        }
-        if i >= buf.len() {
-            break;
-        }
-        let marker = buf[i];
-        i += 1;
-        if marker == 0xD8 {
-            seen_soi = true;
-            continue;
-        }
-        if !seen_soi {
-            continue;
-        }
-        if let Some((w, h, comps, _)) = parse_lossy_sof_payload(marker, &buf[i..]) {
-            let est_bytes = u64::from(w)
-                .saturating_mul(u64::from(h))
-                .saturating_mul(u64::from(comps.max(3)));
-            if w == 0 || h == 0 || w > max_edge || h > max_edge || est_bytes > max_alloc {
-                return true;
-            }
-        }
+fn apply_exif_orientation_from_bytes(img: DynamicImage, exif_carrier: &[u8]) -> DynamicImage {
+    let orientation = crate::metadata::exif_processing::read_exif(exif_carrier)
+        .and_then(|exif| {
+            exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?
+                .value
+                .get_uint(0)
+        })
+        .and_then(|o| rawler::Orientation::from_u16(o as u16));
+    match orientation {
+        Some(o) => crate::render::geometry::apply_orientation(img, o),
+        None => img,
     }
-    false
+}
+
+fn bounded_raf_embedded_preview(
+    buf: &[u8],
+    max_edge: u32,
+    max_alloc: u64,
+) -> EmbeddedPreviewOutcome {
+    if !buf.starts_with(b"FUJIFILMCCD-RAW ") || buf.len() < 92 {
+        return EmbeddedPreviewOutcome::NotFound;
+    }
+    let Some(off_bytes) = buf.get(84..88).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    let Some(len_bytes) = buf.get(88..92).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    let jpeg_off = u32::from_be_bytes(off_bytes) as usize;
+    let jpeg_len = u32::from_be_bytes(len_bytes) as usize;
+    let Some(end) = jpeg_off.checked_add(jpeg_len) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    let Some(slice) = buf.get(jpeg_off..end).filter(|s| !s.is_empty()) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    match decode_jpeg_bounded(slice, max_edge, max_alloc) {
+        EmbeddedPreviewOutcome::Decoded(img) => {
+            EmbeddedPreviewOutcome::Decoded(apply_exif_orientation_from_bytes(img, slice))
+        }
+        other => other,
+    }
+}
+
+fn bounded_cr3_embedded_preview(
+    buf: &[u8],
+    max_edge: u32,
+    max_alloc: u64,
+) -> EmbeddedPreviewOutcome {
+    if buf.get(4..12) != Some(b"ftypcrx ") {
+        return EmbeddedPreviewOutcome::NotFound;
+    }
+    let Ok(bmff) = rawler::formats::bmff::Bmff::new(&mut Cursor::new(buf)) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    let Some(cr3desc) = bmff.filebox.moov.cr3desc.as_ref() else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    // `Cr3ImageType::PreviewBig == 2` (`trak_index` in CCTP is 1-based).
+    let trak_idx = cr3desc
+        .cctp
+        .ccdts
+        .iter()
+        .find(|ccdt| ccdt.image_type == 2)
+        .and_then(|rec| rec.trak_index.checked_sub(1))
+        .map(|idx| idx as usize)
+        .unwrap_or(0);
+    let Some(trak) = bmff.filebox.moov.traks.get(trak_idx) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    let Some((offset, size)) = trak.mdia.minf.stbl.get_sample_offset(1) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    let Some(end) = offset.checked_add(size) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    let Some(slice) = buf.get(offset..end).filter(|s| !s.is_empty()) else {
+        return EmbeddedPreviewOutcome::NotFound;
+    };
+    match decode_jpeg_bounded(slice, max_edge, max_alloc) {
+        EmbeddedPreviewOutcome::Decoded(img) => EmbeddedPreviewOutcome::Decoded(
+            apply_exif_orientation_from_bytes(img, &cr3desc.cmt1.data),
+        ),
+        other => other,
+    }
 }
 
 fn extract_raw_embedded_preview_bounded(
@@ -653,24 +705,20 @@ fn extract_raw_embedded_preview_bounded(
     max_edge: u32,
     max_alloc: u64,
 ) -> Result<DynamicImage, &'static str> {
-    match bounded_tiff_embedded_preview(buf, max_edge, max_alloc) {
-        EmbeddedPreviewOutcome::Decoded(img) => return Ok(img),
-        EmbeddedPreviewOutcome::LimitExceeded => {
-            return Err("embedded preview exceeds supported dimensions");
+    for extractor in [
+        bounded_tiff_embedded_preview,
+        bounded_raf_embedded_preview,
+        bounded_cr3_embedded_preview,
+    ] {
+        match extractor(buf, max_edge, max_alloc) {
+            EmbeddedPreviewOutcome::Decoded(img) => return Ok(img),
+            EmbeddedPreviewOutcome::LimitExceeded => {
+                return Err("embedded preview exceeds supported dimensions");
+            }
+            EmbeddedPreviewOutcome::NotFound => {}
         }
-        EmbeddedPreviewOutcome::NotFound => {}
     }
-    if container_has_oversized_embedded_jpeg(buf, max_edge, max_alloc) {
-        return Err("embedded preview exceeds supported dimensions");
-    }
-    let img =
-        crate::decode::raw_processing::extract_embedded_preview(buf).ok_or("no-local-preview")?;
-    let (w, h) = (img.width(), img.height());
-    let decoded_bytes = (img.as_bytes().len()) as u64;
-    if w == 0 || h == 0 || w > max_edge || h > max_edge || decoded_bytes > max_alloc {
-        return Err("embedded preview exceeds supported dimensions");
-    }
-    Ok(img)
+    Err("no-local-preview")
 }
 
 fn encode_jpeg(img: DynamicImage) -> Result<Vec<u8>, String> {
@@ -792,8 +840,7 @@ pub async fn cull_preview(
 #[cfg(test)]
 mod tests {
     use super::{
-        EmbeddedPreviewOutcome, container_has_oversized_embedded_jpeg, decode_jpeg_bounded,
-        extract_raw_embedded_preview_bounded,
+        EmbeddedPreviewOutcome, decode_jpeg_bounded, extract_raw_embedded_preview_bounded,
     };
     use image::{DynamicImage, RgbImage};
 
@@ -824,22 +871,37 @@ mod tests {
             "JPEG exceeding max_alloc must return LimitExceeded before pixel allocation"
         );
 
-        // Container-wrapped oversized JPEG (e.g. non-TIFF CR3/RAF container),
-        // including extra fill bytes immediately after `0xFFD8` that `zune-jpeg`
-        // tolerates, is rejected before reaching `rawler`'s fallback decoder.
+        // Container-selected byte range (Fuji `.RAF` header pointing at
+        // `padded_jpeg`, followed by trailing post-EOI bytes resembling an
+        // oversized `0xFFC0` frame header): rejects when the selected JPEG
+        // slice exceeds `max_edge`, and succeeds without false positives from
+        // trailing RAW payload bytes when the selected JPEG slice fits.
         let mut padded_jpeg = vec![0xFF, 0xD8, 0x00];
         padded_jpeg.extend_from_slice(&jpeg[2..]);
         assert!(matches!(
             decode_jpeg_bounded(&padded_jpeg, 32, 1 << 20),
             EmbeddedPreviewOutcome::LimitExceeded
         ));
-        let mut wrapped = b"NON_TIFF_RAW_CONTAINER_PREFIX_".to_vec();
-        wrapped.extend_from_slice(&padded_jpeg);
-        assert!(container_has_oversized_embedded_jpeg(&wrapped, 32, 1 << 20));
+        let mut raf_buf = vec![0u8; 92];
+        raf_buf[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        let jpeg_off = raf_buf.len() as u32;
+        let jpeg_len = padded_jpeg.len() as u32;
+        raf_buf[84..88].copy_from_slice(&jpeg_off.to_be_bytes());
+        raf_buf[88..92].copy_from_slice(&jpeg_len.to_be_bytes());
+        raf_buf.extend_from_slice(&padded_jpeg);
+        // Trailing fake 65535x65535 SOF0 bytes outside the container-selected JPEG range:
+        raf_buf.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0x03, 1, 0x11, 0, 2, 0x11, 0, 3,
+            0x11, 0,
+        ]);
         assert_eq!(
-            extract_raw_embedded_preview_bounded(&wrapped, 32, 1 << 20).unwrap_err(),
+            extract_raw_embedded_preview_bounded(&raf_buf, 32, 1 << 20).unwrap_err(),
             "embedded preview exceeds supported dimensions"
         );
+        let raf_decoded = extract_raw_embedded_preview_bounded(&raf_buf, 64, 1 << 20).expect(
+            "trailing RAW bytes after container-selected JPEG slice must not cause false rejection",
+        );
+        assert_eq!((raf_decoded.width(), raf_decoded.height()), (64, 48));
 
         // A multi-IFD TIFF holding both an oversized JPEG preview and a smaller
         // bounded JPEG thumbnail must skip the oversized candidate and decode

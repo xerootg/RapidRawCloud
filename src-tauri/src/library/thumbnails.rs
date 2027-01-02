@@ -876,7 +876,8 @@ pub fn generate_single_thumbnail_and_cache(
     if let Some(remote) =
         crate::integrations::immich::placeholder_thumbnail(app_handle, path_str, thumb_cache_dir)
     {
-        return remote.map(|(small, medium)| (small, medium, rating, is_edited, None));
+        return remote
+            .map(|(small, medium, generation)| (small, medium, rating, is_edited, generation));
     }
 
     let cache_hash = compute_thumbnail_cache_hash(path_str, &adjustments_bytes, settings)?;

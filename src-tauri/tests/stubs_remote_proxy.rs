@@ -990,5 +990,131 @@ async fn store_proxy_skips_overwritten_resident_file_and_backfill_honors_ram_and
         raw_a
     );
 
+    // 7. Ambiguous-legacy DNG preview hash rejection (`<cid>.badpxy`):
+    //    For a `.DNG` with explicit `BaselineExposure = 0.0` (`Some(0.0)`), a
+    //    legacy remote preview with `dng_baseline: None` passes basic DNG
+    //    header checks (so a stub alone could not tell it is stale) but is
+    //    confirmed stale while the original is still resident. Rejecting it
+    //    must record its preview hash so even after `<cid>.noproxy` expires and
+    //    the original is evicted to a 0-byte stub, the unchanged remote preview
+    //    remains rejected until a fresh preview hash is published.
+    let zero_ev_dng = rrcloud_core::proxy::synthetic_dng_with_baseline_exposure(48, 32, (0, 1));
+    let zero_ev_b3 = Blake3Hex::from_bytes(&zero_ev_dng);
+    let zero_ev_cid = ContentId::from_blake3(&zero_ev_b3);
+    let zero_ev_path = root.path().join("lib/IMG_ZERO_BASELINE.DNG");
+    std::fs::write(&zero_ev_path, &zero_ev_dng).expect("write zero-baseline DNG");
+    mgr.note_new_original(&zero_ev_path);
+    mgr.set_memory_budget_limit(Some(64));
+    mgr.run_once().await.expect("upload zero-baseline DNG");
+
+    // Record preview dims via a peer `Kind::Preview` journal entry and upload
+    // an ambiguous legacy preview (`dng_baseline: None`) to S3.
+    let peer_state = tempfile::tempdir().expect("peer state");
+    let peer_id = DeviceId::new("22222222-2222-4222-8222-222222222222").expect("peer id");
+    let peer_db =
+        SyncDb::open(peer_state.path().join("peer.redb"), Some(peer_id.clone())).expect("peer db");
+    put_device_entry(
+        &peer_db,
+        &garage.client(),
+        &bucket,
+        &DeviceProfile {
+            name: "worker".into(),
+            platform: "linux".into(),
+            created: 1_760_000_000,
+        },
+    )
+    .await
+    .expect("register worker peer");
+    let stale_ambiguous_proxy = synthetic_proxy_dng(&AsShotExposure {
+        scene_referred: true,
+        dng_baseline: None,
+        highlight_preservation: 0.0,
+    });
+    garage
+        .client()
+        .put_object(
+            &bucket,
+            &preview_key(&zero_ev_cid),
+            Bytes::from(stale_ambiguous_proxy.clone()),
+            &PutObjectOptions::default(),
+        )
+        .await
+        .expect("publish ambiguous legacy preview to S3");
+    let mut pvv = VersionVector::new();
+    pvv.bump(&peer_id);
+    enqueue_entry(
+        &peer_db,
+        &JournalEntry {
+            v: JOURNAL_VERSION,
+            seq: 0,
+            ts: 1_760_001_000,
+            device: peer_id,
+            op: Op::Put,
+            kind: Kind::Preview,
+            key: preview_key(&zero_ev_cid),
+            vv: pvv,
+            size: Some(stale_ambiguous_proxy.len() as u64),
+            blake3: Some(Blake3Hex::from_bytes(&stale_ambiguous_proxy)),
+            sem_hash: None,
+            rating: None,
+            color_label: None,
+            content_id: Some(zero_ev_cid.clone()),
+            w: Some(48),
+            h: Some(32),
+            mtime: Some(1_760_001_000),
+            from_key: None,
+        },
+    )
+    .expect("enqueue preview dims");
+    publish_pending(&peer_db, &garage.client(), &bucket)
+        .await
+        .expect("publish preview dims");
+    mgr.run_once().await.expect("ingest preview dims");
+
+    let zero_ev_noproxy = previews.join(format!("{}.noproxy", zero_ev_cid.as_str()));
+    let _ = std::fs::remove_file(&zero_ev_noproxy);
+    let _ = std::fs::remove_file(previews.join(format!("{}.pxy.dng", zero_ev_cid.as_str())));
+
+    assert!(
+        mgr.editor_proxy_handle(&zero_ev_path, true, Some(&live_load()))
+            .is_none(),
+        "resident zero-baseline DNG must reject ambiguous None-baseline preview and record its hash"
+    );
+    mgr.run_evictor_with_budget(0)
+        .await
+        .expect("evict zero-baseline DNG to 0-byte stub");
+    assert_eq!(
+        std::fs::metadata(&zero_ev_path)
+            .expect("evicted stub")
+            .len(),
+        0
+    );
+    let _ = std::fs::remove_file(&zero_ev_noproxy);
+    assert!(
+        mgr.editor_proxy_handle(&zero_ev_path, false, Some(&live_load()))
+            .is_none(),
+        "evicted stub must still reject the recorded stale preview hash even after .noproxy expires"
+    );
+
+    let upgraded_zero_ev_proxy = rrcloud_core::proxy::generate_proxy(&zero_ev_dng)
+        .expect("generate upgraded preview for zero-baseline DNG")
+        .dng;
+    garage
+        .client()
+        .put_object(
+            &bucket,
+            &preview_key(&zero_ev_cid),
+            Bytes::from(upgraded_zero_ev_proxy),
+            &PutObjectOptions::default(),
+        )
+        .await
+        .expect("publish upgraded preview with explicit zero baseline");
+    let _ = std::fs::remove_file(&zero_ev_noproxy);
+    assert!(
+        mgr.editor_proxy_handle(&zero_ev_path, false, Some(&live_load()))
+            .is_some(),
+        "once S3 publishes a new preview hash with the refreshed exposure record, stub open succeeds"
+    );
+
     sync::low_memory::set_active(false);
 }

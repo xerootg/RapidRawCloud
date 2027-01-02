@@ -3643,10 +3643,27 @@ fn medium_alias_generations_retire_on_disk_cache_unlink_and_clear() {
         &alias_b
     ));
 
+    let alias_recreated = cache.path().join("ccc_medium.jpg");
+    std::fs::write(&alias_recreated, b"jpg-c").unwrap();
+    let gen_c = rrcloud_core::transfer::ensure_medium_alias_generation_value(&alias_recreated)
+        .expect("gen c");
+    assert!(gen_c > gen_b);
+
+    // Simulate `clear_thumbnail_cache`: directory is removed and recreated, and
+    // a concurrent thumbnail writer recreates `alias_recreated` before
+    // `clear_medium_alias_registry_under` runs.
+    std::fs::remove_dir_all(cache.path()).unwrap();
+    std::fs::create_dir_all(cache.path()).unwrap();
+    std::fs::write(&alias_recreated, b"jpg-c-recreated").unwrap();
+
     rrcloud_core::transfer::clear_medium_alias_registry_under(cache.path());
     assert!(
         !rrcloud_core::transfer::has_tracked_medium_alias_generation(&alias_b),
-        "clearing the cache directory must drop remaining tracked entries under it"
+        "clearing the cache directory must drop absent tracked entries under it"
+    );
+    assert!(
+        rrcloud_core::transfer::has_tracked_medium_alias_generation(&alias_recreated),
+        "a medium thumbnail recreated before the clear hook runs must retain its tracking record"
     );
 }
 

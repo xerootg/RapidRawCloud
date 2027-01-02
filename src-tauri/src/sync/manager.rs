@@ -1701,21 +1701,6 @@ impl SyncManager {
         imp::Configured::emit_evicted_medium_aliases_payload(evicted, app.as_ref());
     }
 
-    pub fn note_cached_preview_removed(&self, removed_bytes: u64) {
-        #[cfg(feature = "sync")]
-        {
-            if removed_bytes > 0
-                && let Some(cfg) = self.live_configured()
-            {
-                cfg.note_preview_bytes_delta(0, removed_bytes);
-            }
-        }
-        #[cfg(not(feature = "sync"))]
-        {
-            let _ = removed_bytes;
-        }
-    }
-
     /// Raw `_medium.jpg` thumbnail bytes for the cloud stub at `image_path`
     /// (§3.5), fetched on demand if not already in the durable thumb store.
     /// Backs [`crate::sync::hooks::stub_medium_thumb_bytes`] for Quick Cull.
@@ -1955,7 +1940,7 @@ mod imp {
         bucket_key_for, download_item, enforce_preview_store_budget_reporting_with_leases,
         fetch_stub_medium_thumb, fetch_stub_preview, fetch_stub_preview_cancellable,
         fetch_stub_small_thumb, fetch_stub_thumbs, install_cached_stub_preview, local_target_path,
-        preview_store_usage_bytes, probe_backend, pump_downloads,
+        measure_preview_store_usage_synchronized, probe_backend, pump_downloads,
         pump_stub_previews_budgeted_with_leases, pump_stub_thumbs_budgeted, pump_uploads,
         repair_stub_state_drift, stored_backend_profile, stub_preview_path, stub_preview_present,
         stub_small_thumb_present, stub_thumb_path,
@@ -2079,25 +2064,41 @@ mod imp {
     /// read, so they are written only while `stored` still names that
     /// content. Returns `false`, leaving `stored` alone, when it does not —
     /// the lookup is then abandoned (PR 68 review).
+    fn same_tracked_version(
+        stored: &ItemRecord,
+        seen: &ItemRecord,
+        content_id: &ContentId,
+    ) -> bool {
+        stored.blake3 == seen.blake3
+            && match &seen.content_id {
+                Some(seen_cid) => stored.content_id.as_ref() == Some(seen_cid),
+                None => {
+                    stored.content_id.is_none() || stored.content_id.as_ref() == Some(content_id)
+                }
+            }
+    }
+
     fn fill_preview_facts(
         stored: &mut ItemRecord,
         seen: &ItemRecord,
         content_id: &ContentId,
         (w, h): (u32, u32),
-    ) -> bool {
-        if stored.content_id != seen.content_id || stored.blake3 != seen.blake3 {
-            return false;
+    ) -> Option<(u32, u32)> {
+        if !same_tracked_version(stored, seen, content_id) {
+            return None;
         }
-        if stored.w.is_none() {
-            stored.w = Some(w);
-        }
-        if stored.h.is_none() {
-            stored.h = Some(h);
-        }
+        let resolved = match (stored.w, stored.h) {
+            (Some(sw), Some(sh)) if sw > 0 && sh > 0 => (sw, sh),
+            _ => {
+                stored.w = Some(w);
+                stored.h = Some(h);
+                (w, h)
+            }
+        };
         if stored.content_id.is_none() {
             stored.content_id = Some(content_id.clone());
         }
-        true
+        Some(resolved)
     }
 
     /// Write `bytes` to `path` via an exclusively created sibling temp file +
@@ -2400,13 +2401,17 @@ mod imp {
         /// owner's durable `_medium.jpg`.
         seeded_medium_aliases:
             std::sync::Mutex<std::collections::HashMap<PathBuf, (ContentId, PathBuf)>>,
-        /// Cached resident byte total of `previews/*.pxy.dng`,
-        /// `previews/*_medium.jpg`, and `thumbs/*_medium.jpg`, updated as files
-        /// change so interactive cache misses check `preview_budget_gb` in
-        /// `O(1)` without rescanning directories or reading saved alias files.
-        preview_usage_bytes: std::sync::Mutex<Option<u64>>,
         /// Shared process [`MemoryBudget`] slot from [`super::SyncManager`].
         memory_budget: Arc<std::sync::Mutex<Option<Arc<crate::app::memory_budget::MemoryBudget>>>>,
+    }
+
+    impl Drop for Configured {
+        fn drop(&mut self) {
+            rrcloud_core::transfer::clear_cached_preview_store_usage(
+                &self.preview_store_dir(),
+                &self.thumb_store_dir(),
+            );
+        }
     }
 
     /// Typed outcome for [`Configured::open`] so [`super::SyncManager`] can
@@ -2551,7 +2556,6 @@ mod imp {
                 seeded_thumbs: std::sync::Mutex::new(Vec::new()),
                 preview_leases: PreviewLeaseSet::new(),
                 seeded_medium_aliases: std::sync::Mutex::new(std::collections::HashMap::new()),
-                preview_usage_bytes: std::sync::Mutex::new(None),
                 memory_budget: Arc::new(std::sync::Mutex::new(None)),
             })
         }
@@ -2573,42 +2577,16 @@ mod imp {
             let previews_dir = this.preview_store_dir();
             let weak = Arc::downgrade(this);
             std::thread::spawn(move || {
-                let measured = preview_store_usage_bytes(&previews_dir, &thumbs_dir).ok();
+                let _ = measure_preview_store_usage_synchronized(&previews_dir, &thumbs_dir);
                 let _ = rrcloud_core::transfer::prune_orphaned_medium_aliases(
                     &thumbs_dir,
                     &previews_dir,
                 );
                 if let Some(cfg) = weak.upgrade() {
-                    if let Some(bytes) = measured {
-                        cfg.seed_preview_usage_if_unset(bytes);
-                    }
                     cfg.enforce_preview_budget(None);
                     cfg.flush_evicted_medium_alias_events(None);
                 }
             });
-        }
-
-        fn seed_preview_usage_if_unset(&self, measured: u64) {
-            let mut slot = self
-                .preview_usage_bytes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(measured);
-            }
-        }
-
-        pub fn note_preview_bytes_delta(&self, added: u64, removed: u64) {
-            if added == 0 && removed == 0 {
-                return;
-            }
-            let mut slot = self
-                .preview_usage_bytes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut used) = *slot {
-                *used = used.saturating_add(added).saturating_sub(removed);
-            }
         }
 
         fn cached_or_measure_preview_usage(
@@ -2616,23 +2594,8 @@ mod imp {
             previews_dir: &Path,
             thumbs_dir: &Path,
         ) -> Option<u64> {
-            {
-                let slot = self
-                    .preview_usage_bytes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(used) = *slot {
-                    return Some(used);
-                }
-            }
-            let measured = preview_store_usage_bytes(previews_dir, thumbs_dir).ok()?;
-            self.seed_preview_usage_if_unset(measured);
-            Some(
-                self.preview_usage_bytes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .unwrap_or(measured),
-            )
+            rrcloud_core::transfer::cached_or_measure_preview_store_usage(previews_dir, thumbs_dir)
+                .ok()
         }
 
         fn acquire_preview_lease(
@@ -3585,21 +3548,24 @@ mod imp {
             if w == 0 || h == 0 {
                 return None;
             }
-            let mut same_content = false;
+            let mut saved_dims = None;
             match self.db.update_item(rk, record.state, |r| {
-                same_content = fill_preview_facts(r, record, content_id, (w, h));
+                saved_dims = fill_preview_facts(r, record, content_id, (w, h));
             }) {
-                Ok(_) => same_content.then_some((w, h)),
+                Ok(_) => saved_dims,
                 // Not written (the item left `record.state`, or the store
                 // failed). The dimensions are keyed by content, so they still
                 // hold for this lookup if the item names the content that
                 // was read; a later lookup persists them.
                 Err(_) => {
                     let current = self.db.get_item(rk).ok().flatten()?;
-                    (!current.deleted
-                        && current.content_id == record.content_id
-                        && current.blake3 == record.blake3)
-                        .then_some((w, h))
+                    if current.deleted || !same_tracked_version(&current, record, content_id) {
+                        return None;
+                    }
+                    match (current.w, current.h) {
+                        (Some(cw), Some(ch)) if cw > 0 && ch > 0 => Some((cw, ch)),
+                        _ => Some((w, h)),
+                    }
                 }
             }
         }
@@ -3631,15 +3597,11 @@ mod imp {
             match rrcloud_core::proxy::read_as_shot_exposure_from_path(&dng_path) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    let (_, reclaimed) =
-                        rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
-                            &dng_path,
-                            Some(&file),
-                            true,
-                        );
-                    if reclaimed > 0 {
-                        self.note_preview_bytes_delta(0, reclaimed);
-                    }
+                    let _ = rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+                        &dng_path,
+                        Some(&file),
+                        true,
+                    );
                     return None;
                 }
                 Err(_) => return None,
@@ -3786,8 +3748,6 @@ mod imp {
                 };
                 match fetched {
                     Ok(Some(PreviewFetch::Fetched)) => {
-                        let added = std::fs::metadata(&dng_path).map(|m| m.len()).unwrap_or(0);
-                        self.note_preview_bytes_delta(added, 0);
                         if load.is_some_and(|l| l.is_superseded()) {
                             self.enforce_preview_budget(None);
                             return None;
@@ -3843,15 +3803,11 @@ mod imp {
                     && match Self::check_proxy_exposure(&dng_path, path) {
                         ProxyExposureCheck::Fresh => true,
                         ProxyExposureCheck::ConfirmedStale => {
-                            let (_, reclaimed) =
-                                rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
-                                    &dng_path,
-                                    Some(&file),
-                                    true,
-                                );
-                            if reclaimed > 0 {
-                                self.note_preview_bytes_delta(0, reclaimed);
-                            }
+                            let _ = rrcloud_core::transfer::reject_cached_stub_preview_reclaimed(
+                                &dng_path,
+                                Some(&file),
+                                true,
+                            );
                             false
                         }
                         ProxyExposureCheck::UnverifiedIo => false,
@@ -4012,23 +3968,28 @@ mod imp {
         }
 
         pub fn clear_seeded_medium_aliases_under(&self, cache_dir: &Path) {
-            let removed: Vec<PathBuf> = match self.seeded_medium_aliases.lock() {
-                Ok(mut map) => {
-                    let keys: Vec<PathBuf> = map
-                        .keys()
-                        .filter(|p| p.starts_with(cache_dir))
-                        .cloned()
-                        .collect();
-                    for k in &keys {
-                        map.remove(k);
-                    }
-                    keys
-                }
+            let candidates: Vec<PathBuf> = match self.seeded_medium_aliases.lock() {
+                Ok(map) => map
+                    .keys()
+                    .filter(|p| p.starts_with(cache_dir))
+                    .cloned()
+                    .collect(),
                 Err(_) => Vec::new(),
             };
             let thumbs_dir = self.thumb_store_dir();
-            for alias in removed {
-                rrcloud_core::transfer::clear_seeded_medium_alias_locked(Some(&thumbs_dir), &alias);
+            for alias in candidates {
+                rrcloud_core::transfer::with_medium_alias_lock(&alias, || {
+                    if alias.is_file() {
+                        return;
+                    }
+                    if let Ok(mut map) = self.seeded_medium_aliases.lock() {
+                        map.remove(&alias);
+                    }
+                    rrcloud_core::transfer::clear_seeded_medium_alias_locked(
+                        Some(&thumbs_dir),
+                        &alias,
+                    );
+                });
             }
         }
 
@@ -4348,10 +4309,6 @@ mod imp {
                 Some(&self.preview_leases),
             ) {
                 Ok(report) => {
-                    *self
-                        .preview_usage_bytes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(report.used_bytes_after);
                     if !report.evicted_medium_stems.is_empty() {
                         let extra = self.prune_in_memory_aliases_for_stems(
                             &thumbs_dir,
@@ -4404,10 +4361,6 @@ mod imp {
                 Some(&self.preview_leases),
             ) {
                 Ok(report) => {
-                    *self
-                        .preview_usage_bytes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(report.used_bytes_after);
                     if report.reclaimed_bytes > 0 {
                         self.prune_evicted_medium_aliases(
                             &thumbs_dir,
@@ -4480,19 +4433,13 @@ mod imp {
                     .map_err(se)
             });
             if matches!(fetched, Ok(PreviewFetch::Fetched)) {
-                let added = std::fs::metadata(dng_path).map(|m| m.len()).unwrap_or(0);
-                self.note_preview_bytes_delta(added, 0);
                 if matches!(
                     Self::check_proxy_exposure(dng_path, image_path),
                     ProxyExposureCheck::ConfirmedStale
                 ) {
-                    let (_, reclaimed) =
-                        rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
-                            dng_path, None, true,
-                        );
-                    if reclaimed > 0 {
-                        self.note_preview_bytes_delta(0, reclaimed);
-                    }
+                    let _ = rrcloud_core::transfer::reject_cached_stub_preview_reclaimed(
+                        dng_path, None, true,
+                    );
                 } else {
                     self.enforce_preview_budget_on_open(content_id);
                 }
@@ -4577,12 +4524,9 @@ mod imp {
                     }
                     None => {
                         let (_, reclaimed) =
-                            rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+                            rrcloud_core::transfer::reject_cached_stub_preview_reclaimed(
                                 &dng_path, None, false,
                             );
-                        if reclaimed > 0 {
-                            self.note_preview_bytes_delta(0, reclaimed);
-                        }
                         self.try_fetch_fresh_remote_proxy_for_eviction(
                             &dir,
                             &dng_path,
@@ -4629,18 +4573,19 @@ mod imp {
                 .map(|m| m.len())
                 .unwrap_or(0);
             let med_out_path = dir.join(format!("{}_medium.jpg", content_id.as_str()));
-            let prev_med_len = std::fs::metadata(&med_out_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let added_bytes = (out.dng.len() as u64).saturating_add(out.medium_jpeg.len() as u64);
-            let replaced_bytes = prev_pxy_len.saturating_add(prev_med_len);
             install_cached_stub_preview(&dir, &content_id, &out.dng).map_err(se)?;
             write_atomic(
                 &dir.join(format!("{}_small.jpg", content_id.as_str())),
                 &out.small_jpeg,
             )?;
-            write_atomic(&med_out_path, &out.medium_jpeg)?;
-            self.note_preview_bytes_delta(added_bytes, replaced_bytes);
+            let prev_med_len = rrcloud_core::transfer::write_budgeted_medium_jpeg(
+                &dir,
+                &med_out_path,
+                &out.medium_jpeg,
+            )
+            .map_err(se)?;
+            let added_bytes = (out.dng.len() as u64).saturating_add(out.medium_jpeg.len() as u64);
+            let replaced_bytes = prev_pxy_len.saturating_add(prev_med_len);
             // Record the measured (never-EXIF) original dims + content id only
             // if the live record at `rk` still names `content_id` (§2.2/§4.4).
             let _ = self.db.update_item(&rk, record.state, |r| {
@@ -4754,16 +4699,8 @@ mod imp {
             let previews_dir = self.preview_store_dir();
             let thumbs_dir = self.thumb_store_dir();
             let budget_bytes = self.preview_budget_bytes();
-            let mut used_bytes = match preview_store_usage_bytes(&previews_dir, &thumbs_dir) {
-                Ok(measured) => {
-                    *self
-                        .preview_usage_bytes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(measured);
-                    measured
-                }
-                Err(_) => 0,
-            };
+            let mut used_bytes =
+                measure_preview_store_usage_synchronized(&previews_dir, &thumbs_dir).unwrap_or(0);
             let mut remaining = budget_bytes.saturating_sub(used_bytes);
             let mut made = 0usize;
             for (rk, record) in items {
@@ -5430,14 +5367,13 @@ mod imp {
                     .to_string(),
             };
             let durable = store_dir.join(format!("{content_key}_{suffix}.jpg"));
-            let prev_med_len = if matches!(variant, ThumbVariant::Medium) {
-                std::fs::metadata(&durable).map(|m| m.len()).unwrap_or(0)
-            } else {
-                0
-            };
-            std::fs::write(&durable, jpeg_bytes).map_err(se)?;
             if matches!(variant, ThumbVariant::Medium) {
-                self.note_preview_bytes_delta(jpeg_bytes.len() as u64, prev_med_len);
+                rrcloud_core::transfer::write_budgeted_medium_jpeg(
+                    &store_dir, &durable, jpeg_bytes,
+                )
+                .map_err(se)?;
+            } else {
+                std::fs::write(&durable, jpeg_bytes).map_err(se)?;
             }
 
             // 2. Surface it to the webview under the grid's cache key.
@@ -5760,12 +5696,7 @@ mod imp {
                         .map_err(se)
                 }
             });
-            if allow_medium
-                && !had_medium
-                && let Ok(meta) = std::fs::metadata(&store_med)
-                && meta.is_file()
-            {
-                self.note_preview_bytes_delta(meta.len(), 0);
+            if allow_medium && !had_medium && store_med.is_file() {
                 self.enforce_preview_budget_on_open(&cid);
             }
             res
@@ -5808,9 +5739,6 @@ mod imp {
             }) {
                 Ok(ThumbFetch::Fetched) => {
                     let bytes = std::fs::read(&medium).ok().filter(|b| !b.is_empty());
-                    if let Some(ref b) = bytes {
-                        self.note_preview_bytes_delta(b.len() as u64, 0);
-                    }
                     self.enforce_preview_budget_on_open(&cid);
                     bytes
                 }
@@ -6765,35 +6693,39 @@ mod imp {
 
             // Same version still stored: filled, including the derived id.
             let mut stored = seen.clone();
-            assert!(fill_preview_facts(
-                &mut stored,
-                &seen,
-                &old_cid,
-                (8256, 5504)
-            ));
+            assert_eq!(
+                fill_preview_facts(&mut stored, &seen, &old_cid, (8256, 5504)),
+                Some((8256, 5504))
+            );
             assert_eq!((stored.w, stored.h), (Some(8256), Some(5504)));
             assert_eq!(stored.content_id, Some(old_cid.clone()));
 
+            // Incomplete or zero stored dimension pair is replaced as a unit,
+            // while an already-complete valid pair is returned verbatim.
+            let mut half_stored = seen.clone();
+            half_stored.w = Some(4000);
+            half_stored.h = None;
+            assert_eq!(
+                fill_preview_facts(&mut half_stored, &seen, &old_cid, (8256, 5504)),
+                Some((8256, 5504))
+            );
+            assert_eq!((half_stored.w, half_stored.h), (Some(8256), Some(5504)));
+            assert_eq!(
+                fill_preview_facts(&mut half_stored, &seen, &old_cid, (1000, 1000)),
+                Some((8256, 5504))
+            );
+            assert_eq!((half_stored.w, half_stored.h), (Some(8256), Some(5504)));
+
             // Replaced by a blake3-only version in the same state: untouched.
             let mut replaced = stub_record(None, &new_b3);
-            assert!(!fill_preview_facts(
-                &mut replaced,
-                &seen,
-                &old_cid,
-                (8256, 5504)
-            ));
+            assert!(fill_preview_facts(&mut replaced, &seen, &old_cid, (8256, 5504)).is_none());
             assert_eq!((replaced.w, replaced.h), (None, None));
             assert_eq!(replaced.content_id, None, "the old id is not grafted on");
 
             // Replaced by a version that differs only in its explicit id.
             let new_cid = ContentId::from_blake3(&new_b3);
             let mut relabelled = stub_record(Some(&new_cid), &old_b3);
-            assert!(!fill_preview_facts(
-                &mut relabelled,
-                &seen,
-                &old_cid,
-                (8256, 5504)
-            ));
+            assert!(fill_preview_facts(&mut relabelled, &seen, &old_cid, (8256, 5504)).is_none());
             assert_eq!((relabelled.w, relabelled.h), (None, None));
         }
 
