@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEditorStore } from '../store/useEditorStore';
 import { Invokes } from '../types/invokes';
 import { Adjustments } from './adjustments';
@@ -93,8 +94,21 @@ let openSession: EditorSession | null = null;
 let resolvedEditorEpoch: number | null = null;
 let editorEpochRequest: Promise<number> | null = null;
 
+const isMainEditorWindow = (): boolean => {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return false;
+  try {
+    return getCurrentWindow().label === 'main';
+  } catch {
+    return false;
+  }
+};
+
 const ensureEditorEpoch = (): Promise<number> => {
   if (resolvedEditorEpoch !== null) return Promise.resolve(resolvedEditorEpoch);
+  if (!isMainEditorWindow()) {
+    resolvedEditorEpoch = 0;
+    return Promise.resolve(0);
+  }
   if (!editorEpochRequest) {
     editorEpochRequest = invoke<number>(Invokes.SyncNextEditorEpoch)
       .catch(() => 0)
@@ -106,7 +120,7 @@ const ensureEditorEpoch = (): Promise<number> => {
   return editorEpochRequest;
 };
 
-if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+if (isMainEditorWindow()) {
   void ensureEditorEpoch();
 }
 

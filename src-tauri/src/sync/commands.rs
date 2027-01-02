@@ -445,10 +445,14 @@ pub fn sync_flush_path(
 }
 
 /// Allocates a fresh webview session epoch for `EDITOR_SESSION_GATE` on
-/// frontend boot or reload so restarted local session counters never fall below
-/// a prior webview's high-water mark and pre-reload requests cannot publish.
+/// `"main"` window boot or reload so restarted local session counters never
+/// fall below a prior webview's high-water mark and pre-reload requests cannot
+/// publish. Secondary windows (such as `"viewer"`) never advance the epoch.
 #[tauri::command]
-pub fn sync_next_editor_epoch(state: State<'_, AppState>) -> u64 {
+pub fn sync_next_editor_epoch(window: tauri::WebviewWindow, state: State<'_, AppState>) -> u64 {
+    if window.label() != "main" {
+        return crate::sync::low_memory::current_editor_session_epoch();
+    }
     crate::sync::low_memory::next_editor_session_epoch(&state)
 }
 

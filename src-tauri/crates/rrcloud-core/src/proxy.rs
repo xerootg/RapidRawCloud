@@ -786,9 +786,264 @@ pub fn read_software_tag(dng_bytes: &[u8]) -> Option<String> {
         .and_then(|e| e.value.as_string().cloned())
 }
 
+fn jpeg_sof_dimensions(buf: &[u8]) -> Option<(u32, u32, u8)> {
+    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < buf.len() && buf[i] == 0xFF {
+            i += 1;
+        }
+        if i >= buf.len() {
+            return None;
+        }
+        let marker = buf[i];
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        let seg_bytes: [u8; 2] = buf.get(i..i + 2)?.try_into().ok()?;
+        let seg_len = u16::from_be_bytes(seg_bytes) as usize;
+        if seg_len < 2 || i + seg_len > buf.len() {
+            return None;
+        }
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            if seg_len < 8 {
+                return None;
+            }
+            let h = u16::from_be_bytes([buf[i + 3], buf[i + 4]]) as u32;
+            let w = u16::from_be_bytes([buf[i + 5], buf[i + 6]]) as u32;
+            let comps = buf[i + 7];
+            return Some((w, h, comps));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+/// Validates every TIFF IFD and embedded JPEG stream inside `buf` so a crafted
+/// `.pxy.dng` cannot pair a bounded `LinearRaw` IFD with an oversized embedded
+/// JPEG preview (which Quick Cull's `cull.rs` inspects directly).
+fn validate_tiff_ifds_and_embedded_jpegs(buf: &[u8]) -> Result<(), ProxyError> {
+    let le = match buf.get(..4) {
+        Some([0x49, 0x49, 0x2A, 0x00]) => true,
+        Some([0x4D, 0x4D, 0x00, 0x2A]) => false,
+        _ => return Err(ProxyError::Decode("invalid TIFF byte-order header".into())),
+    };
+    let rd16 = |o: usize| -> Option<u32> {
+        let b: [u8; 2] = buf.get(o..o + 2)?.try_into().ok()?;
+        Some(u32::from(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }))
+    };
+    let rd32 = |o: usize| -> Option<u32> {
+        let b: [u8; 4] = buf.get(o..o + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    let rd_values = |entry_off: usize| -> Option<Vec<u32>> {
+        let ty = rd16(entry_off + 2)?;
+        let count = rd32(entry_off + 4)? as usize;
+        if count > 4096 {
+            return None;
+        }
+        match ty {
+            3 => {
+                // SHORT (2 bytes each): inline in value slot when count <= 2.
+                if count <= 2 {
+                    let mut out = Vec::with_capacity(count);
+                    for j in 0..count {
+                        out.push(rd16(entry_off + 8 + j * 2)?);
+                    }
+                    Some(out)
+                } else {
+                    let base = rd32(entry_off + 8)? as usize;
+                    let mut out = Vec::with_capacity(count);
+                    for j in 0..count {
+                        out.push(rd16(base.checked_add(j * 2)?)?);
+                    }
+                    Some(out)
+                }
+            }
+            4 | 13 => {
+                // LONG / IFD (4 bytes each): inline when count == 1.
+                if count == 1 {
+                    Some(vec![rd32(entry_off + 8)?])
+                } else if count == 0 {
+                    Some(Vec::new())
+                } else {
+                    let base = rd32(entry_off + 8)? as usize;
+                    let mut out = Vec::with_capacity(count);
+                    for j in 0..count {
+                        out.push(rd32(base.checked_add(j * 4)?)?);
+                    }
+                    Some(out)
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let root = rd32(4).ok_or_else(|| ProxyError::Decode("truncated TIFF header".into()))?;
+    let mut queue = vec![root];
+    let mut seen = std::collections::HashSet::new();
+
+    while let Some(ifd) = queue.pop() {
+        if ifd == 0 || !seen.insert(ifd) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return Err(ProxyError::Decode(
+                "proxy DNG exceeds maximum IFD count".into(),
+            ));
+        }
+        let ifd_off = ifd as usize;
+        let n = rd16(ifd_off)
+            .ok_or_else(|| ProxyError::Decode("truncated TIFF IFD entry count".into()))?
+            as usize;
+
+        let mut compression = 0u32;
+        let mut strip_offsets: Vec<u32> = Vec::new();
+        let mut strip_counts: Vec<u32> = Vec::new();
+        let mut tile_offsets: Vec<u32> = Vec::new();
+        let mut tile_counts: Vec<u32> = Vec::new();
+        let mut old_jpeg_off: Option<u32> = None;
+        let mut old_jpeg_len: Option<u32> = None;
+
+        for idx in 0..n {
+            let e = ifd_off
+                .checked_add(2)
+                .and_then(|x| x.checked_add(idx.checked_mul(12)?))
+                .ok_or_else(|| ProxyError::Decode("TIFF IFD offset overflow".into()))?;
+            let tag =
+                rd16(e).ok_or_else(|| ProxyError::Decode("truncated TIFF IFD entry".into()))?;
+            match tag {
+                256 | 257 => {
+                    let vals = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid IFD dimension tag".into()))?;
+                    let dim = vals.first().copied().unwrap_or(0);
+                    if dim == 0 || dim > PROXY_LONG_EDGE {
+                        return Err(ProxyError::Decode(format!(
+                            "proxy DNG IFD dimension {dim} exceeds PROXY_LONG_EDGE ({PROXY_LONG_EDGE})"
+                        )));
+                    }
+                }
+                259 => {
+                    if let Some(vals) = rd_values(e) {
+                        compression = vals.first().copied().unwrap_or(0);
+                    }
+                }
+                273 => {
+                    strip_offsets = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid StripOffsets tag".into()))?;
+                }
+                279 => {
+                    strip_counts = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid StripByteCounts tag".into()))?;
+                }
+                324 => {
+                    tile_offsets = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid TileOffsets tag".into()))?;
+                }
+                325 => {
+                    tile_counts = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid TileByteCounts tag".into()))?;
+                }
+                513 => {
+                    old_jpeg_off = rd_values(e).and_then(|v| v.first().copied());
+                }
+                514 => {
+                    old_jpeg_len = rd_values(e).and_then(|v| v.first().copied());
+                }
+                330 => {
+                    let subs = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid SubIFDs tag".into()))?;
+                    if subs.len() > 16 {
+                        return Err(ProxyError::Decode("too many SubIFDs in proxy DNG".into()));
+                    }
+                    queue.extend(subs);
+                }
+                _ => {}
+            }
+        }
+
+        let check_jpeg_span = |off: u32, len: u32| -> Result<(), ProxyError> {
+            let start = off as usize;
+            let end = start
+                .checked_add(len as usize)
+                .ok_or_else(|| ProxyError::Decode("JPEG span overflow".into()))?;
+            let slice = buf
+                .get(start..end)
+                .ok_or_else(|| ProxyError::Decode("JPEG span out of bounds".into()))?;
+            let (w, h, comps) = jpeg_sof_dimensions(slice).ok_or_else(|| {
+                ProxyError::Decode("malformed JPEG stream inside proxy DNG".into())
+            })?;
+            if w == 0
+                || h == 0
+                || w > PROXY_LONG_EDGE
+                || h > PROXY_LONG_EDGE
+                || !(1..=4).contains(&comps)
+            {
+                return Err(ProxyError::Decode(format!(
+                    "proxy DNG JPEG stream {w}x{h}x{comps} exceeds PROXY_LONG_EDGE ({PROXY_LONG_EDGE})"
+                )));
+            }
+            Ok(())
+        };
+
+        if matches!(compression, 6 | 7) {
+            if strip_offsets.len() != strip_counts.len() || tile_offsets.len() != tile_counts.len()
+            {
+                return Err(ProxyError::Decode(
+                    "mismatched strip/tile offset and byte-count arrays".into(),
+                ));
+            }
+            for (&off, &len) in strip_offsets.iter().zip(strip_counts.iter()) {
+                check_jpeg_span(off, len)?;
+            }
+            for (&off, &len) in tile_offsets.iter().zip(tile_counts.iter()) {
+                check_jpeg_span(off, len)?;
+            }
+        }
+        if old_jpeg_off.is_some() || old_jpeg_len.is_some() {
+            let (Some(off), Some(len)) = (old_jpeg_off, old_jpeg_len) else {
+                return Err(ProxyError::Decode(
+                    "incomplete JPEGInterchangeFormat tags in proxy DNG".into(),
+                ));
+            };
+            check_jpeg_span(off, len)?;
+        }
+
+        let next_pos = ifd_off
+            .checked_add(2)
+            .and_then(|x| x.checked_add(n.checked_mul(12)?))
+            .ok_or_else(|| ProxyError::Decode("TIFF next-IFD offset overflow".into()))?;
+        let next_ifd = rd32(next_pos)
+            .ok_or_else(|| ProxyError::Decode("truncated TIFF next-IFD pointer".into()))?;
+        if next_ifd != 0 {
+            queue.push(next_ifd);
+        }
+    }
+    Ok(())
+}
+
 /// Validates that `dng_bytes` is a structurally bounded RapidRawCloud smart
 /// preview DNG before caching or decoding it (§4.2 / §4.3):
 /// - `Software` TIFF tag equals [`PROXY_SOFTWARE_TAG`];
+/// - every IFD and embedded JPEG stream fits within [`PROXY_LONG_EDGE`];
 /// - dry-run `rawler` metadata decode (`dummy = true`, no pixel buffer
 ///   allocation) parses cleanly without panicking;
 /// - 3-channel (`cpp == 3`), 16-bit (`bps == 16`),
@@ -806,6 +1061,7 @@ pub fn validate_proxy_dng(dng_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
     }
 
     let inspected = std::panic::catch_unwind(|| -> Result<(u32, u32), ProxyError> {
+        validate_tiff_ifds_and_embedded_jpegs(dng_bytes)?;
         let tiff = GenericTiffReader::new_with_buffer(dng_bytes, 0, 0, None)
             .map_err(|e| ProxyError::Decode(e.to_string()))?;
         for ifd in tiff.find_ifds_with_tag(TiffCommonTag::NewSubFileType) {

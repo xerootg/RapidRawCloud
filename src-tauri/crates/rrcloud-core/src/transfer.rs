@@ -807,14 +807,18 @@ pub async fn upload_item_from(
             // head_ts, the pre-field behavior.
             let frozen_ts = r.admitted_ts.take().or(r.head_ts);
             *admitted_snapshot.borrow_mut() = (admitted, frozen_ts);
-            // If the uploaded original's byte identity changed from whatever
-            // `r` previously tracked (e.g. a mid-upload rewrite that bypassed a
+            // If the uploaded original's byte identity changed from a PREVIOUS
+            // identity `r` tracked (e.g. a mid-upload rewrite that bypassed a
             // fresh `notify_local_change`), drop stale dimensions before
-            // installing the new hash and content_id.
-            if kind == Kind::Original
-                && r.content_id != content_id
-                && r.blake3.as_ref() != Some(&blake3)
-            {
+            // installing the new hash and content_id. A fresh first-time upload
+            // (`r.content_id == None && r.blake3 == None`) keeps any dimensions
+            // the import path already measured on `r`.
+            let had_different_identity = match (&r.content_id, &r.blake3) {
+                (Some(prev_cid), _) => Some(prev_cid) != content_id.as_ref(),
+                (None, Some(prev_b3)) => prev_b3 != &blake3,
+                (None, None) => false,
+            };
+            if kind == Kind::Original && had_different_identity {
                 r.w = None;
                 r.h = None;
             }

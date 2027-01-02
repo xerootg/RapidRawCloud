@@ -28,9 +28,11 @@
 //! supported image extension, and any `?vc=` virtual-copy id must be a
 //! short alphanumeric token, before a sidecar is touched or a byte read.
 
+use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 
-use image::DynamicImage;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use rayon::prelude::*;
 use serde::Deserialize;
 
@@ -182,6 +184,135 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
+/// Maximum edge and decoded byte allocation for an embedded preview extracted
+/// from a cached `.pxy.dng` smart preview (`<= 2560 px`) vs a local RAW file.
+const MAX_PROXY_EMBEDDED_EDGE: u32 = 2_560;
+const MAX_PROXY_EMBEDDED_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RAW_EMBEDDED_EDGE: u32 = 16_384;
+const MAX_RAW_EMBEDDED_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+
+fn decode_jpeg_bounded(bytes: &[u8], max_edge: u32, max_alloc: u64) -> Option<DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_edge);
+    limits.max_image_height = Some(max_edge);
+    limits.max_alloc = Some(max_alloc);
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
+    reader.limits(limits.clone());
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || w > max_edge || h > max_edge {
+        return None;
+    }
+    limits.reserve(decoder.total_bytes()).ok()?;
+    DynamicImage::from_decoder(decoder).ok()
+}
+
+fn bounded_tiff_embedded_preview(
+    buf: &[u8],
+    max_edge: u32,
+    max_alloc: u64,
+) -> Option<DynamicImage> {
+    let le = match buf.get(..4)? {
+        [0x49, 0x49, 0x2A, 0x00] => true,
+        [0x4D, 0x4D, 0x00, 0x2A] => false,
+        _ => return None,
+    };
+    let rd16 = |o: usize| -> Option<u64> {
+        let b: [u8; 2] = buf.get(o..o + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        } as u64)
+    };
+    let rd32 = |o: usize| -> Option<u64> {
+        let b: [u8; 4] = buf.get(o..o + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        } as u64)
+    };
+
+    let mut candidates: Vec<(u64, u64)> = Vec::new();
+    let mut queue: Vec<u64> = vec![rd32(4)?];
+    let mut seen = HashMap::new();
+
+    while let Some(ifd) = queue.pop() {
+        if seen.insert(ifd, ()).is_some() || seen.len() > 64 {
+            continue;
+        }
+        let Some(n) = rd16(ifd as usize) else {
+            continue;
+        };
+
+        let mut compression: u64 = 0;
+        let mut strip: Option<(u64, u64)> = None;
+        let mut old_jpeg: Option<(u64, u64)> = None;
+
+        for i in 0..n {
+            let e = ifd as usize + 2 + (i as usize) * 12;
+            let (Some(tag), Some(count), Some(val)) = (rd16(e), rd32(e + 4), rd32(e + 8)) else {
+                continue;
+            };
+            match tag {
+                259 => compression = val,
+                273 if count == 1 => strip = Some((val, strip.map_or(0, |s| s.1))),
+                279 if count == 1 => strip = strip.map(|s| (s.0, val)).or(Some((0, val))),
+                513 => old_jpeg = Some((val, old_jpeg.map_or(0, |s| s.1))),
+                514 => old_jpeg = old_jpeg.map(|s| (s.0, val)).or(Some((0, val))),
+                330 => {
+                    if count == 1 {
+                        queue.push(val);
+                    } else {
+                        for j in 0..count.min(8) {
+                            if let Some(p) = rd32(val as usize + (j as usize) * 4) {
+                                queue.push(p);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if matches!(compression, 6 | 7)
+            && let Some(s) = strip
+        {
+            candidates.push(s);
+        }
+        if let Some(oj) = old_jpeg {
+            candidates.push(oj);
+        }
+        if let Some(next) = rd32(ifd as usize + 2 + (n as usize) * 12)
+            && next != 0
+        {
+            queue.push(next);
+        }
+    }
+
+    candidates.sort_by_key(|&(_, len)| std::cmp::Reverse(len));
+
+    let img = candidates.into_iter().find_map(|(off, len)| {
+        let end = (off as usize).checked_add(len as usize)?;
+        let slice = buf.get(off as usize..end)?;
+        decode_jpeg_bounded(slice, max_edge, max_alloc)
+    })?;
+
+    let orientation = crate::metadata::exif_processing::read_exif(buf)
+        .and_then(|exif| {
+            exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?
+                .value
+                .get_uint(0)
+        })
+        .and_then(|o| rawler::Orientation::from_u16(o as u16));
+    Some(match orientation {
+        Some(o) => crate::render::geometry::apply_orientation(img, o),
+        None => img,
+    })
+}
+
 fn encode_jpeg(img: DynamicImage) -> Result<Vec<u8>, String> {
     let img = if img.width().max(img.height()) > MAX_PREVIEW_EDGE {
         img.resize(
@@ -210,7 +341,6 @@ fn encode_jpeg(img: DynamicImage) -> Result<Vec<u8>, String> {
 /// full render (`generate_preview_for_path`) when the user zooms past it.
 pub fn preview_jpeg(virtual_path: &str, level: PreviewLevel) -> Result<Vec<u8>, String> {
     let (source, _) = validate_image_path(virtual_path)?;
-    let source_str = source.to_string_lossy().to_string();
 
     // Treat a 0-byte placeholder the same as a known stub even if the
     // in-memory `stub_set` mirror has not reseeded yet: it has no local bytes
@@ -222,10 +352,15 @@ pub fn preview_jpeg(virtual_path: &str, level: PreviewLevel) -> Result<Vec<u8>, 
                 if let Some(handle) = crate::sync::hooks::proxy_handle(&source) {
                     let bytes = read_bounded(&handle.dng_path)?;
                     if let Some(preview) =
-                        crate::decode::image_loader::safe_embedded_preview_fallback(
-                            &bytes,
-                            &handle.dng_path.to_string_lossy(),
-                        )
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            bounded_tiff_embedded_preview(
+                                &bytes,
+                                MAX_PROXY_EMBEDDED_EDGE,
+                                MAX_PROXY_EMBEDDED_ALLOC_BYTES,
+                            )
+                        }))
+                        .ok()
+                        .flatten()
                     {
                         return encode_jpeg(preview);
                     }
@@ -252,8 +387,13 @@ pub fn preview_jpeg(virtual_path: &str, level: PreviewLevel) -> Result<Vec<u8>, 
     if is_browser_native(&local) {
         return Ok(bytes);
     }
-    let preview = crate::decode::image_loader::safe_embedded_preview_fallback(&bytes, &source_str)
-        .ok_or("no-local-preview")?;
+    let preview = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bounded_tiff_embedded_preview(&bytes, MAX_RAW_EMBEDDED_EDGE, MAX_RAW_EMBEDDED_ALLOC_BYTES)
+            .or_else(|| crate::decode::raw_processing::extract_embedded_preview(&bytes))
+    }))
+    .ok()
+    .flatten()
+    .ok_or("no-local-preview")?;
     encode_jpeg(preview)
 }
 
@@ -281,4 +421,29 @@ pub async fn cull_preview(
         .await
         .map_err(|e| e.to_string())?
         .map(tauri::ipc::Response::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_jpeg_bounded;
+    use image::{DynamicImage, RgbImage};
+
+    #[test]
+    fn decode_jpeg_bounded_rejects_dimensions_or_allocations_above_cap() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 48, image::Rgb([12, 34, 56])));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode_image(&img)
+            .unwrap();
+
+        assert!(decode_jpeg_bounded(&jpeg, 64, 1 << 20).is_some());
+        assert!(
+            decode_jpeg_bounded(&jpeg, 32, 1 << 20).is_none(),
+            "JPEG exceeding max_edge must be rejected before pixel decode"
+        );
+        assert!(
+            decode_jpeg_bounded(&jpeg, 64, 1024).is_none(),
+            "JPEG exceeding max_alloc must be rejected before pixel allocation"
+        );
+    }
 }

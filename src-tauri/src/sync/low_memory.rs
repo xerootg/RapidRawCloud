@@ -189,6 +189,15 @@ pub fn next_editor_session_epoch(state: &AppState) -> u64 {
     epoch
 }
 
+/// Reads the active webview session epoch without advancing it (used if a
+/// secondary non-`"main"` window ever queries the command).
+pub fn current_editor_session_epoch() -> u64 {
+    EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .epoch
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SystemMemoryFacts {
     total_ram_bytes: u64,

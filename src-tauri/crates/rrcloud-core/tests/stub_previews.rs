@@ -2732,11 +2732,16 @@ async fn replacing_local_original_clears_old_dimensions_and_worker_regenerates_s
 
     let (_, new_cid) = cid_of(&new_raw);
     let mut strip_corrupt_proxy = valid_proxy_bytes();
-    let jpeg_pos = strip_corrupt_proxy
-        .windows(4)
-        .position(|w| w == [0xFF, 0xD8, 0xFF, 0xC3] || w == [0xFF, 0xD8, 0xFF, 0xC4])
-        .expect("lossless JPEG strip header inside proxy DNG");
-    strip_corrupt_proxy[jpeg_pos..jpeg_pos + 16].fill(0x00);
+    let sof3_pos = strip_corrupt_proxy
+        .windows(2)
+        .position(|w| w == [0xFF, 0xC3])
+        .expect("lossless JPEG SOF3 marker inside proxy DNG");
+    let sos_rel = strip_corrupt_proxy[sof3_pos..]
+        .windows(2)
+        .position(|w| w == [0xFF, 0xDA])
+        .expect("lossless JPEG SOS marker after SOF3");
+    let sos_pos = sof3_pos + sos_rel;
+    strip_corrupt_proxy[sos_pos..sos_pos + 4].fill(0x00);
     assert!(
         validate_proxy_dng(&strip_corrupt_proxy).is_ok(),
         "header-only validation still passes when trailing strip bytes are truncated"
@@ -2785,5 +2790,221 @@ async fn replacing_local_original_clears_old_dimensions_and_worker_regenerates_s
     assert!(
         rrcloud_core::proxy::validate_proxy_dng_decodable(&repaired).is_ok(),
         "worker must replace strip-corrupt preview with a decodable preview"
+    );
+}
+
+#[tokio::test]
+async fn validate_proxy_dng_rejects_oversized_embedded_jpeg_subifd() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("proxy-oversized-embedded-jpeg");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+
+    let src = synthetic_proxy_dng_with_dims(
+        32,
+        24,
+        &AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        },
+    );
+    let mut proxy = rrcloud_core::proxy::generate_proxy(&src).unwrap().dng;
+    assert!(validate_proxy_dng(&proxy).is_ok());
+
+    // Patch the embedded baseline preview JPEG (`SOF0` = `FF C0`) to advertise
+    // 10000x10000 (> PROXY_LONG_EDGE) while leaving the LinearRaw `SOF3` strip
+    // at 32x24.
+    let sof0_pos = proxy
+        .windows(2)
+        .position(|w| w == [0xFF, 0xC0])
+        .expect("embedded baseline preview JPEG SOF0 marker");
+    let oversized = 10_000u16.to_be_bytes();
+    proxy[sof0_pos + 5..sof0_pos + 7].copy_from_slice(&oversized);
+    proxy[sof0_pos + 7..sof0_pos + 9].copy_from_slice(&oversized);
+
+    assert!(
+        validate_proxy_dng(&proxy).is_err(),
+        "oversized embedded JPEG inside proxy DNG must be rejected"
+    );
+
+    let (_, cid) = cid_of(b"hostile-embedded-jpeg");
+    s3.put_object(
+        &bucket,
+        &preview_key(&cid),
+        Bytes::from(proxy),
+        &PutObjectOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        fetch_stub_preview(&s3, &bucket, previews.path(), &cid)
+            .await
+            .is_err(),
+        "fetch_stub_preview must refuse to install a proxy with an oversized embedded JPEG"
+    );
+    assert!(!stub_preview_present(previews.path(), &cid));
+    assert_eq!(
+        fetch_stub_preview(&s3, &bucket, previews.path(), &cid)
+            .await
+            .unwrap(),
+        PreviewFetch::Throttled
+    );
+}
+
+#[tokio::test]
+async fn converge_dirty_recovers_preview_dimensions_when_preview_arrived_first() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("converge-dirty-preview-dims");
+    let s3 = g.client();
+    let opts = PutObjectOptions::default();
+
+    let dev_a = dev(DEV_A);
+    let dev_b = dev(DEV_B);
+    let (_da, _pa, db_a) = open_db(&dev_a);
+    let (_db, _pb, db_b) = open_db(&dev_b);
+    let root_a = tempfile::tempdir().unwrap();
+
+    for (db, name) in [(&db_a, "dev-a"), (&db_b, "dev-b")] {
+        put_device_entry(
+            db,
+            &s3,
+            &bucket,
+            &DeviceProfile {
+                name: name.into(),
+                platform: "linux".into(),
+                created: 1_760_000_000,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let rk = rel("2026/converge-replaced.NEF");
+    let local_path = rrcloud_core::transfer::local_target_path(root_a.path(), &rk, Kind::Original);
+    std::fs::create_dir_all(local_path.parent().unwrap()).unwrap();
+
+    let (old_b3, old_cid) = cid_of(b"old-8256x5504-raw");
+    let mut base_vv = VersionVector::new();
+    base_vv.bump(&dev_a);
+    let mut initial = h::item_record(
+        Kind::Original,
+        ItemState::Synced,
+        10_000,
+        1_760_000_000_000_000_000,
+        &dev_a,
+    );
+    initial.vv = base_vv.clone();
+    initial.blake3 = Some(old_b3);
+    initial.content_id = Some(old_cid);
+    initial.w = Some(8256);
+    initial.h = Some(5504);
+    assert!(db_a.insert_item(&rk, &initial).unwrap());
+
+    // Device A replaces the file locally with `new_bytes` (Dirty, w/h cleared).
+    let new_bytes = b"replacement-4032x3024-raw-bytes";
+    std::fs::write(&local_path, new_bytes).unwrap();
+    let (new_b3, new_cid) = cid_of(new_bytes);
+    rrcloud_core::engine::notify_local_change(
+        &db_a,
+        &rk,
+        Kind::Original,
+        &rrcloud_core::engine::LocalScan {
+            size: new_bytes.len() as u64,
+            mtime_unix_ns: 1_760_000_050_000_000_000,
+            bytes: new_bytes,
+        },
+    )
+    .unwrap();
+    assert_eq!(db_a.get_item(&rk).unwrap().unwrap().w, None);
+
+    // Device B first publishes `Kind::Preview` for `new_cid` carrying `(4032, 3024)`.
+    let mut next_vv = base_vv.clone();
+    next_vv.bump(&dev_b);
+    let proxy = valid_proxy_bytes();
+    s3.put_object(
+        &bucket,
+        &preview_key(&new_cid),
+        Bytes::from(proxy.clone()),
+        &opts,
+    )
+    .await
+    .unwrap();
+    enqueue_entry(
+        &db_b,
+        &JournalEntry {
+            v: JOURNAL_VERSION,
+            seq: 0,
+            ts: 1_760_000_060,
+            device: dev_b.clone(),
+            op: Op::Put,
+            kind: Kind::Preview,
+            key: preview_key(&new_cid),
+            vv: next_vv.clone(),
+            size: Some(proxy.len() as u64),
+            blake3: Some(Blake3Hex::from_bytes(&proxy)),
+            sem_hash: None,
+            rating: None,
+            color_label: None,
+            content_id: Some(new_cid.clone()),
+            w: Some(4032),
+            h: Some(3024),
+            mtime: None,
+            from_key: None,
+        },
+    )
+    .unwrap();
+    publish_pending(&db_b, &s3, &bucket).await.unwrap();
+
+    let mut sink = ();
+    let mut consumer = EngineConsumer::new(&db_a, root_a.path(), &mut sink).unwrap();
+    reader::poll(&db_a, &s3, &bucket, &mut consumer)
+        .await
+        .unwrap();
+    // Still Dirty (blake3 != content_id), so backfill was deferred.
+    assert_eq!(db_a.get_item(&rk).unwrap().unwrap().state, ItemState::Dirty);
+    assert_eq!(db_a.get_item(&rk).unwrap().unwrap().w, None);
+
+    // Now Device B publishes the matching `Kind::Original` Put (without inline w/h).
+    enqueue_entry(
+        &db_b,
+        &JournalEntry {
+            v: JOURNAL_VERSION,
+            seq: 0,
+            ts: 1_760_000_061,
+            device: dev_b.clone(),
+            op: Op::Put,
+            kind: Kind::Original,
+            key: library_key(&rk),
+            vv: next_vv,
+            size: Some(new_bytes.len() as u64),
+            blake3: Some(new_b3),
+            sem_hash: None,
+            rating: None,
+            color_label: None,
+            content_id: None,
+            w: None,
+            h: None,
+            mtime: Some(1_760_000_050),
+            from_key: None,
+        },
+    )
+    .unwrap();
+    publish_pending(&db_b, &s3, &bucket).await.unwrap();
+    reader::poll(&db_a, &s3, &bucket, &mut consumer)
+        .await
+        .unwrap();
+
+    let converged = db_a.get_item(&rk).unwrap().unwrap();
+    assert_eq!(converged.state, ItemState::Hydrated);
+    assert_eq!(converged.content_id, Some(new_cid));
+    assert_eq!(
+        (converged.w, converged.h),
+        (Some(4032), Some(3024)),
+        "converge_dirty must recover dimensions recorded when Kind::Preview arrived first"
     );
 }

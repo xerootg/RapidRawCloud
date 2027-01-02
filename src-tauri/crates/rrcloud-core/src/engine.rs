@@ -1281,7 +1281,15 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
                 Kind::Sidecar => {
                     entry.sem_hash.is_some() && entry.sem_hash == self.local_file_sem(item)
                 }
-                _ => entry.content_id.is_some() && entry.content_id == local.content_id,
+                _ => {
+                    let entry_cid = match (&entry.content_id, &entry.blake3) {
+                        (Some(cid), Some(b3)) => (cid.as_str() == b3.as_str()).then(|| cid.clone()),
+                        (Some(cid), None) => Some(cid.clone()),
+                        (None, Some(b3)) => Some(ContentId::from_blake3(b3)),
+                        (None, None) => None,
+                    };
+                    entry_cid.is_some() && entry_cid == local.content_id
+                }
             };
             // A file-equal entry may only COLLAPSE the dirt when adopting
             // it cannot contradict the §2.6 resolution the rest of the
@@ -1478,7 +1486,31 @@ impl<'a, E: EngineEvents> EngineConsumer<'a, E> {
         record.size = entry.size.unwrap_or(local.size);
         record.rating = entry.rating;
         record.color_label = entry.color_label.clone();
-        if entry.content_id.is_some() {
+        if local.kind == Kind::Original {
+            let entry_cid = entry.content_id.clone().filter(|cid| {
+                entry
+                    .blake3
+                    .as_ref()
+                    .is_none_or(|b3| cid.as_str() == b3.as_str())
+            });
+            let local_cid = local.content_id.clone().filter(|cid| {
+                entry
+                    .blake3
+                    .as_ref()
+                    .is_none_or(|b3| cid.as_str() == b3.as_str())
+            });
+            let (resolved_cid, resolved_w, resolved_h) = Self::resolve_original_preview_facts(
+                txn,
+                local.kind,
+                &entry.blake3,
+                entry_cid.or(local_cid),
+                entry.w.filter(|&w| w > 0).or(local.w),
+                entry.h.filter(|&h| h > 0).or(local.h),
+            )?;
+            record.content_id = resolved_cid;
+            record.w = resolved_w;
+            record.h = resolved_h;
+        } else if entry.content_id.is_some() {
             record.content_id = entry.content_id.clone();
         }
         // The record now names the entry's blake3: integrity facts earned
