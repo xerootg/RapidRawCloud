@@ -48,6 +48,7 @@ import {
   splitAt,
   takeOut,
   undoLastStep,
+  undoPins,
 } from './burstQueue';
 import { loadPrefs, markHintSeen, saveOverrides } from './openQuickCull';
 import { FIT, Size, ZOOM_EPS, fitSize, rescaleView } from './viewport';
@@ -191,27 +192,49 @@ export default function QuickCullOverlay() {
     );
   }, [isOpen, items, index, burst, shownFrame]);
 
+  /** The photo an action is about and where it sits in the queue, as it stood when the action was made. */
+  const targetNow = useCallback((): (Cursor & { path: string }) | null => {
+    const s = useQuickCullStore.getState();
+    const current = s.items[s.index];
+    const frame = current?.kind === 'burst' ? Math.min(s.frame, current.paths.length - 1) : 0;
+    const path =
+      s.pinned.length >= 2 ? s.pinned[s.compareIndex % s.pinned.length] : (itemPaths(current)[frame] ?? null);
+    return path ? { path, index: s.index, frame } : null;
+  }, []);
+
   const decide = useCallback(
-    (decision: CullDecision, fallbackPath = currentPath) => {
+    (decision: CullDecision, target = targetNow()) => {
+      if (!target) return;
       const s = useQuickCullStore.getState();
       const inCompare = s.pinned.length >= 2;
-      const current = s.items[s.index];
+      const { path } = target;
+      const current = s.items[target.index];
+      // A swipe's target was fixed when the finger lifted, a moment before this runs. It still holds if the photo
+      // is where it was and the queue is still on its card (flipping to another frame or pin in between changes
+      // nothing). If the queue changed or moved on under it, the swipe is dropped rather than applied to a
+      // different photo, or a second time to one that a key or another swipe decided during the fly-off.
+      if (
+        inCompare ? !s.pinned.includes(path) : target.index !== s.index || itemPaths(current)[target.frame] !== path
+      ) {
+        return;
+      }
       const onBurst = !inCompare && current?.kind === 'burst' ? current : null;
-      const path = onBurst ? onBurst.paths[Math.min(s.frame, onBurst.paths.length - 1)] : fallbackPath;
-      if (!path) return;
       const pins = s.pinned.filter((p) => p !== path);
       const unpin = { pinned: pins, compareIndex: pins.length ? s.compareIndex % pins.length : 0, sheet: false };
-      const stay: Cursor = { index: s.index, frame: s.frame };
+      const stay: Cursor = inCompare
+        ? { index: s.index, frame: s.frame }
+        : { index: target.index, frame: target.frame };
+      const onCard = current?.kind === 'single' && current.path === path && target.index === s.index;
       // Outside compare, move past the card; in compare the queue position is unchanged unless the decided image is
       // the one under the cursor.
       const leaveCard = (): Cursor =>
-        inCompare && !(current?.kind === 'single' && current.path === path)
+        inCompare && !onCard
           ? stay
-          : { index: s.index + 1, frame: entryFrame(s.items[s.index + 1], undecidedNow()) };
+          : { index: target.index + 1, frame: entryFrame(s.items[target.index + 1], undecidedNow()) };
 
       if (decision === 'skip') {
         // On a burst this is "Later": the whole burst is left, nothing is written for its undecided frames.
-        set({ ...recordLeave(s, leaveCard()), ...unpin });
+        set({ ...recordLeave(s, leaveCard(), path, inCompare), ...unpin });
         return;
       }
       const before = snapshotOf(path);
@@ -226,7 +249,7 @@ export default function QuickCullOverlay() {
         // Keeping never leaves the card. Archiving moves on to the next frame that still needs a decision.
         to =
           decision === 'archive'
-            ? { index: s.index, frame: nextUndecidedFrame(onBurst.paths, s.frame, undecidedNow()) }
+            ? { index: target.index, frame: nextUndecidedFrame(onBurst.paths, target.frame, undecidedNow()) }
             : stay;
         // Keeping a kept frame (or archiving an archived one) writes nothing, so there is nothing to undo.
         if (!changed) {
@@ -236,16 +259,17 @@ export default function QuickCullOverlay() {
       } else {
         to = leaveCard();
       }
-      set({ ...recordDecision(s, path, decision, before, to), ...unpin });
+      set({ ...recordDecision(s, path, decision, before, to, inCompare), ...unpin });
     },
-    [currentPath, set],
+    [targetNow, set],
   );
 
   /** "Next" (and the end of "Later"): leave the card; undecided frames stay undecided and return next session. */
   const leave = useCallback(() => decide('skip'), [decide]);
 
   const undoLast = useCallback(() => {
-    const result = undoLastStep(useQuickCullStore.getState());
+    const s = useQuickCullStore.getState();
+    const result = undoLastStep(s);
     if (!result) return;
     const { step, patch } = result;
     if (step.kind === 'decide') {
@@ -255,7 +279,9 @@ export default function QuickCullOverlay() {
     } else if (step.kind === 'regroup') {
       saveOverrides(step.before);
     }
-    set({ ...patch, sheet: false });
+    // In compare the screen shows a pin, not the cursor's card: bring the photo undo came back to on screen.
+    const back = itemPaths((patch.items ?? s.items)[patch.index ?? s.index])[patch.frame ?? s.frame];
+    set({ ...patch, ...undoPins(s.pinned, step, back, MAX_PINS), sheet: false });
   }, [set]);
 
   const goFrame = useCallback(
@@ -339,7 +365,11 @@ export default function QuickCullOverlay() {
     fit,
     natural,
     swipeEnabled: !done,
-    onSwipe: (o) => decide(o),
+    // The target is read now, at pointer-up; the decision lands after the fly-off animation.
+    onSwipe: (o) => {
+      const target = targetNow();
+      return () => decide(o, target);
+    },
     // A plain tap flips compare pins; on a burst card `flip` does nothing.
     onTap: flip,
     swipeLockUntil,

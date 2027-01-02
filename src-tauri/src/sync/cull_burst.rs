@@ -4,8 +4,9 @@
 //! A run of near-identical burst frames shown one photo at a time gives the
 //! user nothing to compare against. This module finds those runs so the
 //! overlay can show each as one card with a filmstrip. It only *proposes*
-//! groups: it writes nothing (no sidecar, no cache file), and the overlay
-//! lets the user split, merge or dissolve any group by hand, so a wrong
+//! groups: it writes nothing beside the photos and no thumbnail (the one
+//! side effect is upstream's own EXIF cache dropping a stale entry, see
+//! [`exif_lookup`]), and the overlay lets the user split, merge or dissolve any group by hand, so a wrong
 //! answer here costs a tap, never a photo.
 //!
 //! Like [`crate::sync::cull`] it lives under `sync/` because that is where
@@ -52,8 +53,9 @@
 //! adjustments) and the cached thumbnail itself. The original's bytes are
 //! never read: where the grid's cache key would need the camera model from
 //! the original's EXIF (per-camera develop defaults, no EXIF sidecar), the
-//! frame is treated as having no pixels instead
-//! ([`cache_key_needs_original`]).
+//! frame is treated as having no pixels instead; so is any frame, whatever
+//! the settings, where upstream's EXIF sidecar lookup would heal, quarantine
+//! or migrate a file as it reads ([`cache_key_needs_original`]).
 //!
 //! **Bias: split rather than merge.** A missed burst is two ordinary cards;
 //! a wrong merge hides an unrelated photo behind a filmstrip tile. Every
@@ -464,8 +466,10 @@ pub struct BurstGroup {
 ///   most [`MAX_DISTANCE_TO_PREVIOUS`], and its distance to the group's
 ///   first frame is at most [`MAX_DISTANCE_TO_FIRST`] (skipped only if the
 ///   first frame has no pixels); or
-/// - pixels are missing and the link is [`Link::Joined`] — the group is
-///   then unverified. A [`Link::NeedsPixels`] pair without pixels splits.
+/// - pixels for the pair are missing, the link is [`Link::Joined`], and the
+///   same first-frame check passes (again skipped only when that pair has
+///   no pixels either) — the group is then unverified. A
+///   [`Link::NeedsPixels`] pair without pixels splits.
 ///
 /// A group is closed at [`MAX_GROUP_FRAMES`]. Only groups of two or more
 /// are returned, ordered by the capture order of their first frame; a frame
@@ -505,10 +509,16 @@ pub fn group_frames(
                                 .is_none_or(|to_first| to_first <= MAX_DISTANCE_TO_FIRST)
                     }
                     None => {
-                        if kind == Link::Joined {
+                        // No pixels for this pair, but the drift guard
+                        // still applies when the first frame and this one
+                        // both have them.
+                        let joined = kind == Link::Joined
+                            && distance(open[0], index)
+                                .is_none_or(|to_first| to_first <= MAX_DISTANCE_TO_FIRST);
+                        if joined {
                             verified = false;
                         }
-                        kind == Link::Joined
+                        joined
                     }
                 };
             if !joins {
@@ -570,26 +580,120 @@ fn read_thumbnail(path: &Path) -> Option<Vec<u8>> {
 static HASH_MEMO: Lazy<Mutex<HashMap<String, PixelHash>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// What upstream's EXIF sidecar lookup (`read_rrexif_sidecar`) would do for
+/// one image, worked out without running it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExifLookup {
+    /// It answers from a sidecar or the EXIF cache and touches nothing.
+    Found,
+    /// It finds nothing and touches nothing; upstream then parses the
+    /// original itself.
+    Missing,
+    /// It would change a file beside the image.
+    WouldWrite,
+}
+
+/// Predicts [`ExifLookup`] for `source` by reading only.
+///
+/// `read_rrexif_sidecar` is not a pure read, and it is what upstream's
+/// camera lookup (`develop_defaults::camera_of`) calls for the cache key:
+/// - it loads the `.rrdata` through `load_sidecar`, which rewrites a sidecar
+///   it "heals" (an EXIF value over 500 bytes, a legacy `rating` inside
+///   `adjustments`) and renames an unparseable one aside;
+/// - failing that it migrates a legacy `.rrexif` into the EXIF cache and
+///   deletes the file.
+///
+/// Opening Quick Cull must not do either, and upstream has no lookup that
+/// skips them, so this mirrors its decisions step by step and reports
+/// [`ExifLookup::WouldWrite`] wherever it would write.
+///
+/// `probe_cache` runs upstream's EXIF cache probe (`get_exif_from_rrcache`)
+/// for real, which is the only way to tell [`ExifLookup::Found`] from
+/// [`ExifLookup::Missing`] for an image whose EXIF is not in its `.rrdata`.
+/// The probe never touches the library folder, but it is not free of side
+/// effects: it drops an entry whose image has since changed, and upstream's
+/// flush thread then rewrites that folder's JSON in the app cache directory.
+/// So it is only run where the answer is needed (per-camera develop
+/// defaults, where upstream runs the same probe anyway). Without it the
+/// cache counts as a miss, which errs towards [`ExifLookup::WouldWrite`]
+/// for an image that has both a cache entry and a legacy `.rrexif`.
+fn exif_lookup(source: &Path, probe_cache: bool) -> ExifLookup {
+    use crate::metadata::exif_processing::get_rrexif_path;
+    use crate::metadata::sidecar::{ImageMetadata, get_primary_sidecar_path};
+
+    let primary = get_primary_sidecar_path(source);
+    if primary.exists() {
+        // An unreadable sidecar is only logged upstream; an unparseable one
+        // is quarantined.
+        if let Ok(content) = std::fs::read_to_string(&primary) {
+            let Ok(meta) = serde_json::from_str::<ImageMetadata>(&content) else {
+                return ExifLookup::WouldWrite;
+            };
+            let bloated_exif = meta
+                .exif
+                .as_ref()
+                .is_some_and(|exif| exif.values().any(|value| value.len() > 500));
+            let legacy_rating = meta
+                .adjustments
+                .as_object()
+                .is_some_and(|adjustments| adjustments.contains_key("rating"));
+            if bloated_exif || legacy_rating {
+                return ExifLookup::WouldWrite;
+            }
+            if meta.exif.is_some() {
+                return ExifLookup::Found;
+            }
+        }
+    }
+    if probe_cache && crate::metadata::exif_cache::get_exif_from_rrcache(source).is_some() {
+        return ExifLookup::Found;
+    }
+    let migrates_legacy = std::fs::read_to_string(get_rrexif_path(source))
+        .ok()
+        .is_some_and(|content| serde_json::from_str::<HashMap<String, String>>(&content).is_ok());
+    if migrates_legacy {
+        ExifLookup::WouldWrite
+    } else {
+        ExifLookup::Missing
+    }
+}
+
 /// Whether computing the grid's cache key for `source` would read the
-/// original. The key folds in the develop defaults, and with per-camera
-/// rules configured upstream finds the camera in the image's EXIF: from the
-/// EXIF sidecar when there is one, otherwise by mapping the original and
-/// parsing it. This module promises never to read an original (a 100 MP raw
-/// per frame, for every frame of a numbered library), so such a frame is
-/// reported as having no pixels instead. A stub is exempt: upstream does not
-/// read a zero-byte placeholder, and its seeded thumbnail is the whole point.
+/// original or write beside it. Such a frame is reported as having no pixels
+/// instead, because this module promises to do neither.
+///
+/// *Writing* does not depend on `settings`. Upstream's camera lookup heals
+/// and migrates files as it reads (see [`exif_lookup`]), and whether it runs
+/// is decided by upstream's own live copy of the develop defaults, which
+/// `save_settings` replaces while a detection is still running on an older
+/// `settings` snapshot, and which this module cannot read. So a frame whose
+/// lookup would write is refused under every setting, not only when the
+/// snapshot has per-camera rules.
+///
+/// *Reading the original* does depend on them. The key folds in the develop
+/// defaults, and with per-camera rules configured upstream finds the camera
+/// in the image's EXIF: from the EXIF sidecar or cache when there is one,
+/// otherwise by mapping the original and parsing it (a 100 MP raw per frame,
+/// for every frame of a numbered library). A stub with nothing to look up is
+/// exempt: upstream does not read a zero-byte placeholder, and its seeded
+/// thumbnail is the whole point. This half follows the snapshot, so a first
+/// per-camera rule saved in the middle of a run can still make upstream
+/// parse the EXIF of originals that run reaches afterwards; that is a read,
+/// once per file, and the next run sees the rule.
 pub fn cache_key_needs_original(
     source: &Path,
     settings: &crate::app::settings::AppSettings,
 ) -> bool {
     let defaults = &settings.develop_defaults;
-    if defaults.cameras.is_empty() {
-        return false;
+    let per_camera = !defaults.cameras.is_empty()
+        && (defaults.apply_to_non_raw || crate::decode::formats::is_raw_file(source));
+    match exif_lookup(source, per_camera) {
+        ExifLookup::Found => false,
+        ExifLookup::WouldWrite => true,
+        ExifLookup::Missing => {
+            per_camera && std::fs::metadata(source).is_ok_and(|meta| meta.len() > 0)
+        }
     }
-    let applies = defaults.apply_to_non_raw || crate::decode::formats::is_raw_file(source);
-    applies
-        && std::fs::metadata(source).is_ok_and(|meta| meta.len() > 0)
-        && crate::metadata::exif_processing::read_rrexif_sidecar(source).is_none()
 }
 
 /// The pixel source the command uses: the grid's on-disk thumbnail cache.
@@ -742,7 +846,8 @@ pub fn detect_bursts(
 /// here and then answers from [`HASH_MEMO`].
 static ONE_RUN: Mutex<()> = Mutex::new(());
 
-/// Read-only: proposes burst groups for the library's image paths. See the
+/// Proposes burst groups for the library's image paths and changes nothing
+/// in the library or the thumbnail cache. See the
 /// module doc for the rules; the result is empty (never an error) when
 /// nothing groups.
 #[tauri::command]
@@ -754,16 +859,20 @@ pub async fn cull_bursts(
         return Err(format!("at most {MAX_BURST_PATHS} paths per call"));
     }
     // Resolved by hand rather than through `resolve_thumbnail_cache_dir`,
-    // which creates the directory: this command writes nothing. No cache
+    // which creates the directory: this command creates nothing. No cache
     // directory simply means no pixels, so every group is unverified.
     let cache_dir = app_handle
         .path()
         .app_cache_dir()
         .ok()
         .map(|dir| dir.join("thumbnails"));
-    let settings = crate::app::settings::load_settings(app_handle).unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let _one_run = ONE_RUN.lock().unwrap_or_else(|e| e.into_inner());
+        // Loaded only once this run is the one going, not while it queued
+        // behind another: the snapshot decides what a cache key may read
+        // ([`cache_key_needs_original`]), so it should be as fresh as the
+        // run itself.
+        let settings = crate::app::settings::load_settings(app_handle).unwrap_or_default();
         let hasher = hasher();
         detect_bursts(&paths, &|path| {
             cached_thumbnail_hash(path, cache_dir.as_deref()?, &settings, &hasher)

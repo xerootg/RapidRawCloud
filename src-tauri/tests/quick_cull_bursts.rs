@@ -422,6 +422,39 @@ fn missing_pixels_keep_the_pair_but_mark_the_group_unverified() {
 }
 
 #[test]
+fn drift_guard_still_applies_across_a_frame_without_pixels() {
+    // The middle frame has no pixels, so neither of its pairs can be
+    // checked, but the first and third frames can: a completely different
+    // picture must not ride into the group on the gap.
+    const { assert!(200 > MAX_DISTANCE_TO_FIRST) };
+    let frames = [
+        frame("DSC_0001.NEF", 0),
+        frame("DSC_0002.NEF", 100),
+        frame("DSC_0003.NEF", 200),
+        frame("DSC_0004.NEF", 300),
+    ];
+    assert_eq!(
+        grouped(
+            &frames,
+            &[Some(bits(0)), None, Some(bits(200)), Some(bits(200))]
+        ),
+        vec![
+            (names(&["DSC_0001.NEF", "DSC_0002.NEF"]), false),
+            (names(&["DSC_0003.NEF", "DSC_0004.NEF"]), true),
+        ]
+    );
+    // Inside the drift threshold the gap is bridged as before, unverified.
+    const { assert!(20 <= MAX_DISTANCE_TO_FIRST) };
+    assert_eq!(
+        grouped(&frames[..3], &[Some(bits(0)), None, Some(bits(20))]),
+        vec![(
+            names(&["DSC_0001.NEF", "DSC_0002.NEF", "DSC_0003.NEF"]),
+            false
+        )]
+    );
+}
+
+#[test]
 fn rollover_frames_with_one_shared_mtime_stay_one_burst() {
     // Whole-second mtimes: name order alone would put 0001 before 9999 and
     // the wrap would never be a neighbouring pair.
@@ -815,6 +848,110 @@ fn a_cache_key_that_needs_the_original_means_no_pixels() {
     let stub = library.path().join("DSC_0002.jpg");
     fs::write(&stub, b"").unwrap();
     assert!(!cache_key_needs_original(&stub, &per_camera));
+}
+
+/// Every file in `dir` with its bytes, by name.
+fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[test]
+fn per_camera_defaults_never_heal_migrate_or_quarantine_a_sidecar() {
+    use rapidraw_lib::sync::cull_burst::{cache_key_needs_original, thumbnail_cache_hash};
+    use rapidraw_lib::sync::{AppSettings, compute_thumbnail_cache_hash};
+
+    let library = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    // Per-camera develop defaults: the cache key now wants the camera, and
+    // upstream's lookup for it rewrites, renames and deletes sidecars.
+    let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+    json["developDefaults"] = serde_json::json!({
+        "applyToNonRaw": true,
+        "cameras": [{ "make": "NIKON CORPORATION", "model": "NIKON Z 8" }],
+    });
+    let per_camera: AppSettings = serde_json::from_value(json).unwrap();
+    // The write guard must not depend on the settings snapshot: upstream
+    // decides from its own live develop defaults, which can gain a
+    // per-camera rule while a detection holds an older snapshot.
+    let plain = AppSettings::default();
+    let dir = library.path();
+    let sidecar = |image: &str, extension: &str, content: &str| {
+        fs::write(format!("{image}.{extension}"), content).unwrap();
+    };
+    let camera = r#""Make":"NIKON CORPORATION","Model":"NIKON Z 8""#;
+
+    // A sidecar upstream would "heal" by truncating a long EXIF value.
+    let bloated = image_at(dir, "DSC_0001.jpg", 0);
+    let long = "x".repeat(600);
+    sidecar(
+        &bloated,
+        "rrdata",
+        &format!(r#"{{"exif":{{{camera},"MakerNote":"{long}"}}}}"#),
+    );
+    // One it would heal by dropping a legacy rating from the adjustments.
+    let rated = image_at(dir, "DSC_0002.jpg", 100);
+    sidecar(
+        &rated,
+        "rrdata",
+        &format!(r#"{{"adjustments":{{"rating":3}},"exif":{{{camera}}}}}"#),
+    );
+    // One it cannot parse and would rename aside.
+    let corrupt = image_at(dir, "DSC_0003.jpg", 200);
+    sidecar(&corrupt, "rrdata", "{ not json");
+    // A legacy EXIF sidecar it would migrate into its cache and delete.
+    let legacy = image_at(dir, "DSC_0004.jpg", 300);
+    sidecar(&legacy, "rrexif", &format!("{{{camera}}}"));
+    // The same beside a cloud stub, which is otherwise exempt.
+    let stub = dir.join("DSC_0005.jpg").to_string_lossy().into_owned();
+    fs::write(&stub, b"").unwrap();
+    sidecar(&stub, "rrexif", &format!("{{{camera}}}"));
+    // A clean sidecar with EXIF: a plain read, so this frame keeps pixels.
+    let clean = image_at(dir, "DSC_0006.jpg", 500);
+    sidecar(&clean, "rrdata", &format!(r#"{{"exif":{{{camera}}}}}"#));
+
+    let thumb = jpeg(|x, y| if (x / 24 + y / 16) % 2 == 0 { 220 } else { 40 });
+    let key = compute_thumbnail_cache_hash(&clean, b"null", &per_camera).expect("key");
+    fs::write(cache.path().join(format!("{key}_small.jpg")), &thumb).unwrap();
+
+    let before = contents(dir);
+    assert_eq!(before.len(), 12);
+    let pixels = |path: &str| thumbnail_cache_hash(path, cache.path(), &per_camera);
+    let unsafe_frames = [&bloated, &rated, &corrupt, &legacy, &stub];
+    let all: Vec<String> = unsafe_frames
+        .iter()
+        .map(|path| path.to_string())
+        .chain([clean.clone()])
+        .collect();
+    detect_bursts(&all, &pixels).unwrap();
+    let stale_pixels = |path: &str| thumbnail_cache_hash(path, cache.path(), &plain);
+    detect_bursts(&all, &stale_pixels).unwrap();
+    for path in unsafe_frames {
+        assert!(cache_key_needs_original(Path::new(path), &per_camera));
+        assert_eq!(pixels(path), None, "{path}: no pixels rather than a write");
+        assert!(
+            cache_key_needs_original(Path::new(path), &plain),
+            "{path}: refused without per-camera rules in the snapshot too"
+        );
+        assert_eq!(stale_pixels(path), None);
+    }
+    assert!(!cache_key_needs_original(Path::new(&clean), &per_camera));
+    assert_eq!(pixels(&clean), hash_thumbnail(&thumb));
+
+    assert!(
+        contents(dir) == before,
+        "detection changed, renamed or removed a file beside the photos"
+    );
 }
 
 #[test]

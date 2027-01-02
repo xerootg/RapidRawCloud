@@ -13,6 +13,7 @@ import {
   SOLO,
   adoptLateGroups,
   buildItems,
+  cursorOf,
   dissolve,
   entryFrame,
   focusCursor,
@@ -26,6 +27,7 @@ import {
   splitAt,
   takeOut,
   undoLastStep,
+  undoPins,
 } from '../src/components/quickcull/burstQueue.ts';
 import { rescaleView } from '../src/components/quickcull/viewport.ts';
 
@@ -278,6 +280,63 @@ test('undo: decisions, re-decisions, leaving and regrouping all unwind on one st
   // The exact prior rating comes back with each decision, including the re-decided frame's kept rating.
   assert.deepEqual(befores, [0, 3, 0, 0]);
   assert.equal(undoLastStep(s), null);
+});
+
+test('undo: a decision or skip on a compare pin comes back to the pin, not to the card under the cursor', () => {
+  // Focus-compare: "a" and "b" were pinned and pinning moved the cursor on to "c". The photo on screen is "a".
+  const pinnedAhead = { ...session(tl('a', 'b', 'c', 'd')), index: 2 };
+  const stay = { index: 2, frame: 0 };
+
+  let s = apply(pinnedAhead, recordDecision(pinnedAhead, 'a', 'archive', UNRATED, stay));
+  assert.deepEqual([s.index, s.frame], [2, 0], 'the queue stays where it was going');
+  assert.deepEqual(s.undo.at(-1).at, { index: 0, frame: 0 });
+  s = apply(s, undoLastStep(s).patch);
+  assert.deepEqual([s.index, s.frame, s.archived], [0, 0, 0], 'undo shows the photo that was decided');
+
+  s = apply(pinnedAhead, recordLeave(pinnedAhead, stay, 'b'));
+  assert.deepEqual([s.index, s.frame], [2, 0]);
+  s = apply(s, undoLastStep(s).patch);
+  assert.deepEqual([s.index, s.frame], [1, 0], 'undo of a compare skip shows the skipped pin');
+
+  // Outside compare the acted-on photo is the one under the cursor, and nothing changes.
+  const items = [single('d'), burst(['a', 'b', 'c'])];
+  assert.deepEqual(cursorOf(items, 'c', { index: 1, frame: 2 }), { index: 1, frame: 2 });
+  assert.deepEqual(cursorOf(items, 'b', { index: 0, frame: 0 }), { index: 1, frame: 1 });
+  // No photo named, or one that is not queued: the cursor itself.
+  assert.deepEqual(cursorOf(items, null, { index: 1, frame: 2 }), { index: 1, frame: 2 });
+  assert.deepEqual(cursorOf(items, 'gone', { index: 2, frame: 0 }), { index: 2, frame: 0 });
+});
+
+test('undo in compare: the photo undo comes back to is put on screen, not left behind the pins', () => {
+  // Three pins, cursor on "d". Archiving "a" leaves ["b", "c"] pinned, so compare stays up.
+  const pinnedAhead = { ...session(tl('a', 'b', 'c', 'd')), index: 3 };
+  let s = apply(pinnedAhead, recordDecision(pinnedAhead, 'a', 'archive', UNRATED, { index: 3, frame: 0 }, true));
+  let { patch, step } = undoLastStep(s);
+  assert.equal(step.pin, true);
+  assert.deepEqual([patch.index, patch.frame], [0, 0]);
+  // "a" is pinned again and is the pin shown.
+  assert.deepEqual(undoPins(['b', 'c'], step, 'a', 3), { pinned: ['b', 'c', 'a'], compareIndex: 2 });
+  // Two pins: the decision ended compare with "b" left pinned; undo brings compare back on "a".
+  assert.deepEqual(undoPins(['b'], step, 'a', 3), { pinned: ['b', 'a'], compareIndex: 1 });
+  // The pins were filled up again meanwhile: no room, so compare ends and the card under the cursor is shown.
+  assert.deepEqual(undoPins(['b', 'c', 'd'], step, 'a', 3), { pinned: [], compareIndex: 0 });
+  // The pins were cleared meanwhile: nothing to rejoin, the card is already what is shown.
+  assert.equal(undoPins([], step, 'a', 3), null);
+  // A skip on a pin is marked the same way.
+  s = apply(pinnedAhead, recordLeave(pinnedAhead, { index: 3, frame: 0 }, 'b', true));
+  ({ step } = undoLastStep(s));
+  assert.deepEqual(undoPins(['a', 'c'], step, 'b', 3), { pinned: ['a', 'c', 'b'], compareIndex: 2 });
+
+  // A step from before compare (no `pin`): its photo was never pinned, so compare ends rather than hide it.
+  s = apply(pinnedAhead, recordDecision(pinnedAhead, 'd', 'keep', UNRATED, { index: 3, frame: 0 }));
+  ({ step } = undoLastStep(s));
+  assert.equal(step.pin, undefined);
+  assert.deepEqual(undoPins(['a', 'b'], step, 'd', 3), { pinned: [], compareIndex: 0 });
+  // ...unless it is a pin now: compare turns to it.
+  assert.deepEqual(undoPins(['a', 'd', 'b'], step, 'd', 3), { pinned: ['a', 'd', 'b'], compareIndex: 1 });
+  // One pin or none: compare is not up, the card is shown, the pins are left alone.
+  assert.equal(undoPins(['a'], step, 'd', 3), null);
+  assert.equal(undoPins(['d'], step, 'd', 3), null);
 });
 
 test('regroup: group with next keeps the photo on screen; add next lands on the photo that came in', () => {

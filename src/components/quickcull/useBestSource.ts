@@ -124,7 +124,14 @@ export function useBestSource(path: string | null, requested: 'local' | 'full' |
       for (const [level, kind] of levels) {
         const v = await fetchLevel(path, level);
         if (!alive) return;
-        if (v) setBest((cur) => (cur?.path === path && cur.w >= v.w ? cur : { path, kind, ...v }));
+        // Coming back to a path whose full image or render is still cached: that sharper source is what the first
+        // render showed (`peek`), so the smaller one that has just arrived must not replace it.
+        if (v) {
+          setBest((cur) => {
+            const have = cur?.path === path ? cur : peek(path);
+            return have && have.w >= v.w ? have : { path, kind, ...v };
+          });
+        }
       }
       if (alive) {
         setSettledPath(path);

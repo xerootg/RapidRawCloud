@@ -25,7 +25,12 @@ interface Args {
   fit: Size;
   natural: Size;
   swipeEnabled: boolean;
-  onSwipe: (outcome: Exclude<SwipeOutcome, null>) => void;
+  /**
+   * Called the moment the finger lifts on a swipe that counts. It pins down what the swipe acts on right then and
+   * returns the commit, which runs once the picture has flown off: whatever else is tapped or pressed during that
+   * animation must not change which photo the swipe decides.
+   */
+  onSwipe: (outcome: Exclude<SwipeOutcome, null>) => () => void;
   onTap?: () => void;
   /**
    * `performance.now()` time before which no swipe counts. A drag whose finger went down before this moment is
@@ -106,8 +111,9 @@ export function useCullGestures({
         return;
       }
       navigator.vibrate?.(10);
+      const commit = onSwipe(outcome);
       if (outcome === 'keep' && keepStays) {
-        onSwipe(outcome);
+        commit();
         setSwipe({ dx: 0, dy: 0, animating: true });
         return;
       }
@@ -115,7 +121,7 @@ export function useCullGestures({
         outcome === 'skip' ? { dx: 0, dy: -stage.h * 1.2 } : { dx: (outcome === 'keep' ? 1 : -1) * stage.w * 1.3, dy };
       setSwipe({ ...off, animating: true });
       window.setTimeout(() => {
-        onSwipe(outcome);
+        commit();
         setSwipe({ dx: 0, dy: 0, animating: false });
       }, 170);
     },

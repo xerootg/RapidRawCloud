@@ -57,11 +57,38 @@ export default function BurstFixSheet({
   onClose,
 }: Props) {
   const first = frameNumber <= 1;
-  // Opened from the keyboard (G) it must be usable from the keyboard: start focus inside the sheet.
+  // Opened from the keyboard (G) it must be usable from the keyboard: start focus inside the sheet, keep it there,
+  // and hand it back on close. Without the trap Shift+Tab reaches the Keep / Archive buttons underneath, where
+  // Enter or Space would decide a photo while the sheet is up. The listener is on the window in the capture phase
+  // because the overlay's own capture listener stops every key event before it could reach this element.
+  const dialog = useRef<HTMLDivElement>(null);
   const rows = useRef<HTMLDivElement>(null);
-  useEffect(() => rows.current?.querySelector<HTMLButtonElement>('button[data-row]:not(:disabled)')?.focus(), []);
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    rows.current?.querySelector<HTMLButtonElement>('button[data-row]:not(:disabled)')?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      const inside = !!dialog.current?.contains(document.activeElement);
+      if (e.key === 'Enter' || e.key === ' ') {
+        // Focus got out some other way: the key must not press a button under the sheet.
+        if (!inside && document.activeElement instanceof HTMLButtonElement) e.preventDefault();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const stops = [...(dialog.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])];
+      if (stops.length === 0) return;
+      const at = stops.indexOf(document.activeElement as HTMLButtonElement);
+      const to = e.shiftKey ? (at <= 0 ? stops.length - 1 : at - 1) : at < 0 || at === stops.length - 1 ? 0 : at + 1;
+      e.preventDefault();
+      stops[to].focus();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
   return (
-    <div className="absolute inset-0 z-10 flex flex-col justify-end" role="dialog" aria-label="Fix group">
+    <div ref={dialog} className="absolute inset-0 z-10 flex flex-col justify-end" role="dialog" aria-label="Fix group">
       <button type="button" className="flex-1 bg-black/60" onClick={onClose} aria-label="Close" />
       <div
         ref={rows}

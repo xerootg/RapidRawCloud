@@ -194,10 +194,21 @@ export interface Cursor {
  *   `prev` is what this session had already decided for the path (a frame can be re-decided inside a burst);
  * - `leave`: moving on without writing (Skip, Later, Next);
  * - `regroup`: a correction; `before` is the whole prior set of marks.
+ *
+ * `pin` marks a step made on a focus-compare pin. The step took the photo out of the pins, so undo has to put it
+ * back for the photo to be on screen again (`undoPins`).
  */
 export type UndoStep =
-  | { kind: 'decide'; at: Cursor; path: string; verdict: Verdict; before: CullSnapshot; prev: Verdict | null }
-  | { kind: 'leave'; at: Cursor }
+  | {
+      kind: 'decide';
+      at: Cursor;
+      path: string;
+      verdict: Verdict;
+      before: CullSnapshot;
+      prev: Verdict | null;
+      pin?: boolean;
+    }
+  | { kind: 'leave'; at: Cursor; pin?: boolean }
   | { kind: 'regroup'; at: Cursor; before: Overrides };
 
 export interface Session {
@@ -220,24 +231,48 @@ const bump = (s: Pick<Session, 'kept' | 'archived'>, verdict: Verdict | null, by
   archived: s.archived + (verdict === 'archive' ? by : 0),
 });
 
+/**
+ * Where `path` is in the queue: the card under `fallback` when it holds the path, otherwise the card that does,
+ * otherwise `fallback` itself. An undo step is anchored here rather than at the queue cursor because the two can
+ * differ: in focus-compare the photo on screen is a pin while the cursor has already moved on to a later card, and
+ * undoing a decision on the pin has to come back to the pin.
+ */
+export const cursorOf = (items: CullItem[], path: string | null | undefined, fallback: Cursor): Cursor => {
+  if (!path) return fallback;
+  const here = itemPaths(items[fallback.index]).indexOf(path);
+  if (here >= 0) return { index: fallback.index, frame: here };
+  for (let index = 0; index < items.length; index++) {
+    const frame = itemPaths(items[index]).indexOf(path);
+    if (frame >= 0) return { index, frame };
+  }
+  return fallback;
+};
+
+/** A keep/archive of `path`. Undo returns to that photo's own card and frame; `to` is where the queue goes now. */
 export const recordDecision = (
   s: Session,
   path: string,
   verdict: Verdict,
   before: CullSnapshot,
   to: Cursor,
+  pin = false,
 ): Partial<Session> => {
   const prev = Object.hasOwn(s.verdicts, path) ? s.verdicts[path] : null;
+  const at = cursorOf(s.items, path, { index: s.index, frame: s.frame });
   return {
-    undo: [...s.undo, { kind: 'decide', at: { index: s.index, frame: s.frame }, path, verdict, before, prev }],
+    undo: [...s.undo, { kind: 'decide', at, path, verdict, before, prev, ...(pin ? { pin } : {}) }],
     verdicts: { ...s.verdicts, [path]: verdict },
     ...bump(bump(s, prev, -1), verdict, 1),
     ...to,
   };
 };
 
-export const recordLeave = (s: Session, to: Cursor): Partial<Session> => ({
-  undo: [...s.undo, { kind: 'leave', at: { index: s.index, frame: s.frame } }],
+/** Moving on without writing. `path` is the photo that was on screen when it is not the one under the cursor. */
+export const recordLeave = (s: Session, to: Cursor, path?: string | null, pin = false): Partial<Session> => ({
+  undo: [
+    ...s.undo,
+    { kind: 'leave', at: cursorOf(s.items, path, { index: s.index, frame: s.frame }), ...(pin ? { pin } : {}) },
+  ],
   ...to,
 });
 
@@ -326,4 +361,29 @@ export const undoLastStep = (s: Session): { patch: Partial<Session>; step: UndoS
     patch.items = buildItems(s.timeline, s.autoGroups, step.before);
   }
   return { patch, step };
+};
+
+/**
+ * The focus-compare pins after an undo that put the cursor on `path`. While two or more photos are pinned the
+ * screen shows a pin, not the card under the cursor, so an undo that only moved the cursor would change nothing
+ * the user can see. The photo undo came back to is therefore made the one on screen:
+ * - it is still a pin: compare turns to it;
+ * - the undone step was made on a pin (`step.pin`) and took it out: it is pinned again, while there are other pins
+ *   for it to rejoin and room among them (`maxPins`);
+ * - otherwise compare ends, so the card under the cursor is what is shown.
+ * Null when the pins stay as they are.
+ */
+export const undoPins = (
+  pinned: string[],
+  step: UndoStep,
+  path: string | null | undefined,
+  maxPins: number,
+): { pinned: string[]; compareIndex: number } | null => {
+  const at = path ? pinned.indexOf(path) : -1;
+  if (at >= 0) return pinned.length >= 2 ? { pinned, compareIndex: at } : null;
+  const wasPin = step.kind !== 'regroup' && step.pin === true;
+  if (path && wasPin && pinned.length >= 1 && pinned.length < maxPins) {
+    return { pinned: [...pinned, path], compareIndex: pinned.length };
+  }
+  return pinned.length >= 2 ? { pinned: [], compareIndex: 0 } : null;
 };
