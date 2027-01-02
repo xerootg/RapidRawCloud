@@ -89,6 +89,7 @@ pub fn shown_info(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn video_seek(
     path: String,
     time: f64,
@@ -96,9 +97,10 @@ pub async fn video_seek(
     lut: Option<String>,
     deflicker: Option<bool>,
     shutter: Option<StillShutter>,
+    session_id: Option<u64>,
     app_handle: AppHandle,
 ) -> Result<FrameSize, String> {
-    let load_epoch = current_load_epoch(&app_handle);
+    let load_epoch = crate::sync::hooks::begin_video_frame(&app_handle, session_id)?;
     let seek_path = path.clone();
     let app = app_handle.clone();
     let image = blocking(move || {

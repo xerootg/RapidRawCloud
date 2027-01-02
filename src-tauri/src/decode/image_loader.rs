@@ -12,7 +12,7 @@ use crate::library::sidecars::parse_virtual_path;
 use crate::metadata::sidecar::ImageMetadata;
 use crate::metadata::{exif_processing, sidecar};
 use crate::render::adjustment_utils::effective_baseline_exposure;
-use crate::render::cache_utils::{DecodeFingerprint, FlightRole, clear_source_caches};
+use crate::render::cache_utils::{DecodeFingerprint, FlightRole};
 use crate::render::color_space::{
     OutputColorSpace, fit_gamut, srgb_decode, srgb_encode, srgb_to_working, srgb_transfer,
     working_profile,
@@ -1259,21 +1259,7 @@ pub async fn load_image(
     let _preload_guard = state.image_preloader.begin_load(&source_path_str);
 
     let my_generation = crate::sync::hooks::begin_editor_load(&state, session_id)?;
-    state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
     let cancel_token = Some((state.load_image_generation.clone(), my_generation));
-
-    {
-        *state
-            .original_image
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        clear_source_caches(&state);
-        state
-            .patch_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
 
     crate::integrations::immich::ensure_local(&app_handle, &source_path).await?;
 
@@ -1293,7 +1279,14 @@ pub async fn load_image(
     // tight memory, also for tracked resident RAW originals — decode the proxy
     // instead of the full RAW while reporting the ORIGINAL (journal) dims.
     // Always `None` when `sync` is off.
-    let proxy_candidate = crate::sync::hooks::editor_proxy_handle(&source_path).await;
+    let proxy_candidate = crate::sync::hooks::editor_proxy_handle(
+        &source_path,
+        crate::sync::hooks::EditorLoadToken::new(
+            state.load_image_generation.clone(),
+            my_generation,
+        ),
+    )
+    .await;
     if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
         return Err("Load cancelled".to_string());
     }

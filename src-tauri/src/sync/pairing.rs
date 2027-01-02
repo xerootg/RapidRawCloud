@@ -135,6 +135,18 @@ pub fn build_authorize_url(
     Ok(url.to_string())
 }
 
+/// Splits launch arguments forwarded by the single-instance plugin into
+/// pairing callback URLs and everything else, preserving order. On Linux and
+/// Windows the OS delivers the redirect by launching the app again with the
+/// URL as an argument; `hooks::take_pair_callbacks` uses this to route the URL
+/// to the pairing screen instead of the file-open parser. Matches on the same
+/// prefix as the deep-link forwarding in `lib.rs` `setup()`.
+pub fn split_pair_callbacks(args: &[String]) -> (Vec<String>, Vec<String>) {
+    args.iter()
+        .cloned()
+        .partition(|arg| arg.starts_with(REDIRECT_URI))
+}
+
 /// Parse `rapidraw://auth-callback?...` into `(code, state)`. Surfaces the
 /// provider's `error`/`error_description` (e.g. the user hit "Deny").
 pub fn parse_callback(callback_url: &str) -> Result<(String, String), String> {
@@ -525,6 +537,22 @@ mod tests {
         assert!(err.contains("access_denied"), "{err}");
         assert!(parse_callback("rapidraw://auth-callback").is_err());
         assert!(parse_callback("not a url").is_err());
+    }
+
+    #[test]
+    fn callback_urls_are_taken_out_of_the_launch_arguments() {
+        let args: Vec<String> = [
+            "/photos/a.nef",
+            "rapidraw://auth-callback?code=abc&state=xyz",
+            "rapidraw://other",
+            "/photos/b.nef",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (callbacks, rest) = split_pair_callbacks(&args);
+        assert_eq!(callbacks, ["rapidraw://auth-callback?code=abc&state=xyz"]);
+        assert_eq!(rest, ["/photos/a.nef", "rapidraw://other", "/photos/b.nef"]);
     }
 
     #[test]

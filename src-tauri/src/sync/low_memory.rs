@@ -140,12 +140,17 @@ impl EditorSessionGate {
     }
 }
 
-/// Serializes `load_image` entry, `original_image` publication, and Low-RAM
-/// `leave_editor` teardown so:
+/// Serializes `load_image` entry (admission **and** its reset of the shared
+/// image and caches), video frame admission, `original_image` publication
+/// (image loads and video frames alike), and Low-RAM `leave_editor` teardown
+/// so:
 /// 1. an unawaited `leave_editor` from session `N` cannot clear a newly opened
-///    session `N + 1`; and
-/// 2. leaving session `N` cancels any in-flight `load_image` for `<= N` and
-///    prevents it from restoring buffers after teardown.
+///    session `N + 1`;
+/// 2. leaving session `N` cancels any in-flight `load_image`, `video_seek` or
+///    `video_install_frame` for `<= N` and prevents it from restoring buffers
+///    after teardown; and
+/// 3. an older `load_image` invocation cannot reset what a newer one already
+///    published.
 static EDITOR_SESSION_GATE: Mutex<EditorSessionGate> = Mutex::new(EditorSessionGate {
     active: 0,
     closed_through: 0,
@@ -475,25 +480,140 @@ fn apply_webkit_cache_model(app: &tauri::AppHandle, low_memory: bool) {
     }
 }
 
-/// Admits a new `load_image` invocation under `EDITOR_SESSION_GATE` and returns
-/// its generation token, or rejects immediately if `session_id` was already
-/// superseded or closed by [`release_editor_memory`].
-pub fn begin_editor_load(state: &AppState, session_id: Option<u64>) -> Result<usize, String> {
-    let mut gate = EDITOR_SESSION_GATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+/// Enters `session_id` on `gate` and, only if it is admitted, runs `reset`
+/// **while still holding the gate**, returning the generation `reset` hands
+/// back. Admission and reset have to be one step: when the gate was released
+/// in between, load A could be admitted, pause, let a newer load B be
+/// admitted, reset and publish on another executor thread, and then resume
+/// and erase B's image and render caches before noticing (at its next
+/// generation check) that it had been superseded. Under the gate the resets
+/// happen in admission order, and a publication
+/// ([`publish_loaded_image`], [`install_video_frame`]) can only follow the
+/// newest one.
+fn admit_load(
+    gate: &Mutex<EditorSessionGate>,
+    session_id: Option<u64>,
+    reset: impl FnOnce() -> usize,
+) -> Result<usize, String> {
+    let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
     if !gate.try_enter(session_id) {
         return Err("Load cancelled".to_string());
     }
-    // `load_image` drops the previous `original_image` right after this, so
-    // no cache entry is shared with the editor until this load caches one.
-    OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
-    Ok(state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1)
+    Ok(reset())
+}
+
+/// Admits a new `load_image` invocation under `EDITOR_SESSION_GATE`, resets
+/// the editor for it (generation and epoch bump, previous image, render and
+/// patch caches: `sync::hooks::reset_editor_for_load`) under that same lock,
+/// and returns its generation token. Rejects immediately, before touching
+/// anything, if `session_id` was already superseded or closed by
+/// [`release_editor_memory`].
+pub fn begin_editor_load(state: &AppState, session_id: Option<u64>) -> Result<usize, String> {
+    admit_load(&EDITOR_SESSION_GATE, session_id, || {
+        // The reset drops the previous `original_image`, so no cache entry is
+        // shared with the editor until this load caches one.
+        OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
+        crate::sync::hooks::reset_editor_for_load(state)
+    })
+}
+
+/// Enters `session_id` on `gate` for a video frame command, or returns an
+/// error when the session was already closed or superseded. The caller then
+/// reads `epoch`, still under the gate, as the token the frame's install must
+/// match ([`begin_video_frame`]).
+///
+/// That token is what carries the session to the install. Every event that can
+/// invalidate a session after this point also bumps `epoch`, under the gate:
+/// a Low-RAM leave that tears down ([`clear_editor_buffers_locked`]), a newer
+/// `load_image` ([`begin_editor_load`]), and a newer session's first video
+/// command (the bump below, taken when this call moves `active` forward).
+/// "The epoch is unchanged" therefore implies "the session may still
+/// publish", and [`install_video_frame`] checks the epoch under the same
+/// gate. Commands of the session that is already active do not bump: as
+/// upstream, successive seeks of one clip do not cancel each other.
+fn admit_video_frame(
+    gate: &mut EditorSessionGate,
+    epoch: &AtomicUsize,
+    session_id: Option<u64>,
+) -> Result<(), String> {
+    let previous = gate.active;
+    if !gate.try_enter(session_id) {
+        return Err("Frame install cancelled".to_string());
+    }
+    if gate.active != previous {
+        epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// Whether a video frame admitted at `token` may still be installed. Only
+/// meaningful while holding the gate `token` was issued under.
+fn video_frame_current(epoch: &AtomicUsize, token: usize) -> bool {
+    epoch.load(Ordering::SeqCst) == token
+}
+
+/// Admits a `video_seek` / `video_install_frame` command for its owning
+/// editor session under `EDITOR_SESSION_GATE` (see [`admit_video_frame`]) and
+/// returns the `image_load_epoch` token for [`install_video_frame`], read
+/// with upstream's `current_load_epoch` before the gate is released. Without
+/// a session (`None`) nothing is rejected here and only the epoch protects
+/// the install, which still covers a frame that was in flight when the
+/// project was closed, but not a command that starts after the leave.
+pub fn begin_video_frame(app: &tauri::AppHandle, session_id: Option<u64>) -> Result<usize, String> {
+    let mut gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    admit_video_frame(
+        &mut gate,
+        &app.state::<AppState>().image_load_epoch,
+        session_id,
+    )?;
+    Ok(crate::video::commands::current_load_epoch(app))
+}
+
+/// Publishes a decoded video frame as the editor image under
+/// `EDITOR_SESSION_GATE`. Upstream's `video::install_frame` compares the
+/// epoch and then clears the render caches and writes `original_image`
+/// without any lock shared with the teardown, and the teardown used to leave
+/// `image_load_epoch` alone. A `video_seek` / `video_install_frame` that was
+/// still decoding when a Low-RAM leave closed the project therefore put a
+/// full float frame back into `original_image` after the teardown, and its
+/// own generation bump hid that from [`sweep_after_preview_job`]. Holding the
+/// gate across check and write, with the teardown bumping the epoch under the
+/// same gate, closes that window; it also stops a frame admitted before a
+/// newer `load_image` from clearing that load's caches. Returns whether the
+/// frame was installed.
+pub fn install_video_frame(state: &AppState, frame: LoadedImage, load_epoch: usize) -> bool {
+    let _gate = EDITOR_SESSION_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !video_frame_current(&state.image_load_epoch, load_epoch) {
+        return false;
+    }
+    let frame_ptr = Arc::as_ptr(&frame.image) as usize;
+    let installed = crate::video::install_frame(state, frame, load_epoch);
+    if installed {
+        // The frame replaces whatever the editor held; it is not in
+        // `decoded_image_cache`, so no entry is shared with the editor.
+        OPEN_IMAGE_PTR.store(frame_ptr, Ordering::SeqCst);
+    }
+    installed
 }
 
 /// Publishes `loaded` into `state.original_image` under `EDITOR_SESSION_GATE`,
 /// verifying that neither `load_image_generation` nor `session_id` has been
 /// invalidated by a newer load or [`release_editor_memory`].
+///
+/// A cancelled publish leaves `decoded_image_cache` alone. Whatever is in it
+/// by now is not this load's to remove: a teardown has already cleared it
+/// (and [`insert_decoded_unless_cancelled`] refuses every insert from a load
+/// it cancelled), and a newer load bumped the generation at admission, so the
+/// only entries added since are that newer load's own. Clearing here threw
+/// away the newer session's only cached decode and cost it a second full RAW
+/// decode on its next lookup. An entry this load cached while it was still
+/// live stays within the one-entry / 192 MiB cap: the newer load's `promote`
+/// and insert run the strict trim, with [`OPEN_IMAGE_PTR`] no longer pointing
+/// at it.
 pub fn publish_loaded_image(
     state: &AppState,
     session_id: Option<u64>,
@@ -506,13 +626,6 @@ pub fn publish_loaded_image(
     if !gate.can_publish(session_id)
         || state.load_image_generation.load(Ordering::SeqCst) != my_generation
     {
-        if is_active() {
-            state
-                .decoded_image_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
         return Err("Load cancelled".to_string());
     }
     OPEN_IMAGE_PTR.store(Arc::as_ptr(&loaded.image) as usize, Ordering::SeqCst);
@@ -604,6 +717,11 @@ fn clear_editor_buffers_locked(state: &AppState) -> Option<Weak<DynamicImage>> {
     // repopulate caches after teardown, and remember the generation so a
     // preview render that outlives the teardown can be swept afterwards.
     let teardown_generation = state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // Same for an in-flight `video_seek` / `video_install_frame`: its install
+    // compares this epoch under the gate the caller holds
+    // ([`install_video_frame`]), so a frame that finishes decoding after this
+    // point is dropped instead of becoming `original_image` again.
+    state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
     TEARDOWN_GENERATION.store(teardown_generation, Ordering::SeqCst);
     OPEN_IMAGE_PTR.store(0, Ordering::SeqCst);
     let closed = state
@@ -903,6 +1021,82 @@ mod tests {
     }
 
     #[test]
+    fn load_reset_runs_under_the_gate_and_only_for_admitted_sessions() {
+        let gate = Mutex::new(EditorSessionGate::default());
+
+        // The reset runs while the gate is held: a newer admission (and any
+        // publication) has to wait for it, so it can never land between an
+        // older load's admission and that load's reset.
+        let generation = admit_load(&gate, Some(2), || {
+            assert!(
+                gate.try_lock().is_err(),
+                "the reset must run inside the gated admission"
+            );
+            41
+        });
+        assert_eq!(generation, Ok(41));
+
+        // A superseded invocation is rejected before it resets anything.
+        let mut reset_ran = false;
+        let stale = admit_load(&gate, Some(1), || {
+            reset_ran = true;
+            42
+        });
+        assert_eq!(stale, Err("Load cancelled".to_string()));
+        assert!(!reset_ran, "a rejected load must not reset the editor");
+    }
+
+    #[test]
+    fn video_frame_token_dies_with_its_session() {
+        // Stands in for `AppState::image_load_epoch`; `teardown` is what
+        // `clear_editor_buffers_locked` does to it.
+        let epoch = AtomicUsize::new(0);
+        let teardown = |gate: &mut EditorSessionGate, sid: u64| {
+            if leave_requires_teardown(gate, true, Some(sid)) {
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let mut gate = EditorSessionGate::default();
+        // What `begin_video_frame` does: admit, then read the token.
+        let admit = |gate: &mut EditorSessionGate, sid: Option<u64>| {
+            admit_video_frame(gate, &epoch, sid).map(|()| epoch.load(Ordering::SeqCst))
+        };
+
+        // Two seeks of one session are both installable: commands of the
+        // active session do not cancel each other.
+        let first = admit(&mut gate, Some(1)).unwrap();
+        let second = admit(&mut gate, Some(1)).unwrap();
+        assert!(video_frame_current(&epoch, first));
+        assert!(video_frame_current(&epoch, second));
+
+        // Closing the project while a frame is still decoding: the install
+        // is refused, and a command that only starts after the leave is
+        // rejected before it decodes.
+        teardown(&mut gate, 1);
+        assert!(!video_frame_current(&epoch, first));
+        assert!(!video_frame_current(&epoch, second));
+        assert!(admit(&mut gate, Some(1)).is_err());
+
+        // A newer session's first video command invalidates an older
+        // session's in-flight frame even though no leave has arrived yet...
+        let old = admit(&mut gate, Some(2)).unwrap();
+        let new = admit(&mut gate, Some(3)).unwrap();
+        assert!(!video_frame_current(&epoch, old));
+        assert!(video_frame_current(&epoch, new));
+        // ...and the older session's delayed leave does not take the newer
+        // session's frame with it.
+        teardown(&mut gate, 2);
+        assert!(video_frame_current(&epoch, new));
+        assert!(admit(&mut gate, Some(2)).is_err());
+
+        // Without a session only the epoch guards the install: an in-flight
+        // frame still dies with the teardown.
+        let anonymous = admit(&mut gate, None).unwrap();
+        teardown(&mut gate, 3);
+        assert!(!video_frame_current(&epoch, anonymous));
+    }
+
+    #[test]
     fn leave_is_not_recorded_when_low_ram_mode_is_off() {
         let mut gate = EditorSessionGate::default();
         assert!(gate.try_enter(Some(1)));
@@ -1069,6 +1263,32 @@ mod tests {
             image(),
             HashMap::new(),
         ));
+        assert!(!cached(&cache));
+
+        // A newer load (generation 8) caches its frame; the superseded load's
+        // decode finishing afterwards is skipped and leaves that entry in
+        // place. This is why a cancelled `publish_loaded_image` has nothing
+        // of its own to clear and must not clear the shared cache.
+        let newer = Some((Arc::clone(&generation), 8));
+        assert!(insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &newer,
+            "newer.raw".to_string(),
+            fingerprint.clone(),
+            image(),
+            HashMap::new(),
+        ));
+        assert!(!insert_decoded_unless_cancelled(
+            &cache,
+            true,
+            &token,
+            "photo.raw".to_string(),
+            fingerprint.clone(),
+            image(),
+            HashMap::new(),
+        ));
+        assert!(cache.lock().unwrap().contains("newer.raw", &fingerprint));
         assert!(!cached(&cache));
 
         // Normal mode keeps upstream's unconditional insert.

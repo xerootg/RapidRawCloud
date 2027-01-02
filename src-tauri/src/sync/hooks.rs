@@ -276,25 +276,81 @@ pub fn proxy_handle(path: &Path) -> Option<ProxyHandle> {
 ///   or remote `.pxy.dng` when Low-RAM mode is active or when the full RAW's
 ///   GPU develop peak would exceed available system memory.
 ///
-/// Always `None` with `sync` off (upstream parity).
-pub async fn editor_proxy_handle(path: &Path) -> Option<ProxyHandle> {
+/// The lookup is tied to the `load_image` call that `load` identifies
+/// (PR 68 review). Switching photos bumps `load_image_generation`, but the
+/// loader only looks at it again once this lookup has returned. Without the
+/// token every cache miss ran its S3 GET to the end, so stepping quickly
+/// through uncached photos left one obsolete request per photo buffering and
+/// validating up to 64 MiB (`MAX_STUB_PREVIEW_BYTES`) at once — on the
+/// Low-RAM devices the smart preview exists to protect. With it:
+/// - a superseded lookup stops the request in flight
+///   (`rrcloud_core::transfer::fetch_stub_preview_cancellable`) and installs
+///   nothing;
+/// - at most `EDITOR_PREVIEW_FETCH_PERMITS` editor preview GETs run at a
+///   time, and a lookup that is superseded while it waits for a permit gives
+///   up without sending a request.
+///
+/// The token is required, and it must carry the generation the load was
+/// ADMITTED with (`begin_editor_load`), not the counter's value when the hook
+/// is reached: the loader awaits other work between admission and this call,
+/// and a load superseded in that gap would otherwise adopt its successor's
+/// generation, pass for current, take one of the fetch permits and make the
+/// photo actually on screen wait behind it.
+///
+/// A superseded lookup returns `None`; the loader's own generation check
+/// right after the hook turns that into "Load cancelled". Always `None` with
+/// `sync` off (upstream parity).
+pub async fn editor_proxy_handle(path: &Path, load: EditorLoadToken) -> Option<ProxyHandle> {
     #[cfg(feature = "sync")]
     {
         let owned = path.to_path_buf();
-        tokio::task::spawn_blocking(move || imp::editor_proxy_handle(&owned))
+        tokio::task::spawn_blocking(move || imp::editor_proxy_handle(&owned, Some(&load)))
             .await
             .ok()
             .flatten()
     }
     #[cfg(not(feature = "sync"))]
     {
-        let _ = path;
+        let _ = (path, load);
         None
     }
 }
 
-/// Admits a new `load_image` call and returns its generation token, rejecting
-/// stale or already-closed editor session IDs before touching shared caches.
+/// One `load_image` call's claim on the editor: the shared
+/// `AppState::load_image_generation` counter plus the generation the call was
+/// admitted with (`begin_editor_load`). The load is superseded as soon as the
+/// counter moves on — a newer `load_image`, a video open, or a Low-RAM leave.
+/// Always compiled so the loader can build one with `sync` off.
+#[derive(Clone, Debug)]
+pub struct EditorLoadToken {
+    generation: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    admitted: usize,
+}
+
+impl EditorLoadToken {
+    /// A token for the load admitted as `admitted` on `generation`.
+    pub fn new(
+        generation: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        admitted: usize,
+    ) -> Self {
+        Self {
+            generation,
+            admitted,
+        }
+    }
+
+    /// `true` once the editor has moved on from this load.
+    pub fn is_superseded(&self) -> bool {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst) != self.admitted
+    }
+}
+
+/// Admits a new `load_image` call, resets the editor for it, and returns its
+/// generation token. Stale or already-closed editor session IDs are rejected
+/// before anything shared is touched. With `sync` on, admission and reset are
+/// one step under the editor session lock (`low_memory::begin_editor_load`),
+/// so an older invocation that was admitted first can never reset the image a
+/// newer one has already published.
 pub fn begin_editor_load(
     state: &crate::app::state::AppState,
     session_id: Option<u64>,
@@ -305,9 +361,71 @@ pub fn begin_editor_load(
     }
     #[cfg(not(feature = "sync"))]
     {
-        use std::sync::atomic::Ordering;
         let _ = session_id;
-        Ok(state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1)
+        Ok(reset_editor_for_load(state))
+    }
+}
+
+/// Upstream's opening of `load_image`, moved here verbatim so the `sync` build
+/// can run it under the editor session lock: bump `load_image_generation`
+/// (cancels every older load) and `image_load_epoch` (cancels every in-flight
+/// video frame install), then drop the previous image, the per-source render
+/// caches and the patch cache. Returns the new generation. If upstream adds a
+/// reset step to `load_image`, it belongs in here.
+pub(crate) fn reset_editor_for_load(state: &crate::app::state::AppState) -> usize {
+    use std::sync::atomic::Ordering;
+    let generation = state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
+    *state
+        .original_image
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    crate::render::cache_utils::clear_source_caches(state);
+    state
+        .patch_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    generation
+}
+
+/// Admits a `video_seek` / `video_install_frame` call for the editor session
+/// that owns it and returns the `image_load_epoch` token its frame install
+/// must still match. With `sync` on the session is checked under the editor
+/// session lock (`low_memory::begin_video_frame`), so a call for a session a
+/// Low-RAM leave already closed fails here, before it decodes anything. With
+/// `sync` off this is upstream's `current_load_epoch`.
+pub fn begin_video_frame(app: &tauri::AppHandle, session_id: Option<u64>) -> Result<usize, String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::begin_video_frame(app, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = session_id;
+        Ok(crate::video::commands::current_load_epoch(app))
+    }
+}
+
+/// Installs a decoded video frame as the editor image from the preview
+/// worker. With `sync` on, upstream's epoch check and the publication run
+/// under the editor session lock (`low_memory::install_video_frame`), the same
+/// lock a Low-RAM teardown invalidates the epoch under, so a frame that
+/// finishes decoding after the project was closed is dropped instead of being
+/// left resident in the Library. With `sync` off this is upstream's
+/// `video::install_frame`.
+pub fn install_video_frame(
+    state: &crate::app::state::AppState,
+    frame: crate::app::state::LoadedImage,
+    load_epoch: usize,
+) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::install_video_frame(state, frame, load_epoch)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        crate::video::install_frame(state, frame, load_epoch)
     }
 }
 
@@ -666,6 +784,41 @@ pub fn ensure_local(path: &Path, reason: &str) -> std::io::Result<PathBuf> {
     {
         let _ = reason;
         Ok(path.to_path_buf())
+    }
+}
+
+/// "Pair with cloud" return on desktop (docs/CLOUD_SETUP.md §6). On Linux and
+/// Windows the OS hands the `rapidraw://auth-callback?...` redirect to the
+/// app by launching it again with the URL as an argument. The
+/// single-instance plugin forwards that argument list to the running
+/// instance, whose launch-request parser would take the URL for a file to
+/// open ("1 file could not be opened") while the pairing screen waits
+/// forever, because `on_open_url` only sees the arguments of the process it
+/// was registered in.
+///
+/// Called from the single-instance callback in `lib.rs` with the forwarded
+/// arguments: every callback URL is emitted to the webview as
+/// `rrcloud-pair-callback` (the same event the deep-link plugin's
+/// `on_open_url` forwarding uses, so the Sync settings screen finishes the
+/// pairing either way) and removed from the list that goes on to the
+/// launch-request parser. Forward-only, like the `setup()` hook: the URL is
+/// untrusted input and `sync_pair_complete` validates its `state`.
+///
+/// Without the `sync` feature the arguments pass through unchanged.
+pub fn take_pair_callbacks(app: &tauri::AppHandle, args: &[String]) -> Vec<String> {
+    #[cfg(feature = "sync")]
+    {
+        use tauri::Emitter;
+        let (callbacks, rest) = crate::sync::pairing::split_pair_callbacks(args);
+        for url in callbacks {
+            let _ = app.emit("rrcloud-pair-callback", url);
+        }
+        rest
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = app;
+        args.to_vec()
     }
 }
 
@@ -1160,11 +1313,14 @@ mod imp {
         !develop_fits(pixels, sys.available_memory())
     }
 
-    pub fn editor_proxy_handle(path: &Path) -> Option<super::ProxyHandle> {
+    pub fn editor_proxy_handle(
+        path: &Path,
+        load: Option<&super::EditorLoadToken>,
+    ) -> Option<super::ProxyHandle> {
         let mgr = global_manager()?;
         let prefer_for_resident =
             crate::sync::low_memory::is_active() || resident_raw_exceeds_available_ram(path);
-        mgr.editor_proxy_handle(path, prefer_for_resident)
+        mgr.editor_proxy_handle(path, prefer_for_resident, load)
     }
 
     pub fn stub_as_shot(path: &Path) -> Option<crate::decode::as_shot::AsShot> {

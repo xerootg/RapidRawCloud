@@ -67,6 +67,19 @@ const resettingPatchCache = async <T>(command: string, args?: Record<string, unk
  *   to do at that point (a closed video project): it revokes the preview blob
  *   URLs captured with `livePreviewUrls` before the editor state was cleared
  *   and sends `leaveEditor` with the closed ID.
+ * - `leaveEditorAfter` wraps a close that clears editor state (deleting the
+ *   open video project) so the URLs are captured before it and the leave is
+ *   sent after it.
+ * - `leaveEditorToLibrary` is for code outside `useAppNavigation` that ends in
+ *   the Library while a photo may still occupy the editor (a project open
+ *   that failed): if one does, it runs the registered `backToLibrary`, the
+ *   one teardown that owns the editor refs, instead of a second, partial
+ *   copy of it.
+ *
+ * Video frames use the same tokens: `video_seek` and `video_install_frame`
+ * are sent `editorSessionFor(path)` of the clip, sequence or adjustment layer
+ * they install, read at the point the frame is committed, so a frame decoded
+ * for an occupant that has since left is refused by the backend.
  */
 interface EditorSession {
   id: number;
@@ -105,6 +118,25 @@ export const livePreviewUrls = (): Array<string | null | undefined> => {
 export const leaveEditorSession = (path: string, previewUrls: Array<string | null | undefined>) => {
   previewUrls.forEach(releasePreviewUrl);
   invoke(Invokes.SyncFlushPath, { path, leaveEditor: true, editorSessionId: closeEditorSession() }).catch(() => {});
+};
+
+export const leaveEditorAfter = (path: string | null | undefined, close: () => void) => {
+  const previewUrls = livePreviewUrls();
+  close();
+  if (path) leaveEditorSession(path, previewUrls);
+};
+
+let editorLeave: (() => void) | null = null;
+
+export const registerEditorLeave = (leave: () => void) => {
+  editorLeave = leave;
+  return () => {
+    if (editorLeave === leave) editorLeave = null;
+  };
+};
+
+export const leaveEditorToLibrary = () => {
+  if (useEditorStore.getState().selectedImage) editorLeave?.();
 };
 
 export const loadImage = <T>(path: string, sessionId: number) =>

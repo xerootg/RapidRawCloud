@@ -27,7 +27,10 @@ import {
 import { Adjustments, INITIAL_ADJUSTMENTS } from '../utils/adjustments';
 import {
   forgetSentPatches,
+  editorSessionFor,
+  leaveEditorAfter,
   leaveEditorSession,
+  leaveEditorToLibrary,
   livePreviewUrls,
   loadImage,
   openEditorSession,
@@ -632,6 +635,7 @@ const publishInstalledFrame = () => {
 };
 
 const installRender = async (project: VideoProject, path: string, time: number, target: string, below?: string) => {
+  const sessionId = editorSessionFor(path);
   const titleKeys = await ensureTitleRasters(project, project.settings.height);
   installed = await withRevision(project, async (revision) => {
     const key = `${path}#${revision}@${time}`;
@@ -641,6 +645,7 @@ const installRender = async (project: VideoProject, path: string, time: number, 
       path,
       target,
       frame: await invoke<InstalledFrame>(Invokes.VideoInstallFrame, {
+        sessionId,
         request: {
           revision,
           time,
@@ -682,7 +687,7 @@ const installFrame = async (
   } else {
     const frame = info.isStill
       ? await loadImage<InstalledFrame>(path, openEditorSession(path))
-      : await invoke<InstalledFrame>(Invokes.VideoSeek, request);
+      : await invoke<InstalledFrame>(Invokes.VideoSeek, { ...request, sessionId: editorSessionFor(path) });
     installed = { key, path, target, frame };
   }
 };
@@ -1393,7 +1398,7 @@ export const followProjectDelete = async (paths: Array<string>, remove: () => Pr
   if (isOpenWithin(paths)) {
     await saveProject.flush();
     saveProject.cancel();
-    closeVideoSession();
+    leaveEditorAfter(projectPathOf(getVideo()), closeVideoSession);
   }
   await remove();
   markOffline(paths);
@@ -1472,6 +1477,7 @@ const leaveEmptyProjectView = () => {
   if (getVideo().session) return;
   useUIStore.getState().enterWorkspace('photo');
   useUIStore.getState().setUI({ activeView: 'library' });
+  leaveEditorToLibrary();
 };
 
 export const openProjectFile = async (path: string) => {

@@ -456,6 +456,14 @@ pub enum TransferError {
         /// The content identity requested.
         content_id: ContentId,
     },
+
+    /// The caller's [`CancelFlag`] was raised while a cancellable fetch
+    /// ([`fetch_stub_preview_cancellable`]) was waiting on the bucket or
+    /// reading the body. Nothing was installed and no negative-cache marker
+    /// was written: the object was never judged, so the next request for it
+    /// asks the bucket again.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// What the §2.4 setup probe learned about the backend.
@@ -2260,14 +2268,28 @@ pub fn stub_thumb_path(thumbs_dir: &Path, content_id: &ContentId, size: ThumbSiz
     thumbs_dir.join(format!("{}_{suffix}.jpg", content_id.as_str()))
 }
 
-/// The content identity a stub's bucket thumbs are keyed by (§1.2): the
-/// journaled `content_id`, else the same value derived from the record's
-/// `blake3` (both are the hex blake3 of the original's bytes).
+/// The content identity a stub's bucket thumbs and smart preview are keyed
+/// by (§1.2): the journaled `content_id`, else the same value derived from
+/// the record's `blake3` (both are the hex blake3 of the original's bytes).
+///
+/// The two travel as separate journal fields, so a record can carry an
+/// explicit `content_id` next to a `blake3` it does not equal. The bytes in
+/// the bucket and on disk are the ones `blake3` names (hydration verifies
+/// against it), so `thumbs/<content_id>_*.jpg` and
+/// `previews/<content_id>.pxy.dng` for such a record belong to another
+/// photo. A conflicting pair therefore names no identity at all (`None`):
+/// the pumps skip the record instead of downloading another photo's tiles
+/// and preview against the shared budget, and the host app, which resolves
+/// identities through this same function, never opens them (PR 68 review).
+/// A record with only one of the two keeps working: the explicit id alone,
+/// or the id derived from the hash.
 pub fn stub_content_id(record: &ItemRecord) -> Option<ContentId> {
-    record
-        .content_id
-        .clone()
-        .or_else(|| record.blake3.as_ref().map(ContentId::from_blake3))
+    match (&record.content_id, &record.blake3) {
+        (Some(cid), Some(b3)) => (*cid == ContentId::from_blake3(b3)).then(|| cid.clone()),
+        (Some(cid), None) => Some(cid.clone()),
+        (None, Some(b3)) => Some(ContentId::from_blake3(b3)),
+        (None, None) => None,
+    }
 }
 
 /// `true` when the `_small` grid thumbnail for `content_id` is present in
@@ -2335,6 +2357,23 @@ fn write_size_hint(hint: &Path, len: u64) {
     }
 }
 
+/// Stamps a negative-cache marker (`.nothumb` / `.noproxy`) with "asked just
+/// now". Best effort: a marker that cannot be written only costs one more
+/// request on the next pass.
+fn touch_marker(marker: &Path) {
+    let _ = std::fs::write(marker, b"");
+    let _ = crate::mtime::set_mtime(marker, std::time::SystemTime::now());
+}
+
+/// `true` for the one S3 failure that is a property of the STORED OBJECT and
+/// not of this attempt: the body (or its declared length) is over the lane's
+/// cap ([`S3Error::BodyCapExceeded`]). Asking again returns the same object,
+/// so the thumb and preview fetches remember it behind the same timed marker
+/// as "not published" instead of re-downloading it on every pass.
+fn is_body_cap_exceeded(e: &S3Error) -> bool {
+    matches!(e, S3Error::BodyCapExceeded { .. })
+}
+
 fn marker_is_fresh(marker: &Path, retry_after: std::time::Duration) -> bool {
     std::fs::metadata(marker)
         .and_then(|m| m.modified())
@@ -2353,7 +2392,8 @@ pub enum ThumbFetch {
     /// The bucket has no thumb for this content yet (the preview worker
     /// has not run over it). A marker throttles the next attempt.
     NotPublished,
-    /// A recent `NotPublished` answer is still fresh; the bucket was not
+    /// A recent `NotPublished` answer, or a recent rejection of an object
+    /// over [`MAX_STUB_THUMB_BYTES`], is still fresh; the bucket was not
     /// asked.
     Throttled,
 }
@@ -2447,14 +2487,34 @@ async fn fetch_stub_thumbs_selected(
                 // pass may still fit) and records the size, so the pump skips
                 // this thumb without a request until there is room for it.
                 let budgeted = size == ThumbSize::Medium && medium_budget_remaining.is_some();
-                if budgeted {
-                    let declared = output.content_length;
-                    if medium_budget_remaining.is_some_and(|rem| declared > rem) {
-                        write_size_hint(&medium_size_hint_path(thumbs_dir, content_id), declared);
-                        continue;
+                let declared = output.content_length;
+                // An object over the lane's cap is rejected on its declared
+                // size, before any of it is buffered, and remembered behind
+                // the `.nothumb` marker: the bucket would hand back the same
+                // oversized object on every pass, each time taking one of the
+                // pump's request slots from a thumb that can be installed.
+                if declared > MAX_STUB_THUMB_BYTES as u64 {
+                    touch_marker(&marker);
+                    return Err(S3Error::BodyCapExceeded {
+                        cap: MAX_STUB_THUMB_BYTES,
                     }
+                    .into());
                 }
-                let bytes = output.body.collect_capped(MAX_STUB_THUMB_BYTES).await?;
+                if budgeted && medium_budget_remaining.is_some_and(|rem| declared > rem) {
+                    write_size_hint(&medium_size_hint_path(thumbs_dir, content_id), declared);
+                    continue;
+                }
+                let bytes = match output.body.collect_capped(MAX_STUB_THUMB_BYTES).await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        // A body longer than its declared length: the same
+                        // persistent rejection as above.
+                        if is_body_cap_exceeded(&e) {
+                            touch_marker(&marker);
+                        }
+                        return Err(e.into());
+                    }
+                };
                 if budgeted {
                     if let Some(rem) = medium_budget_remaining.as_mut() {
                         // The body is the authority on what lands on disk.
@@ -2474,8 +2534,7 @@ async fn fetch_stub_thumbs_selected(
             }
             Err(e) if e.is_no_such_key() => {
                 // Remember the miss; keep whatever did land.
-                let _ = std::fs::write(&marker, b"");
-                let _ = crate::mtime::set_mtime(&marker, std::time::SystemTime::now());
+                touch_marker(&marker);
                 return Ok(ThumbFetch::NotPublished);
             }
             Err(e) => return Err(e.into()),
@@ -2582,13 +2641,57 @@ pub async fn pump_stub_thumbs(
     cancel: &CancelFlag,
     max_fetches: usize,
 ) -> Result<StubThumbSummary, TransferError> {
-    pump_stub_thumbs_budgeted(db, s3, bucket, thumbs_dir, None, cancel, max_fetches).await
+    pump_stub_thumbs_budgeted(db, s3, bucket, thumbs_dir, None, None, cancel, max_fetches).await
+}
+
+/// The §4.3 recency rule shared by the medium-thumb and smart-preview
+/// background pumps: a `pinned` stub is always eligible; an unpinned one only
+/// when its capture time (`mtime_unix`) is within the `prefetch_months` most
+/// recent months before `now_unix`. `prefetch_months == 0` therefore means
+/// "pinned only" — everything else is fetched on first open.
+fn within_prefetch_window(
+    pinned: bool,
+    mtime_unix: i64,
+    prefetch_months: u32,
+    now_unix: i64,
+) -> bool {
+    if pinned {
+        return true;
+    }
+    let cutoff_unix =
+        now_unix.saturating_sub((prefetch_months as i64).saturating_mul(PREFETCH_MONTH_SECS));
+    prefetch_months > 0 && mtime_unix >= cutoff_unix
+}
+
+/// One stub the thumb pump may fetch for.
+struct ThumbCandidate {
+    pinned: bool,
+    mtime_unix: i64,
+    relkey: RelKey,
+    content_id: ContentId,
+    /// `true` when this pass may fetch the stub's `_medium.jpg`: it is in
+    /// neither store directory, and the stub is pinned or inside the §4.3
+    /// recency window. Decided once, at the candidate scan, and carried
+    /// through pass 1 — a stub whose `_small.jpg` is fetched there must not
+    /// be queued for a medium tile the importer already stored under
+    /// `previews/`, nor for one outside the window.
+    wants_medium: bool,
+}
+
+/// Pinned first, then newest first, with a deterministic relkey tiebreak.
+fn sort_thumb_candidates(list: &mut [ThumbCandidate]) {
+    list.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.mtime_unix.cmp(&a.mtime_unix))
+            .then_with(|| a.relkey.cmp(&b.relkey))
+    });
 }
 
 /// Budget-aware [`pump_stub_thumbs`]:
 /// 1. Prioritizes missing `_small.jpg` grid thumbnails first (never gated by
-///    `preview_budget_gb`, so the library grid stays browsable even at a full
-///    or zero preview budget).
+///    `preview_budget_gb` or by the recency window, so the library grid stays
+///    browsable even at a full or zero preview budget).
 /// 2. Uses any remaining `max_fetches` slots for missing `_medium.jpg`
 ///    thumbnails, ordered pinned-first then newest-first, admitting unpinned
 ///    `_medium.jpg` fetches only while `(previews_dir, budget_bytes)` has
@@ -2596,13 +2699,27 @@ pub async fn pump_stub_thumbs(
 ///    loop. Admission is by the response's declared size before the body is
 ///    read; a thumb that does not fit leaves the headroom for smaller ones
 ///    and is remembered (`<content_id>.medsize`), so it costs no request
-///    slot in later passes until it fits.
+///    slot in later passes until it fits. A pinned medium thumb is admitted
+///    regardless of headroom, but the bytes it writes are still taken off
+///    the headroom the unpinned ones after it are admitted against.
+///
+/// `medium_recency` is the §4.3 download policy for medium thumbs,
+/// `Some((prefetch_months, now_unix))`: an UNPINNED stub's `_medium.jpg` is
+/// fetched in the background only when the stub is within the
+/// `prefetch_months` most recent months (`0` = pinned only), exactly the
+/// window [`pump_stub_previews_budgeted`] applies to smart previews. Medium
+/// thumbs share `preview_budget_gb` with the previews and this pump runs
+/// first, so without the window the whole library's medium tiles would take
+/// the space meant for recent previews. Older medium thumbs are fetched on
+/// demand ([`fetch_stub_thumbs`]). `None` applies no window.
+#[allow(clippy::too_many_arguments)]
 pub async fn pump_stub_thumbs_budgeted(
     db: &SyncDb,
     s3: &impl S3Api,
     bucket: &str,
     thumbs_dir: &Path,
     preview_budget: Option<(&Path, u64)>,
+    medium_recency: Option<(u32, i64)>,
     cancel: &CancelFlag,
     max_fetches: usize,
 ) -> Result<StubThumbSummary, TransferError> {
@@ -2623,8 +2740,8 @@ pub async fn pump_stub_thumbs_budgeted(
         None => None,
     };
 
-    let mut missing_small: Vec<(bool, i64, RelKey, ContentId)> = Vec::new();
-    let mut missing_medium_only: Vec<(bool, i64, RelKey, ContentId)> = Vec::new();
+    let mut missing_small: Vec<ThumbCandidate> = Vec::new();
+    let mut missing_medium_only: Vec<ThumbCandidate> = Vec::new();
 
     for (rk, record) in db.items_in_state(ItemState::Stub)? {
         if record.deleted || record.kind != Kind::Original {
@@ -2645,29 +2762,31 @@ pub async fn pump_stub_thumbs_budgeted(
             || preview_budget.is_some_and(|(previews_dir, _)| {
                 stub_thumb_path(previews_dir, &cid, ThumbSize::Medium).is_file()
             });
+        let in_window = medium_recency.is_none_or(|(months, now_unix)| {
+            within_prefetch_window(record.pinned, mtime_unix, months, now_unix)
+        });
+        let candidate = ThumbCandidate {
+            pinned: record.pinned,
+            mtime_unix,
+            relkey: rk,
+            content_id: cid,
+            wants_medium: !has_medium && in_window,
+        };
         if !has_small {
-            missing_small.push((record.pinned, mtime_unix, rk, cid));
-        } else if !has_medium {
-            missing_medium_only.push((record.pinned, mtime_unix, rk, cid));
+            missing_small.push(candidate);
+        } else if candidate.wants_medium {
+            missing_medium_only.push(candidate);
         }
     }
 
-    let sort_priority = |list: &mut Vec<(bool, i64, RelKey, ContentId)>| {
-        list.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-    };
-    sort_priority(&mut missing_small);
-    sort_priority(&mut missing_medium_only);
+    sort_thumb_candidates(&mut missing_small);
 
     let mut fetches = 0usize;
     let mut fetched_set: std::collections::HashSet<RelKey> = std::collections::HashSet::new();
 
     // Pass 1: fetch `_small.jpg` for every stub lacking its grid tile first,
     // so missing `_medium.jpg` thumbs never starve grid tiles.
-    for (pinned, mtime_unix, rk, cid) in missing_small {
+    for candidate in missing_small {
         if cancel.is_cancelled() {
             summary.cancelled = true;
             return Ok(summary);
@@ -2676,18 +2795,24 @@ pub async fn pump_stub_thumbs_budgeted(
             break;
         }
         fetches += 1;
-        match fetch_stub_small_thumb(s3, bucket, thumbs_dir, &cid).await {
+        match fetch_stub_small_thumb(s3, bucket, thumbs_dir, &candidate.content_id).await {
             Ok(ThumbFetch::Fetched) => {
-                if fetched_set.insert(rk.clone()) {
-                    summary.fetched.push(rk.clone());
+                if fetched_set.insert(candidate.relkey.clone()) {
+                    summary.fetched.push(candidate.relkey.clone());
                 }
-                missing_medium_only.push((pinned, mtime_unix, rk, cid));
+                // Only a stub whose medium tile is really missing (and in
+                // the window) goes on to pass 2: queueing every stub here
+                // would download a second copy of a medium tile that lives
+                // in `previews/` and count it against the shared budget.
+                if candidate.wants_medium {
+                    missing_medium_only.push(candidate);
+                }
             }
             Ok(ThumbFetch::NotPublished) => summary.not_published += 1,
             Ok(ThumbFetch::Present | ThumbFetch::Throttled) => {}
             Err(e) => {
-                log::warn!("stub thumbs (small): {rk}: {e}");
-                summary.failed.push((rk, e));
+                log::warn!("stub thumbs (small): {}: {e}", candidate.relkey);
+                summary.failed.push((candidate.relkey, e));
             }
         }
     }
@@ -2698,8 +2823,14 @@ pub async fn pump_stub_thumbs_budgeted(
 
     // Pass 2: fill `_medium.jpg` with remaining slots, keeping the pinned
     // exception and stopping unpinned medium fetches once budget is full.
-    sort_priority(&mut missing_medium_only);
-    for (pinned, _, rk, cid) in missing_medium_only {
+    sort_thumb_candidates(&mut missing_medium_only);
+    for candidate in missing_medium_only {
+        let ThumbCandidate {
+            pinned,
+            relkey: rk,
+            content_id: cid,
+            ..
+        } = candidate;
         if cancel.is_cancelled() {
             summary.cancelled = true;
             break;
@@ -2721,9 +2852,10 @@ pub async fn pump_stub_thumbs_budgeted(
             }
         }
         fetches += 1;
+        let medium_path = stub_thumb_path(thumbs_dir, &cid, ThumbSize::Medium);
         let res = if pinned {
             let mut unlimited = None;
-            fetch_stub_thumbs_selected(
+            let res = fetch_stub_thumbs_selected(
                 s3,
                 bucket,
                 thumbs_dir,
@@ -2732,7 +2864,23 @@ pub async fn pump_stub_thumbs_budgeted(
                 STUB_THUMB_RETRY_AFTER,
                 &mut unlimited,
             )
-            .await
+            .await;
+            // The pinned exception is about ADMISSION only. The bytes are on
+            // disk in the shared store all the same, so they come off the
+            // headroom: otherwise an unpinned thumb later in this pass is
+            // admitted into space the pinned ones already took, and the
+            // Android background cycle has no eviction pass to bring the
+            // store back under `preview_budget_gb`. (The unpinned branch
+            // debits inside the fetch, where it also decides admission.)
+            if matches!(res, Ok(ThumbFetch::Fetched)) {
+                if let Some(rem) = remaining_budget.as_mut() {
+                    let len = std::fs::metadata(&medium_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    *rem = rem.saturating_sub(len);
+                }
+            }
+            res
         } else {
             fetch_stub_thumbs_selected(
                 s3,
@@ -2806,13 +2954,25 @@ pub enum PreviewFetch {
     /// The bucket has no `.pxy.dng` for this content yet. A `.noproxy` marker
     /// throttles repeat requests.
     NotPublished,
-    /// A recent `NotPublished` marker is still fresh; the bucket was not asked.
+    /// A recent `.noproxy` marker is still fresh; the bucket was not asked.
+    /// The marker records either a `NotPublished` answer or a REJECTED
+    /// object (one that failed §4.2 validation or is over
+    /// [`MAX_STUB_PREVIEW_BYTES`]): the bucket would return the same bytes
+    /// again, so neither an editor open nor the prefetch pump downloads them
+    /// a second time until the delay expires.
     Throttled,
 }
 
 /// Fetches `.rrcloud/v1/previews/<content_id>.pxy.dng` into `previews_dir`
 /// (§4.3 on-open fetch and recency prefetch), validating the §4.2
 /// `RapidRawCloud/pxy1` DNG `Software` tag before atomic installation.
+///
+/// An object that fails validation, or whose body is over
+/// [`MAX_STUB_PREVIEW_BYTES`], is reported as the error it is
+/// ([`TransferError::PreviewInvalid`] / [`S3Error::BodyCapExceeded`]) AND
+/// remembered behind the `.noproxy` marker, so calls inside
+/// [`STUB_THUMB_RETRY_AFTER`] return [`PreviewFetch::Throttled`] without a
+/// request.
 pub async fn fetch_stub_preview(
     s3: &impl S3Api,
     bucket: &str,
@@ -2830,38 +2990,225 @@ pub async fn fetch_stub_preview_with(
     content_id: &ContentId,
     retry_after: std::time::Duration,
 ) -> Result<PreviewFetch, TransferError> {
+    fetch_stub_preview_cancellable_with(
+        s3,
+        bucket,
+        previews_dir,
+        content_id,
+        retry_after,
+        &CancelFlag::new(),
+    )
+    .await
+}
+
+/// [`fetch_stub_preview`] for a caller whose interest in the preview can end
+/// before the fetch does — the editor's on-open fetch (§4.3), where the user
+/// selecting another photo supersedes this one.
+///
+/// Raising `cancel` ends the call with [`TransferError::Cancelled`] at the
+/// next of: before the request is sent, while waiting for the response
+/// headers, between (and while waiting for) body chunks, before validation,
+/// and before installation. The waits are raced against the flag (polled
+/// every [`CANCEL_POLL_INTERVAL`]), so a stalled connection does not hold a
+/// superseded fetch — and its buffer of up to [`MAX_STUB_PREVIEW_BYTES`] —
+/// until the request times out. A cancelled fetch installs nothing and
+/// writes no marker. Bounding how many of these run at once is the caller's
+/// job (the crate's async paths never spawn).
+pub async fn fetch_stub_preview_cancellable(
+    s3: &impl S3Api,
+    bucket: &str,
+    previews_dir: &Path,
+    content_id: &ContentId,
+    cancel: &CancelFlag,
+) -> Result<PreviewFetch, TransferError> {
+    fetch_stub_preview_cancellable_with(
+        s3,
+        bucket,
+        previews_dir,
+        content_id,
+        STUB_THUMB_RETRY_AFTER,
+        cancel,
+    )
+    .await
+}
+
+/// [`fetch_stub_preview_cancellable`] with an explicit negative-cache
+/// lifetime.
+pub async fn fetch_stub_preview_cancellable_with(
+    s3: &impl S3Api,
+    bucket: &str,
+    previews_dir: &Path,
+    content_id: &ContentId,
+    retry_after: std::time::Duration,
+    cancel: &CancelFlag,
+) -> Result<PreviewFetch, TransferError> {
+    match fetch_stub_preview_admitted(
+        s3,
+        bucket,
+        previews_dir,
+        content_id,
+        retry_after,
+        cancel,
+        None,
+    )
+    .await?
+    {
+        PreviewAttempt::Done(outcome) => Ok(outcome),
+        // Unreachable without a budget; read as "nothing installed".
+        PreviewAttempt::OverBudget => Ok(PreviewFetch::Throttled),
+    }
+}
+
+/// How often a cancellable fetch looks at its [`CancelFlag`] while it waits
+/// on the network. The flag is a plain atomic with no waker (see
+/// [`CancelFlag`]), so a wait is raced against this poll.
+pub const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Resolves once `cancel` is raised (never, for a flag nobody raises).
+async fn until_cancelled(cancel: &CancelFlag) {
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+}
+
+/// [`ByteStream::collect_capped`] that gives up when `cancel` is raised:
+/// `Ok(None)` on cancellation, dropping what was buffered so far (and, with
+/// the stream, the connection's unread remainder).
+async fn collect_capped_cancellable(
+    mut body: crate::s3::ByteStream,
+    max_bytes: usize,
+    cancel: &CancelFlag,
+) -> Result<Option<bytes::Bytes>, S3Error> {
+    use futures::TryStreamExt;
+
+    let mut buf = bytes::BytesMut::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            () = until_cancelled(cancel) => return Ok(None),
+            chunk = body.try_next() => chunk?,
+        };
+        let Some(chunk) = chunk else {
+            return Ok(Some(buf.freeze()));
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(S3Error::BodyCapExceeded { cap: max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+}
+
+/// What [`fetch_stub_preview_admitted`] did.
+enum PreviewAttempt {
+    /// The fetch ran to one of the public outcomes.
+    Done(PreviewFetch),
+    /// The preview is larger than the caller's remaining `preview_budget_gb`
+    /// headroom: not installed, its size remembered (`.pxysize`).
+    OverBudget,
+}
+
+/// The one implementation of the smart-preview fetch, behind both the direct
+/// fetch ([`fetch_stub_preview`] and friends, `remaining = None`) and the
+/// budgeted prefetch pump (`remaining = Some(headroom)`), so the two cannot
+/// drift apart on validation, the negative cache, or cancellation.
+///
+/// With `remaining`, the preview is admitted on the response's declared size
+/// BEFORE the body is read (and again on the body, the authority on what
+/// lands on disk): a preview that does not fit is neither downloaded nor
+/// installed, the headroom is left untouched, and the size is written to
+/// `<content_id>.pxysize`. An installed preview's bytes are taken off
+/// `remaining`.
+async fn fetch_stub_preview_admitted(
+    s3: &impl S3Api,
+    bucket: &str,
+    previews_dir: &Path,
+    content_id: &ContentId,
+    retry_after: std::time::Duration,
+    cancel: &CancelFlag,
+    remaining: Option<&mut u64>,
+) -> Result<PreviewAttempt, TransferError> {
     let dest = stub_preview_path(previews_dir, content_id);
     if stub_preview_present(previews_dir, content_id) {
         let _ = crate::mtime::set_mtime(&dest, std::time::SystemTime::now());
-        return Ok(PreviewFetch::Present);
+        return Ok(PreviewAttempt::Done(PreviewFetch::Present));
     }
     let marker = stub_preview_missing_marker(previews_dir, content_id);
     if marker_is_fresh(&marker, retry_after) {
-        return Ok(PreviewFetch::Throttled);
+        return Ok(PreviewAttempt::Done(PreviewFetch::Throttled));
+    }
+    if cancel.is_cancelled() {
+        return Err(TransferError::Cancelled);
     }
     std::fs::create_dir_all(previews_dir).map_err(|e| io_err(previews_dir, e))?;
 
     let key = preview_key(content_id);
-    match s3.get_object(bucket, &key, None).await {
-        Ok(output) => {
-            let bytes = output.body.collect_capped(MAX_STUB_PREVIEW_BYTES).await?;
-            if crate::proxy::validate_proxy_dng(&bytes).is_err() {
-                return Err(TransferError::PreviewInvalid {
-                    content_id: content_id.clone(),
-                });
-            }
-            write_atomic(&dest, &bytes)?;
-            let _ = std::fs::remove_file(&marker);
-            let _ = std::fs::remove_file(preview_size_hint_path(previews_dir, content_id));
-            Ok(PreviewFetch::Fetched)
-        }
+    let got = tokio::select! {
+        biased;
+        () = until_cancelled(cancel) => return Err(TransferError::Cancelled),
+        got = s3.get_object(bucket, &key, None) => got,
+    };
+    let output = match got {
+        Ok(output) => output,
         Err(e) if e.is_no_such_key() => {
-            let _ = std::fs::write(&marker, b"");
-            let _ = crate::mtime::set_mtime(&marker, std::time::SystemTime::now());
-            Ok(PreviewFetch::NotPublished)
+            touch_marker(&marker);
+            return Ok(PreviewAttempt::Done(PreviewFetch::NotPublished));
         }
-        Err(e) => Err(e.into()),
+        Err(e) => return Err(e.into()),
+    };
+
+    // Rejections that are a property of the stored object — over the lane's
+    // cap, or not a valid proxy DNG — are remembered behind the `.noproxy`
+    // marker. Without it the newest few bad objects are re-downloaded (up to
+    // 64 MiB each) by every editor open and take every prefetch slot of
+    // every cycle, so the older valid previews behind them are never reached.
+    let declared = output.content_length;
+    if declared > MAX_STUB_PREVIEW_BYTES as u64 {
+        touch_marker(&marker);
+        return Err(S3Error::BodyCapExceeded {
+            cap: MAX_STUB_PREVIEW_BYTES,
+        }
+        .into());
     }
+    if remaining.as_deref().is_some_and(|rem| declared > *rem) {
+        write_size_hint(&preview_size_hint_path(previews_dir, content_id), declared);
+        return Ok(PreviewAttempt::OverBudget);
+    }
+    let bytes = match collect_capped_cancellable(output.body, MAX_STUB_PREVIEW_BYTES, cancel).await
+    {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(TransferError::Cancelled),
+        Err(e) => {
+            if is_body_cap_exceeded(&e) {
+                touch_marker(&marker);
+            }
+            return Err(e.into());
+        }
+    };
+    if cancel.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+    if crate::proxy::validate_proxy_dng(&bytes).is_err() {
+        touch_marker(&marker);
+        return Err(TransferError::PreviewInvalid {
+            content_id: content_id.clone(),
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+    // The body is the authority on what lands on disk.
+    let len = bytes.len() as u64;
+    if remaining.as_deref().is_some_and(|rem| len > *rem) {
+        write_size_hint(&preview_size_hint_path(previews_dir, content_id), len);
+        return Ok(PreviewAttempt::OverBudget);
+    }
+    write_atomic(&dest, &bytes)?;
+    if let Some(rem) = remaining {
+        *rem -= len;
+    }
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(preview_size_hint_path(previews_dir, content_id));
+    Ok(PreviewAttempt::Done(PreviewFetch::Fetched))
 }
 
 /// What one [`pump_stub_previews`] pass did.
@@ -2917,6 +3264,13 @@ pub async fn pump_stub_previews(
 /// leaves the headroom for smaller ones and is remembered
 /// (`<content_id>.pxysize`), so it costs no request slot in later passes
 /// until it fits.
+///
+/// A preview the bucket serves but this client rejects (invalid, or over
+/// [`MAX_STUB_PREVIEW_BYTES`]) is reported in `failed` once and then sits out
+/// [`STUB_THUMB_RETRY_AFTER`] behind its `.noproxy` marker like an
+/// unpublished one, so the slots go to the next-newest previews instead of
+/// to the same rejected ones every pass. Raising `cancel` also stops the
+/// fetch in flight, not only the next one.
 #[allow(clippy::too_many_arguments)]
 pub async fn pump_stub_previews_budgeted(
     db: &SyncDb,
@@ -2944,8 +3298,6 @@ pub async fn pump_stub_previews_budgeted(
         }
         None => None,
     };
-    let cutoff_unix =
-        now_unix.saturating_sub((prefetch_months as i64).saturating_mul(PREFETCH_MONTH_SECS));
 
     let mut candidates: Vec<(bool, i64, RelKey, ContentId)> = Vec::new();
     for (rk, record) in db.items_in_state(ItemState::Stub)? {
@@ -2959,8 +3311,7 @@ pub async fn pump_stub_previews_budgeted(
             continue;
         }
         let mtime_unix = record.mtime_unix_ns.div_euclid(1_000_000_000);
-        let eligible = record.pinned || (prefetch_months > 0 && mtime_unix >= cutoff_unix);
-        if !eligible {
+        if !within_prefetch_window(record.pinned, mtime_unix, prefetch_months, now_unix) {
             continue;
         }
         if !record.pinned && remaining_budget == Some(0) {
@@ -3007,96 +3358,52 @@ pub async fn pump_stub_previews_budgeted(
             continue;
         }
         fetches += 1;
-        if pinned || remaining_budget.is_none() {
-            match fetch_stub_preview(s3, bucket, previews_dir, &cid).await {
-                Ok(PreviewFetch::Fetched) => {
+        // A pinned stub is admitted whatever the headroom (`None`); an
+        // unpinned one against the finite headroom, on the response's
+        // declared size BEFORE the body is read, so an item larger than
+        // what is left is neither downloaded nor allowed to push an
+        // already-resident newer item out of the cache.
+        let admit_against = if pinned {
+            None
+        } else {
+            remaining_budget.as_mut()
+        };
+        match fetch_stub_preview_admitted(
+            s3,
+            bucket,
+            previews_dir,
+            &cid,
+            STUB_THUMB_RETRY_AFTER,
+            cancel,
+            admit_against,
+        )
+        .await
+        {
+            Ok(PreviewAttempt::Done(PreviewFetch::Fetched)) => {
+                if pinned {
+                    // Admitted regardless, but its bytes still come off the
+                    // headroom the unpinned ones after it are held to.
                     if let Some(rem) = remaining_budget.as_mut() {
                         let len = std::fs::metadata(stub_preview_path(previews_dir, &cid))
                             .map(|m| m.len())
                             .unwrap_or(0);
                         *rem = rem.saturating_sub(len);
                     }
-                    summary.fetched.push(rk);
                 }
-                Ok(PreviewFetch::NotPublished) => summary.not_published += 1,
-                Ok(PreviewFetch::Present | PreviewFetch::Throttled) => {}
-                Err(e) => {
-                    log::warn!("stub previews: {rk}: {e}");
-                    summary.failed.push((rk, e));
-                }
+                summary.fetched.push(rk);
             }
-        } else {
-            // Unpinned background prefetch with finite remaining budget:
-            // admit on the response's declared size BEFORE reading the body,
-            // so an item larger than the remaining headroom is neither
-            // downloaded nor allowed to push an already-resident newer item
-            // out of the cache. A rejection leaves the headroom untouched
-            // (smaller previews later in the pass still fit) and records the
-            // size, so later passes skip this preview without spending a
-            // request slot until it fits.
-            let marker = stub_preview_missing_marker(previews_dir, &cid);
-            if stub_preview_present(previews_dir, &cid)
-                || marker_is_fresh(&marker, STUB_THUMB_RETRY_AFTER)
-            {
-                continue;
+            Ok(PreviewAttempt::Done(PreviewFetch::NotPublished)) => summary.not_published += 1,
+            Ok(
+                PreviewAttempt::Done(PreviewFetch::Present | PreviewFetch::Throttled)
+                | PreviewAttempt::OverBudget,
+            ) => {}
+            Err(TransferError::Cancelled) => {
+                summary.cancelled = true;
+                break;
             }
-            std::fs::create_dir_all(previews_dir).map_err(|e| io_err(previews_dir, e))?;
-            let key = preview_key(&cid);
-            match s3.get_object(bucket, &key, None).await {
-                Ok(output) => {
-                    let declared = output.content_length;
-                    if remaining_budget.is_some_and(|rem| declared > rem) {
-                        write_size_hint(&preview_size_hint_path(previews_dir, &cid), declared);
-                        continue;
-                    }
-                    let bytes = match output.body.collect_capped(MAX_STUB_PREVIEW_BYTES).await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let err = TransferError::from(e);
-                            log::warn!("stub previews: {rk}: {err}");
-                            summary.failed.push((rk, err));
-                            continue;
-                        }
-                    };
-                    if crate::proxy::validate_proxy_dng(&bytes).is_err() {
-                        let err = TransferError::PreviewInvalid {
-                            content_id: cid.clone(),
-                        };
-                        log::warn!("stub previews: {rk}: {err}");
-                        summary.failed.push((rk, err));
-                        continue;
-                    }
-                    // The body is the authority on what lands on disk.
-                    let len = bytes.len() as u64;
-                    if let Some(rem) = remaining_budget.as_mut() {
-                        if len > *rem {
-                            write_size_hint(&preview_size_hint_path(previews_dir, &cid), len);
-                            continue;
-                        }
-                    }
-                    let dest = stub_preview_path(previews_dir, &cid);
-                    if let Err(e) = write_atomic(&dest, &bytes) {
-                        log::warn!("stub previews: {rk}: {e}");
-                        summary.failed.push((rk, e));
-                        continue;
-                    }
-                    if let Some(rem) = remaining_budget.as_mut() {
-                        *rem -= len;
-                    }
-                    let _ = std::fs::remove_file(preview_size_hint_path(previews_dir, &cid));
-                    let _ = std::fs::remove_file(&marker);
-                    summary.fetched.push(rk);
-                }
-                Err(e) if e.is_no_such_key() => {
-                    let _ = std::fs::write(&marker, b"");
-                    let _ = crate::mtime::set_mtime(&marker, std::time::SystemTime::now());
-                    summary.not_published += 1;
-                }
-                Err(e) => {
-                    let err = TransferError::from(e);
-                    log::warn!("stub previews: {rk}: {err}");
-                    summary.failed.push((rk, err));
-                }
+            Err(e) => {
+                log::warn!("stub previews: {rk}: {e}");
+                summary.failed.push((rk, e));
             }
         }
     }

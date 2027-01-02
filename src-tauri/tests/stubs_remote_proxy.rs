@@ -21,7 +21,14 @@
 //!      RAM while exports continue to read the hydrated original. A resident
 //!      file overwritten out-of-band (before sync notices) is NOT opened
 //!      through the old content's proxy.
-//!   3. **Budget admission:** a grid thumbnail miss fetches only the
+//!      A same-size replacement written later in the recorded second is not
+//!      waved through on a whole-second mtime match either.
+//!   3. **Superseded loads:** a lookup for an editor load that was already
+//!      superseded sends no request and leaves nothing in the preview store.
+//!   4. **Recency window and LRU for medium thumbs:** a cycle with
+//!      `preview_prefetch_months = 0` fetches no unpinned medium thumb, and a
+//!      Quick Cull read of a cached medium thumb refreshes its mtime.
+//!   5. **Budget admission:** a grid thumbnail miss fetches only the
 //!      unbudgeted small tile, and local proxy generation is admitted against
 //!      `preview_budget_gb` (second test).
 
@@ -29,7 +36,8 @@
 
 mod common;
 
-use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use common::garage;
@@ -37,6 +45,7 @@ use rapidraw_lib::rrcloud_core::as_shot::AsShotExposure;
 use rapidraw_lib::rrcloud_core::clock::{DeviceId, VersionVector};
 use rapidraw_lib::rrcloud_core::journal::{JOURNAL_VERSION, JournalEntry, Kind, Op};
 use rapidraw_lib::rrcloud_core::keys::{RelKey, ThumbSize, library_key, preview_key, thumb_key};
+use rapidraw_lib::rrcloud_core::mtime::set_mtime;
 use rapidraw_lib::rrcloud_core::proxy::{synthetic_proxy_dng, synthetic_proxy_dng_with_dims};
 use rapidraw_lib::rrcloud_core::publisher::{
     DeviceProfile, enqueue_entry, publish_pending, put_device_entry,
@@ -44,6 +53,7 @@ use rapidraw_lib::rrcloud_core::publisher::{
 use rapidraw_lib::rrcloud_core::s3::PutObjectOptions;
 use rapidraw_lib::rrcloud_core::semhash::{Blake3Hex, ContentId};
 use rapidraw_lib::rrcloud_core::state::SyncDb;
+use rapidraw_lib::sync::hooks::EditorLoadToken;
 use rapidraw_lib::sync::{self, Credentials, SyncManager, SyncSettings};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -265,6 +275,25 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
     )
     .expect("reconfigure client budget");
 
+    // §4.3 recency window on the thumb pump (PR 68 review): with budget
+    // headroom but `preview_prefetch_months = 0`, a foreground cycle fetches
+    // no unpinned medium thumb. Without the window the pump, which runs ahead
+    // of the smart-preview pump, spent the shared budget on medium tiles from
+    // the whole library.
+    mgr.run_once().await.expect("cycle with a zero window");
+    assert!(
+        !client_state
+            .path()
+            .join("thumbs")
+            .join(format!("{}_medium.jpg", cid.as_str()))
+            .exists(),
+        "preview_prefetch_months = 0 keeps the cycle from fetching unpinned medium thumbs"
+    );
+    assert!(
+        sync::hooks::proxy_handle(&local_nef).is_none(),
+        "and it still prefetches no unpinned smart preview"
+    );
+
     // A grid miss on an unpinned stub fetches only the small tile, even with
     // budget headroom: the medium thumb counts toward `preview_budget_gb`
     // and belongs to the budgeted pump and Quick Cull, so the grid path
@@ -284,10 +313,90 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
         "a grid miss never fetches the budgeted medium thumb for an unpinned stub"
     );
 
+    // Quick Cull reads refresh a cached medium thumb's mtime, in either store
+    // directory (PR 68 review): eviction orders medium thumbs by mtime, so a
+    // tile viewed again and again must not keep its download time.
+    assert_eq!(
+        sync::hooks::stub_medium_thumb_bytes(&local_nef).as_deref(),
+        Some(b"medium-thumb-bytes".as_slice()),
+        "Quick Cull fetches the medium thumb on demand"
+    );
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let recent = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    set_mtime(&durable_medium, long_ago).expect("backdate medium thumb");
+    assert!(sync::hooks::stub_medium_thumb_bytes(&local_nef).is_some());
+    assert!(
+        modified(&durable_medium) > recent,
+        "a cached read from thumbs/ counts as a use"
+    );
+    let previews_medium = client_state
+        .path()
+        .join("previews")
+        .join(format!("{}_medium.jpg", cid.as_str()));
+    std::fs::create_dir_all(previews_medium.parent().expect("previews dir")).expect("previews dir");
+    std::fs::rename(&durable_medium, &previews_medium).expect("move medium thumb to previews/");
+    set_mtime(&previews_medium, long_ago).expect("backdate medium thumb");
+    assert!(sync::hooks::stub_medium_thumb_bytes(&local_nef).is_some());
+    assert!(
+        modified(&previews_medium) > recent,
+        "a cached read from previews/ counts as a use"
+    );
+    assert!(
+        !durable_medium.exists(),
+        "a cached read does not fetch a second copy"
+    );
+
+    // A PINNED stub on a grid miss fetches both tiles, but not a medium one
+    // the importer already left under `previews/` (PR 68 review): the engine
+    // fetch only looks in `thumbs/`, and a pinned duplicate is never evicted.
+    mgr.pin_paths(std::slice::from_ref(&local_nef), true)
+        .expect("pin the stub");
+    std::fs::remove_file(&durable_small).expect("drop the durable small thumb again");
+    let pinned_cache = tempfile::tempdir().expect("pinned thumb cache");
+    mgr.stub_thumbnails(&local_nef, pinned_cache.path())
+        .expect("a pinned grid miss refetches the small tile");
+    assert!(durable_small.is_file(), "small tile fetched for the pin");
+    assert!(
+        !durable_medium.exists(),
+        "a pinned grid miss does not duplicate the medium tile resident under previews/"
+    );
+    mgr.pin_paths(std::slice::from_ref(&local_nef), false)
+        .expect("unpin the stub");
+
+    // 1a. A lookup for a load the editor has already moved on from (PR 68
+    // review) sends no request: nothing is installed and no negative-cache
+    // marker is written, so the live load right after it still fetches.
+    let proxy_file = client_state
+        .path()
+        .join("previews")
+        .join(format!("{}.pxy.dng", cid.as_str()));
+    let generation = Arc::new(AtomicUsize::new(7));
+    let superseded = EditorLoadToken::new(generation.clone(), 6);
+    assert!(superseded.is_superseded());
+    assert!(
+        sync::hooks::editor_proxy_handle(&local_nef, superseded)
+            .await
+            .is_none(),
+        "a superseded load gets no smart preview"
+    );
+    assert!(
+        !proxy_file.exists(),
+        "a superseded load must not download the preview"
+    );
+    assert!(
+        !client_state
+            .path()
+            .join("previews")
+            .join(format!("{}.noproxy", cid.as_str()))
+            .exists(),
+        "a superseded load must not negative-cache the preview"
+    );
+
     // 1. Editor open fetches `.pxy.dng` on demand without hydrating the 0-byte stub!
-    let handle = sync::hooks::editor_proxy_handle(&local_nef)
-        .await
-        .expect("editor_proxy_handle fetches remote smart preview");
+    let handle =
+        sync::hooks::editor_proxy_handle(&local_nef, EditorLoadToken::new(generation.clone(), 7))
+            .await
+            .expect("editor_proxy_handle fetches remote smart preview");
     assert_eq!(handle.orig_width, 8256);
     assert_eq!(handle.orig_height, 5504);
     assert_eq!(handle.proxy_long_edge, 2560);
@@ -309,12 +418,14 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
 
     sync::low_memory::set_active(false);
     assert!(
-        sync::hooks::editor_proxy_handle(&local_nef).await.is_none(),
+        sync::hooks::editor_proxy_handle(&local_nef, live_load())
+            .await
+            .is_none(),
         "with Low-RAM mode off, a small resident original decodes directly"
     );
 
     sync::low_memory::set_active(true);
-    let low_mem_handle = sync::hooks::editor_proxy_handle(&local_nef)
+    let low_mem_handle = sync::hooks::editor_proxy_handle(&local_nef, live_load())
         .await
         .expect("with Low-RAM mode on, even a resident RAW edits through its 2560px smart preview");
     assert_eq!(low_mem_handle.orig_width, 8256);
@@ -329,19 +440,38 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
     replaced[0] ^= 0xff;
     std::fs::write(&local_nef, &replaced).expect("overwrite original in place");
     assert!(
-        sync::hooks::editor_proxy_handle(&local_nef).await.is_none(),
+        sync::hooks::editor_proxy_handle(&local_nef, live_load())
+            .await
+            .is_none(),
         "an overwritten resident original opens from the current local file"
+    );
+    // The same replacement written later in the recorded second: a download
+    // stamps the file at zero nanoseconds, so only an exact mtime match is
+    // the engine's own file. A whole-second comparison let this one skip the
+    // hash and open the old photo's preview (PR 68 review).
+    set_mtime(
+        &local_nef,
+        std::time::UNIX_EPOCH + std::time::Duration::new(1_760_000_010, 100_000_000),
+    )
+    .expect("stamp replacement inside the recorded second");
+    assert!(
+        sync::hooks::editor_proxy_handle(&local_nef, live_load())
+            .await
+            .is_none(),
+        "a same-size replacement 100 ms into the recorded second is hashed, not trusted"
     );
     std::fs::write(&local_nef, &replaced[..replaced.len() - 1]).expect("shorter overwrite");
     assert!(
-        sync::hooks::editor_proxy_handle(&local_nef).await.is_none(),
+        sync::hooks::editor_proxy_handle(&local_nef, live_load())
+            .await
+            .is_none(),
         "a resident original of another length is not the tracked content"
     );
     // The tracked bytes under a new mtime (a copy tool, a restore) are still
     // the tracked content: the hash settles what the mtime cannot.
     std::fs::write(&local_nef, &orig_bytes).expect("restore original bytes");
     assert_eq!(
-        sync::hooks::editor_proxy_handle(&local_nef).await,
+        sync::hooks::editor_proxy_handle(&local_nef, live_load()).await,
         Some(low_mem_handle.clone()),
         "the same bytes under a different mtime still edit through the smart preview"
     );
@@ -350,6 +480,12 @@ async fn editor_proxy_handle_fetches_remote_smart_preview_and_honors_low_memory_
     sync::hooks::invalidate_proxy_handle(&low_mem_handle);
     assert!(!low_mem_handle.dng_path.exists());
     sync::low_memory::set_active(false);
+}
+
+/// A token for an editor load nothing supersedes: the lookups below that are
+/// not about cancellation stand for the load currently on screen.
+fn live_load() -> EditorLoadToken {
+    EditorLoadToken::new(Arc::new(AtomicUsize::new(0)), 0)
 }
 
 fn modified(path: &std::path::Path) -> std::time::SystemTime {

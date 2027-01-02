@@ -175,7 +175,8 @@ pub fn run() {
                     }
                 }
 
-                let forwarded_args = argv.get(1..).unwrap_or(&[]);
+                let forwarded_args =
+                    &crate::sync::hooks::take_pair_callbacks(app, argv.get(1..).unwrap_or(&[]));
                 emit_launch_request(
                     app,
                     resolve_gui_launch_paths(

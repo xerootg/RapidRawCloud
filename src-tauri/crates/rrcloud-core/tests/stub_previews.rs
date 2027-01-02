@@ -5,12 +5,14 @@
 mod common;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use common::garage;
 use common::sync::{dev, open_db, rel, DEV_A, DEV_B};
 use common::transfer as h;
+use futures::StreamExt as _;
 use rrcloud_core::as_shot::AsShotExposure;
 use rrcloud_core::clock::VersionVector;
 use rrcloud_core::engine::EngineConsumer;
@@ -21,14 +23,15 @@ use rrcloud_core::proxy::{
 };
 use rrcloud_core::publisher::{enqueue_entry, publish_pending, put_device_entry, DeviceProfile};
 use rrcloud_core::reader::{self, JournalConsumer};
-use rrcloud_core::s3::PutObjectOptions;
+use rrcloud_core::s3::{ByteStream, PutObjectOptions, S3Api, S3Error};
 use rrcloud_core::semhash::{Blake3Hex, ContentId};
 use rrcloud_core::state::ItemState;
 use rrcloud_core::transfer::{
-    admit_local_proxy, evict_preview_store, fetch_stub_preview, fetch_stub_preview_with,
-    preview_budget_remaining, pump_stub_previews, pump_stub_previews_budgeted,
-    pump_stub_thumbs_budgeted, stub_preview_path, stub_preview_present, stub_small_thumb_present,
-    stub_thumb_path, CancelFlag, LocalProxyAdmission, PreviewFetch, TransferError,
+    admit_local_proxy, evict_preview_store, fetch_stub_preview, fetch_stub_preview_cancellable,
+    fetch_stub_preview_with, preview_budget_remaining, pump_stub_previews,
+    pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, stub_content_id, stub_preview_path,
+    stub_preview_present, stub_small_thumb_present, stub_thumb_path, CancelFlag,
+    LocalProxyAdmission, PreviewFetch, TransferError, MAX_STUB_PREVIEW_BYTES, MAX_STUB_THUMB_BYTES,
 };
 use rrcloud_core::worker::{self, CycleOptions, Worker, WorkerConfig};
 
@@ -842,6 +845,7 @@ async fn budgeted_pumps_prioritize_small_thumbs_and_avoid_unpinned_thrash_at_ful
         &bucket,
         thumbs.path(),
         Some((previews.path(), 100)),
+        None,
         &CancelFlag::new(),
         10,
     )
@@ -1085,6 +1089,7 @@ async fn budgeted_pumps_skip_oversized_items_keep_headroom_and_remember_the_size
         &bucket,
         thumbs.path(),
         Some((previews.path(), thumb_budget)),
+        None,
         &CancelFlag::new(),
         10,
     )
@@ -1192,6 +1197,7 @@ async fn budgeted_pumps_skip_oversized_items_keep_headroom_and_remember_the_size
         &bucket,
         thumbs.path(),
         Some((previews.path(), roomy)),
+        None,
         &CancelFlag::new(),
         10,
     )
@@ -1272,4 +1278,617 @@ fn local_proxy_admission_distinguishes_evicted_entries_from_first_proxies() {
         preview_budget_remaining(previews.path(), thumbs.path(), 4000),
         0
     );
+}
+
+// ---------------------------------------------------------------------------
+// Third review round: medium-thumb admission (duplicate copies, pinned
+// debit, §4.3 recency window), the negative cache for rejected objects, and
+// cancellation of the editor's direct preview fetch.
+// ---------------------------------------------------------------------------
+
+/// Seeds one `Stub` original (with dims) and returns its content id.
+fn seed_stub(
+    db: &rrcloud_core::state::SyncDb,
+    name: &str,
+    mtime_unix: i64,
+    pinned: bool,
+) -> ContentId {
+    let (b3, cid) = cid_of(name.as_bytes());
+    let mut rec = h::item_record(
+        Kind::Original,
+        ItemState::Stub,
+        10_000_000,
+        mtime_unix * 1_000_000_000,
+        db.device_id(),
+    );
+    rec.blake3 = Some(b3);
+    rec.pinned = pinned;
+    rec.w = Some(6000);
+    rec.h = Some(4000);
+    assert!(db.insert_item(&rel(name), &rec).expect("insert stub"));
+    cid
+}
+
+fn gets_for(s3: &h::CountingS3, key: &str) -> usize {
+    s3.get_requests().iter().filter(|(k, _)| k == key).count()
+}
+
+/// Finding 5: a stub whose `_small.jpg` is fetched in pass 1 must not be
+/// queued for a `_medium.jpg` the importer already stored under `previews/`.
+#[tokio::test]
+async fn thumb_pump_does_not_refetch_a_medium_tile_resident_under_previews() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("thumb-medium-dup");
+    let s3 = h::CountingS3::new(g.client());
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+    let now_unix = 1_800_000_000i64;
+
+    let cid = seed_stub(&db, "2026/imported.NEF", now_unix, false);
+    for (size, body) in [
+        (ThumbSize::Small, &b"small-jpeg"[..]),
+        (ThumbSize::Medium, &b"medium-jpeg-from-bucket"[..]),
+    ] {
+        g.client()
+            .put_object(
+                &bucket,
+                &thumb_key(&cid, size),
+                Bytes::copy_from_slice(body),
+                &opts,
+            )
+            .await
+            .unwrap();
+    }
+    // The importer's own medium tile, in `previews/` (no small tile yet).
+    let resident = stub_thumb_path(previews.path(), &cid, ThumbSize::Medium);
+    std::fs::write(&resident, b"medium-local").unwrap();
+
+    let ts = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 1 << 20)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ts.failed.is_empty(), "{:?}", ts.failed);
+    assert!(stub_small_thumb_present(thumbs.path(), &cid));
+    assert_eq!(
+        gets_for(&s3, &thumb_key(&cid, ThumbSize::Medium)),
+        0,
+        "the medium tile is already in previews/: no second copy is requested"
+    );
+    assert!(!stub_thumb_path(thumbs.path(), &cid, ThumbSize::Medium).exists());
+    assert_eq!(std::fs::read(&resident).unwrap(), b"medium-local");
+}
+
+/// Finding 6: a pinned medium thumb is admitted whatever the headroom, but
+/// the bytes it writes come off the headroom unpinned thumbs are held to.
+#[tokio::test]
+async fn thumb_pump_debits_pinned_medium_thumbs_from_the_shared_budget() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("thumb-pinned-debit");
+    let s3 = g.client();
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+    let now_unix = 1_800_000_000i64;
+
+    let cid_pinned = seed_stub(&db, "2026/pinned.NEF", now_unix, true);
+    let cid_unpinned = seed_stub(&db, "2026/unpinned.NEF", now_unix, false);
+    for cid in [&cid_pinned, &cid_unpinned] {
+        s3.put_object(
+            &bucket,
+            &thumb_key(cid, ThumbSize::Small),
+            Bytes::from_static(b"small-jpeg"),
+            &opts,
+        )
+        .await
+        .unwrap();
+        s3.put_object(
+            &bucket,
+            &thumb_key(cid, ThumbSize::Medium),
+            Bytes::from(vec![7u8; 300]),
+            &opts,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Room for ONE 300-byte medium thumb. The pinned one goes first and
+    // takes it; the unpinned one no longer fits.
+    let ts = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 400)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ts.failed.is_empty(), "{:?}", ts.failed);
+    assert!(stub_thumb_path(thumbs.path(), &cid_pinned, ThumbSize::Medium).exists());
+    assert!(
+        !stub_thumb_path(thumbs.path(), &cid_unpinned, ThumbSize::Medium).exists(),
+        "the pinned thumb's bytes must count against the unpinned one's headroom"
+    );
+    assert!(stub_small_thumb_present(thumbs.path(), &cid_unpinned));
+    assert_eq!(
+        preview_budget_remaining(previews.path(), thumbs.path(), 400),
+        100,
+        "the store stays under budget without an eviction pass"
+    );
+}
+
+/// Finding 12: the §4.3 recency window gates UNPINNED medium thumbs in the
+/// background pump; small grid tiles and pinned stubs ignore it.
+#[tokio::test]
+async fn thumb_pump_applies_the_recency_window_to_unpinned_medium_thumbs_only() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("thumb-recency");
+    let s3 = g.client();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+    let now_unix = 1_800_000_000i64;
+    let day = 86_400i64;
+
+    let cid_recent = seed_stub(&db, "2026/recent.NEF", now_unix - 5 * day, false);
+    let cid_old = seed_stub(&db, "2025/old.NEF", now_unix - 400 * day, false);
+    let cid_old_pinned = seed_stub(&db, "2025/old_pinned.NEF", now_unix - 400 * day, true);
+    let all = [&cid_recent, &cid_old, &cid_old_pinned];
+    for cid in all {
+        for size in [ThumbSize::Small, ThumbSize::Medium] {
+            s3.put_object(
+                &bucket,
+                &thumb_key(cid, size),
+                Bytes::from_static(b"jpeg"),
+                &opts,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    // (window, which stubs get a medium tile)
+    type Window = Option<(u32, i64)>;
+    let cases: [(Window, [bool; 3]); 3] = [
+        (Some((3, now_unix)), [true, false, true]),
+        (Some((0, now_unix)), [false, false, true]),
+        (None, [true, true, true]),
+    ];
+    for (window, want_medium) in cases {
+        let previews = tempfile::tempdir().unwrap();
+        let thumbs = tempfile::tempdir().unwrap();
+        // Two passes: the window must hold on the pass that finds the small
+        // tiles already present, too.
+        for _ in 0..2 {
+            let ts = pump_stub_thumbs_budgeted(
+                &db,
+                &s3,
+                &bucket,
+                thumbs.path(),
+                Some((previews.path(), 1 << 20)),
+                window,
+                &CancelFlag::new(),
+                10,
+            )
+            .await
+            .unwrap();
+            assert!(ts.failed.is_empty(), "{:?}", ts.failed);
+        }
+        for (cid, want) in all.into_iter().zip(want_medium) {
+            assert!(
+                stub_small_thumb_present(thumbs.path(), cid),
+                "small grid tiles are never windowed ({window:?})"
+            );
+            assert_eq!(
+                stub_thumb_path(thumbs.path(), cid, ThumbSize::Medium).exists(),
+                want,
+                "medium tile for {cid:?} under window {window:?}"
+            );
+        }
+    }
+}
+
+/// Finding 7: a preview the client rejects (invalid, or over the lane's
+/// cap) is remembered behind the timed marker, so neither an editor open
+/// nor the prefetch pump downloads it again inside the delay — and the
+/// pump's slots reach the older valid previews.
+#[tokio::test]
+async fn rejected_previews_are_throttled_and_do_not_starve_the_prefetch_pump() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("preview-rejected");
+    let s3 = h::CountingS3::new(g.client());
+    let previews = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+    let now_unix = 1_800_000_000i64;
+    let day = 86_400i64;
+
+    // Newest two are rejected objects, the third (older) is valid.
+    let cid_bad = seed_stub(&db, "2026/bad.NEF", now_unix - day, false);
+    let cid_huge = seed_stub(&db, "2026/huge.NEF", now_unix - 2 * day, false);
+    let cid_good = seed_stub(&db, "2026/good.NEF", now_unix - 30 * day, false);
+    g.client()
+        .put_object(
+            &bucket,
+            &preview_key(&cid_bad),
+            Bytes::from_static(b"not a valid proxy dng"),
+            &opts,
+        )
+        .await
+        .unwrap();
+    g.client()
+        .put_object(
+            &bucket,
+            &preview_key(&cid_huge),
+            Bytes::from(vec![0u8; MAX_STUB_PREVIEW_BYTES + 1]),
+            &opts,
+        )
+        .await
+        .unwrap();
+    g.client()
+        .put_object(
+            &bucket,
+            &preview_key(&cid_good),
+            Bytes::from(valid_proxy_bytes()),
+            &opts,
+        )
+        .await
+        .unwrap();
+
+    // Pass 1: both slots go to the two newest, both are rejected.
+    let p1 = pump_stub_previews(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        12,
+        now_unix,
+        &CancelFlag::new(),
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(p1.fetched.is_empty());
+    assert_eq!(p1.failed.len(), 2, "{:?}", p1.failed);
+    assert!(p1
+        .failed
+        .iter()
+        .any(|(_, e)| matches!(e, TransferError::PreviewInvalid { .. })));
+    assert!(p1
+        .failed
+        .iter()
+        .any(|(_, e)| matches!(e, TransferError::S3(S3Error::BodyCapExceeded { .. }))));
+
+    // Pass 2: the rejected ones sit out the delay; the slots reach the
+    // older valid preview without another request for the rejected two.
+    let p2 = pump_stub_previews(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        12,
+        now_unix,
+        &CancelFlag::new(),
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(p2.failed.is_empty(), "{:?}", p2.failed);
+    assert_eq!(p2.fetched, vec![rel("2026/good.NEF")]);
+
+    // The direct (editor-open) fetch honors the same marker...
+    for cid in [&cid_bad, &cid_huge] {
+        assert_eq!(
+            fetch_stub_preview(&s3, &bucket, previews.path(), cid)
+                .await
+                .expect("throttled, not an error"),
+            PreviewFetch::Throttled
+        );
+        assert_eq!(gets_for(&s3, &preview_key(cid)), 1, "asked exactly once");
+        assert!(!stub_preview_present(previews.path(), cid));
+    }
+    // ...and writes it itself: a fresh store, two editor opens, one GET.
+    let editor_store = tempfile::tempdir().unwrap();
+    let err = fetch_stub_preview(&s3, &bucket, editor_store.path(), &cid_bad)
+        .await
+        .expect_err("invalid preview");
+    assert!(matches!(err, TransferError::PreviewInvalid { .. }));
+    assert_eq!(
+        fetch_stub_preview(&s3, &bucket, editor_store.path(), &cid_bad)
+            .await
+            .unwrap(),
+        PreviewFetch::Throttled
+    );
+    assert_eq!(gets_for(&s3, &preview_key(&cid_bad)), 2);
+    // Once the delay has passed the bucket is asked again.
+    let err = fetch_stub_preview_with(&s3, &bucket, editor_store.path(), &cid_bad, Duration::ZERO)
+        .await
+        .expect_err("still invalid");
+    assert!(matches!(err, TransferError::PreviewInvalid { .. }));
+}
+
+/// Finding 7, thumbnail sibling: a thumb over `MAX_STUB_THUMB_BYTES` is
+/// rejected on its declared size and throttled like an unpublished one.
+#[tokio::test]
+async fn oversized_thumbs_are_throttled_instead_of_refetched_every_pass() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("thumb-oversized");
+    let s3 = h::CountingS3::new(g.client());
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let cid = seed_stub(&db, "2026/hostile.NEF", 1_800_000_000, false);
+    g.client()
+        .put_object(
+            &bucket,
+            &thumb_key(&cid, ThumbSize::Small),
+            Bytes::from(vec![0u8; MAX_STUB_THUMB_BYTES + 1]),
+            &PutObjectOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    for pass in 0..2 {
+        let ts = pump_stub_thumbs_budgeted(
+            &db,
+            &s3,
+            &bucket,
+            thumbs.path(),
+            None,
+            None,
+            &CancelFlag::new(),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ts.failed.len(), usize::from(pass == 0), "pass {pass}");
+    }
+    assert_eq!(gets_for(&s3, &thumb_key(&cid, ThumbSize::Small)), 1);
+    assert!(!stub_small_thumb_present(thumbs.path(), &cid));
+}
+
+/// Delegates to the real client, but a `get_object` either never answers
+/// (`stall_headers`) or answers with a body that yields its first chunk and
+/// then never another — the two waits a superseded editor fetch can be
+/// parked in.
+struct StallingS3 {
+    inner: rrcloud_core::s3::S3Client,
+    stall_headers: bool,
+    gets: AtomicU64,
+}
+
+impl S3Api for StallingS3 {
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Bytes,
+        opts: &PutObjectOptions,
+    ) -> Result<rrcloud_core::s3::PutObjectOutput, S3Error> {
+        self.inner.put_object(bucket, key, body, opts).await
+    }
+
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: Option<rrcloud_core::s3::ByteRange>,
+    ) -> Result<rrcloud_core::s3::GetObjectOutput, S3Error> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        if self.stall_headers {
+            return futures::future::pending().await;
+        }
+        let mut out = self.inner.get_object(bucket, key, range).await?;
+        let body = out.body;
+        out.body = ByteStream::new(body.take(1).chain(futures::stream::pending()).boxed());
+        Ok(out)
+    }
+
+    async fn head_object(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<rrcloud_core::s3::HeadObjectOutput, S3Error> {
+        self.inner.head_object(bucket, key).await
+    }
+
+    async fn list_objects_v2(
+        &self,
+        bucket: &str,
+        request: &rrcloud_core::s3::ListObjectsV2Request,
+    ) -> Result<rrcloud_core::s3::ListObjectsV2Output, S3Error> {
+        self.inner.list_objects_v2(bucket, request).await
+    }
+}
+
+/// Finding 8: raising the flag ends a direct preview fetch that is waiting
+/// on response headers or on the next body chunk, installs nothing, and
+/// leaves no marker behind.
+#[tokio::test]
+async fn cancellable_preview_fetch_stops_while_waiting_on_the_bucket() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("preview-cancel");
+    let previews = tempfile::tempdir().unwrap();
+    let (_, cid) = cid_of(b"orig-cancel");
+    g.client()
+        .put_object(
+            &bucket,
+            &preview_key(&cid),
+            Bytes::from(valid_proxy_bytes()),
+            &PutObjectOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    for stall_headers in [true, false] {
+        let s3 = StallingS3 {
+            inner: g.client(),
+            stall_headers,
+            gets: AtomicU64::new(0),
+        };
+        let cancel = CancelFlag::new();
+        let fetch = fetch_stub_preview_cancellable(&s3, &bucket, previews.path(), &cid, &cancel);
+        let supersede = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cancel.cancel();
+        };
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(fetch, supersede)
+        })
+        .await
+        .expect("a cancelled fetch must not wait for the stalled bucket");
+        assert!(
+            matches!(res, Err(TransferError::Cancelled)),
+            "stall_headers={stall_headers}: {res:?}"
+        );
+        assert_eq!(s3.gets.load(Ordering::SeqCst), 1);
+        assert!(!stub_preview_present(previews.path(), &cid));
+
+        // Already superseded before it starts: no request at all.
+        let res =
+            fetch_stub_preview_cancellable(&s3, &bucket, previews.path(), &cid, &cancel).await;
+        assert!(matches!(res, Err(TransferError::Cancelled)), "{res:?}");
+        assert_eq!(s3.gets.load(Ordering::SeqCst), 1);
+    }
+
+    // No marker was written by the cancelled attempts: the next selection of
+    // this photo fetches it straight away.
+    assert_eq!(
+        fetch_stub_preview_cancellable(
+            &g.client(),
+            &bucket,
+            previews.path(),
+            &cid,
+            &CancelFlag::new()
+        )
+        .await
+        .expect("fetch after cancel"),
+        PreviewFetch::Fetched
+    );
+}
+
+/// Finding 4 (§1.2): a record whose explicit `content_id` is not its
+/// `blake3` names no identity. The pumps must not download another photo's
+/// thumbs and smart preview under the conflicting id (dead weight against
+/// the shared budget that every lookup then refuses to read); a record with
+/// only one of the two fields keeps its identity.
+#[tokio::test]
+async fn pumps_skip_a_record_whose_content_id_disagrees_with_its_blake3() {
+    let Some(g) = garage::shared() else {
+        return;
+    };
+    let bucket = g.create_unique_bucket("cid-conflict");
+    let s3 = h::CountingS3::new(g.client());
+    let previews = tempfile::tempdir().unwrap();
+    let thumbs = tempfile::tempdir().unwrap();
+    let (_dbdir, _dbpath, db) = open_db(&dev(DEV_A));
+    let opts = PutObjectOptions::default();
+    let now_unix = 1_800_000_000i64;
+
+    let (b3, own) = cid_of(b"the bytes this record tracks");
+    let (_, other) = cid_of(b"another photo");
+    // Pinned, so neither the recency window nor the budget could be what
+    // keeps the pumps away from it.
+    let mut rec = h::item_record(
+        Kind::Original,
+        ItemState::Stub,
+        10_000_000,
+        now_unix * 1_000_000_000,
+        db.device_id(),
+    );
+    rec.blake3 = Some(b3.clone());
+    rec.content_id = Some(other.clone());
+    rec.pinned = true;
+    rec.w = Some(6000);
+    rec.h = Some(4000);
+    assert!(db
+        .insert_item(&rel("2026/conflict.NEF"), &rec)
+        .expect("insert stub"));
+
+    assert_eq!(
+        stub_content_id(&rec),
+        None,
+        "a conflicting pair names nothing"
+    );
+    let mut hash_only = rec.clone();
+    hash_only.content_id = None;
+    assert_eq!(stub_content_id(&hash_only), Some(own.clone()));
+    let mut agreeing = rec.clone();
+    agreeing.content_id = Some(own);
+    assert_eq!(stub_content_id(&agreeing), agreeing.content_id);
+    let mut id_only = rec.clone();
+    id_only.blake3 = None;
+    assert_eq!(stub_content_id(&id_only), Some(other.clone()));
+
+    // The other photo's objects exist, so a pump that trusted the explicit
+    // id would find and install them.
+    for (key, body) in [
+        (thumb_key(&other, ThumbSize::Small), b"small".to_vec()),
+        (thumb_key(&other, ThumbSize::Medium), b"medium".to_vec()),
+        (preview_key(&other), valid_proxy_bytes()),
+    ] {
+        g.client()
+            .put_object(&bucket, &key, Bytes::from(body), &opts)
+            .await
+            .unwrap();
+    }
+
+    let ts = pump_stub_thumbs_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        thumbs.path(),
+        Some((previews.path(), 1 << 30)),
+        Some((12, now_unix)),
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    let ps = pump_stub_previews_budgeted(
+        &db,
+        &s3,
+        &bucket,
+        previews.path(),
+        Some((thumbs.path(), 1 << 30)),
+        12,
+        now_unix,
+        &CancelFlag::new(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(ts.failed.is_empty(), "{:?}", ts.failed);
+    assert!(ps.failed.is_empty(), "{:?}", ps.failed);
+    assert!(ps.fetched.is_empty(), "{:?}", ps.fetched);
+    assert!(
+        s3.get_requests().is_empty(),
+        "no object is requested for a record with no identity: {:?}",
+        s3.get_requests()
+    );
+    assert!(!stub_small_thumb_present(thumbs.path(), &other));
+    assert!(!stub_preview_present(previews.path(), &other));
 }

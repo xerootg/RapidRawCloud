@@ -92,12 +92,29 @@ mod imp {
         /// the setting existed has no such key on either side.
         #[serde(default = "default_preview_budget_gb", rename = "previewBudgetGb")]
         preview_budget_gb: u32,
+        /// `sync.previewPrefetchMonths` (`app_settings::SyncSettings
+        /// ::preview_prefetch_months`, §4.3): how many of the most recent
+        /// months get their unpinned `_medium.jpg` thumbs fetched in the
+        /// background (`0` = pinned only). The default must stay equal to
+        /// the app's `default_preview_prefetch_months`, for the same reason
+        /// as `preview_budget_gb` above.
+        #[serde(
+            default = "default_preview_prefetch_months",
+            rename = "previewPrefetchMonths"
+        )]
+        preview_prefetch_months: u32,
     }
 
     /// Mirrors `app_settings::default_preview_budget_gb` (kept in sync by
     /// hand, like the struct above).
     fn default_preview_budget_gb() -> u32 {
         10
+    }
+
+    /// Mirrors `app_settings::default_preview_prefetch_months` (kept in sync
+    /// by hand, like the struct above).
+    fn default_preview_prefetch_months() -> u32 {
+        12
     }
 
     impl AndroidSyncSettings {
@@ -424,6 +441,7 @@ mod imp {
         thumbs_dir: PathBuf,
         previews_dir: PathBuf,
         preview_budget_bytes: u64,
+        preview_prefetch_months: u32,
         budget: CycleBudget,
         cancel: CancelFlag,
     ) -> Result<(), String> {
@@ -577,12 +595,18 @@ mod imp {
         // the one durable thumb store, so an unbudgeted pump here would
         // refill the medium thumbs the foreground LRU just evicted while the
         // UI is closed — including at a budget of zero.
+        //
+        // The §4.3 recency window is part of that policy: unpinned medium
+        // thumbs are fetched only for the `previewPrefetchMonths` most recent
+        // months (none at `0`), so a background cycle cannot spend the shared
+        // budget on the whole library's medium tiles. Small tiles ignore it.
         match pump_stub_thumbs_budgeted(
             db,
             s3,
             bucket,
             &thumbs_dir,
             Some((&previews_dir, preview_budget_bytes)),
+            Some((preview_prefetch_months, now_ms().div_euclid(1000))),
             &cancel,
             STUB_THUMBS_PER_CYCLE,
         )
@@ -743,6 +767,7 @@ mod imp {
             thumbs_dir,
             previews_dir,
             settings.preview_budget_bytes(),
+            settings.preview_prefetch_months,
             budget,
             cancel,
         ));

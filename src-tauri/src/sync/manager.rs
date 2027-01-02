@@ -1168,20 +1168,25 @@ impl SyncManager {
     /// resolves a local `.pxy.dng` or downloads `.rrcloud/v1/previews/<cid>.pxy.dng`
     /// for cloud stubs (and, when `prefer_for_resident` is set, also for
     /// tracked resident RAW originals under Low-RAM mode or tight memory).
+    /// `load` ties an on-demand fetch to the editor load it serves: once that
+    /// load is superseded the fetch is cancelled, or never started if it was
+    /// still waiting for one of the bounded fetch permits. `None` is a lookup
+    /// nothing can supersede.
     pub fn editor_proxy_handle(
         &self,
         path: &Path,
         prefer_for_resident: bool,
+        load: Option<&super::hooks::EditorLoadToken>,
     ) -> Option<super::hooks::ProxyHandle> {
         #[cfg(feature = "sync")]
         {
             self.configured()
                 .ok()
-                .and_then(|cfg| cfg.editor_proxy_handle(path, prefer_for_resident))
+                .and_then(|cfg| cfg.editor_proxy_handle(path, prefer_for_resident, load))
         }
         #[cfg(not(feature = "sync"))]
         {
-            let _ = (path, prefer_for_resident);
+            let _ = (path, prefer_for_resident, load);
             None
         }
     }
@@ -1680,12 +1685,12 @@ mod imp {
     use rrcloud_core::semhash::{Blake3Hex, ContentId};
     use rrcloud_core::state::{ItemRecord, ItemState, StateError, SyncDb};
     use rrcloud_core::transfer::{
-        BackendProfile, CancelFlag, ExpectedDownload, PreviewFetch, ThumbFetch, TransferConfig,
-        TransferError, admit_local_proxy, bucket_key_for, download_item, evict_preview_store,
-        fetch_stub_preview, fetch_stub_small_thumb, fetch_stub_thumbs, local_target_path,
-        preview_budget_remaining, preview_store_usage_bytes, probe_backend, pump_downloads,
-        pump_stub_previews_budgeted, pump_stub_thumbs_budgeted, pump_uploads,
-        repair_stub_state_drift, stored_backend_profile, stub_content_id, stub_preview_path,
+        BackendProfile, CANCEL_POLL_INTERVAL, CancelFlag, ExpectedDownload, PreviewFetch,
+        ThumbFetch, TransferConfig, TransferError, admit_local_proxy, bucket_key_for,
+        download_item, evict_preview_store, fetch_stub_preview_cancellable, fetch_stub_small_thumb,
+        fetch_stub_thumbs, local_target_path, preview_budget_remaining, preview_store_usage_bytes,
+        probe_backend, pump_downloads, pump_stub_previews_budgeted, pump_stub_thumbs_budgeted,
+        pump_uploads, repair_stub_state_drift, stored_backend_profile, stub_preview_path,
         stub_preview_present, stub_small_thumb_present, stub_thumb_path,
     };
 
@@ -1716,6 +1721,117 @@ mod imp {
     /// Remote `.pxy.dng` smart previews prefetched per foreground cycle (§4.3).
     const STUB_PREVIEWS_PER_CYCLE: usize = 4;
     const STUB_PREVIEWS_PER_CYCLE_LOW_MEM: usize = 2;
+
+    /// On-demand editor smart-preview GETs allowed at once, process-wide
+    /// (PR 68 review). Each one buffers and validates up to
+    /// `MAX_STUB_PREVIEW_BYTES` (64 MiB) on its own thread and runtime, and
+    /// only the newest editor load wants its result, so the bound is small
+    /// and fixed: one for the current photo, one so that photo does not wait
+    /// the poll interval a just-superseded fetch takes to notice and let go.
+    const EDITOR_PREVIEW_FETCH_PERMITS: usize = 2;
+
+    /// The process-wide gate every editor preview fetch passes
+    /// ([`Configured::editor_proxy_handle`]).
+    static EDITOR_PREVIEW_FETCHES: FetchGate = FetchGate::new(EDITOR_PREVIEW_FETCH_PERMITS);
+
+    /// A counting gate for blocking callers whose wait can be abandoned.
+    /// `tokio::sync::Semaphore` does not fit: the editor lookup runs on a
+    /// `spawn_blocking` thread, outside any runtime, and a waiter has to
+    /// notice that its load was superseded, which no wake-up announces — so
+    /// the wait is a condvar with the engine's `CANCEL_POLL_INTERVAL` as its
+    /// timeout. Not fair, and it need not be: every waiter but the newest
+    /// load is superseded and leaves on its own.
+    pub(super) struct FetchGate {
+        free: std::sync::Mutex<usize>,
+        released: std::sync::Condvar,
+    }
+
+    /// One held permit of a [`FetchGate`]; dropping it returns the permit and
+    /// wakes a waiter.
+    pub(super) struct FetchPermit<'a>(&'a FetchGate);
+
+    impl FetchGate {
+        pub(super) const fn new(permits: usize) -> Self {
+            Self {
+                free: std::sync::Mutex::new(permits),
+                released: std::sync::Condvar::new(),
+            }
+        }
+
+        /// Blocks until a permit is free and takes it, or returns `None` as
+        /// soon as `superseded` answers `true` — checked before the first
+        /// attempt too, so a caller that is already stale never takes a
+        /// permit from a live one.
+        pub(super) fn acquire(&self, superseded: &dyn Fn() -> bool) -> Option<FetchPermit<'_>> {
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if superseded() {
+                    return None;
+                }
+                if *free > 0 {
+                    *free -= 1;
+                    return Some(FetchPermit(self));
+                }
+                free = self
+                    .released
+                    .wait_timeout(free, CANCEL_POLL_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+    }
+
+    impl Drop for FetchPermit<'_> {
+        fn drop(&mut self) {
+            *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            self.0.released.notify_one();
+        }
+    }
+
+    /// The content identity `record`'s smart preview and thumbs are keyed by
+    /// (§1.2), or `None` when the record does not name one it can be trusted
+    /// with: an explicit `content_id` that is not the record's `blake3`
+    /// (a new or newer version whose id was not refreshed with its hash).
+    /// Opening `previews/<content_id>.pxy.dng` for such a record would show a
+    /// different photo and save crop and mask geometry against it, so the
+    /// caller falls back to the original itself (PR 68 review). The rule
+    /// lives in `rrcloud_core::transfer::stub_content_id`, which the engine's
+    /// thumb and preview pumps use too: what the background cycle downloads
+    /// and what the lookups in this module read are always the same id.
+    fn tracked_content_id(record: &ItemRecord) -> Option<ContentId> {
+        rrcloud_core::transfer::stub_content_id(record)
+    }
+
+    /// The write half of [`Configured::resolve_record_dims`], run inside the
+    /// item's write transaction: fills the missing `(w, h)` and `content_id`
+    /// of `stored` with the facts resolved for `seen`, the record the lookup
+    /// read in an earlier transaction. `update_item` only pins the state, and
+    /// sync can replace the item with another version in that same state
+    /// between the two transactions; the dimensions (and, for a record that
+    /// had only a `blake3`, the derived id) belong to the version that was
+    /// read, so they are written only while `stored` still names that
+    /// content. Returns `false`, leaving `stored` alone, when it does not —
+    /// the lookup is then abandoned (PR 68 review).
+    fn fill_preview_facts(
+        stored: &mut ItemRecord,
+        seen: &ItemRecord,
+        content_id: &ContentId,
+        (w, h): (u32, u32),
+    ) -> bool {
+        if stored.content_id != seen.content_id || stored.blake3 != seen.blake3 {
+            return false;
+        }
+        if stored.w.is_none() {
+            stored.w = Some(w);
+        }
+        if stored.h.is_none() {
+            stored.h = Some(h);
+        }
+        if stored.content_id.is_none() {
+            stored.content_id = Some(content_id.clone());
+        }
+        true
+    }
 
     /// Write `bytes` to `path` via an exclusively created sibling temp file +
     /// rename, so concurrent writers never collide on a shared temp path and a
@@ -3017,7 +3133,10 @@ mod imp {
 
         /// Resolves `(w, h)` for `record` from either the item record itself or
         /// `SyncDb::get_preview_dims(&content_id)` (persisting any reconciled
-        /// dimensions back onto the item record).
+        /// dimensions back onto the item record). `None` as well when the
+        /// item stopped naming `record`'s content before the write-back
+        /// ([`fill_preview_facts`]): the caller's lookup is for a version
+        /// that is gone.
         fn resolve_record_dims(
             &self,
             rk: &RelKey,
@@ -3034,18 +3153,23 @@ mod imp {
             if w == 0 || h == 0 {
                 return None;
             }
-            let _ = self.db.update_item(rk, record.state, |r| {
-                if r.w.is_none() {
-                    r.w = Some(w);
+            let mut same_content = false;
+            match self.db.update_item(rk, record.state, |r| {
+                same_content = fill_preview_facts(r, record, content_id, (w, h));
+            }) {
+                Ok(_) => same_content.then_some((w, h)),
+                // Not written (the item left `record.state`, or the store
+                // failed). The dimensions are keyed by content, so they still
+                // hold for this lookup if the item names the content that
+                // was read; a later lookup persists them.
+                Err(_) => {
+                    let current = self.db.get_item(rk).ok().flatten()?;
+                    (!current.deleted
+                        && current.content_id == record.content_id
+                        && current.blake3 == record.blake3)
+                        .then_some((w, h))
                 }
-                if r.h.is_none() {
-                    r.h = Some(h);
-                }
-                if r.content_id.is_none() {
-                    r.content_id = Some(content_id.clone());
-                }
-            });
-            Some((w, h))
+            }
         }
 
         /// §4.4 proxy edit-mode lookup: `Some(ProxyHandle)` when `path` is a
@@ -3059,7 +3183,7 @@ mod imp {
             if record.deleted || record.state != ItemState::Stub || record.kind != Kind::Original {
                 return None;
             }
-            let content_id = stub_content_id(&record)?;
+            let content_id = tracked_content_id(&record)?;
             let (w, h) = self.resolve_record_dims(&rk, &record, &content_id)?;
             let previews = self.preview_store_dir();
             if !stub_preview_present(&previews, &content_id) {
@@ -3086,10 +3210,20 @@ mod imp {
         /// file at `path` still holds the tracked content
         /// ([`Self::resident_matches_record`]); otherwise `None`, so the
         /// loader opens the current local file.
+        ///
+        /// A cache miss costs an S3 GET of up to `MAX_STUB_PREVIEW_BYTES`,
+        /// so it is tied to `load`, the editor load asking (PR 68 review):
+        /// the fetch waits for one of `EDITOR_PREVIEW_FETCH_PERMITS`
+        /// process-wide permits, gives up without a request if the load is
+        /// superseded while it waits, and is cancelled in flight
+        /// (`fetch_stub_preview_cancellable`) if the load is superseded
+        /// after. A superseded lookup returns `None` and leaves no marker
+        /// and no partial file behind.
         pub fn editor_proxy_handle(
             &self,
             path: &Path,
             prefer_for_resident: bool,
+            load: Option<&super::super::hooks::EditorLoadToken>,
         ) -> Option<super::super::hooks::ProxyHandle> {
             let rk = relkey(path, &self.sync_root).ok()?;
             let record = self.db.get_item(&rk).ok().flatten()?;
@@ -3103,7 +3237,7 @@ mod imp {
             if !eligible {
                 return None;
             }
-            let content_id = stub_content_id(&record)?;
+            let content_id = tracked_content_id(&record)?;
             if !Self::placeholder_state(record.state)
                 && !Self::resident_matches_record(path, &record, &content_id)
             {
@@ -3117,22 +3251,75 @@ mod imp {
             let previews = self.preview_store_dir();
             let dng_path = stub_preview_path(&previews, &content_id);
             if !stub_preview_present(&previews, &content_id) {
-                let mut s3_config = self.s3.config().clone();
-                s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
-                s3_config.request_timeout = Some(std::time::Duration::from_secs(60));
-                let bucket = self.bucket.clone();
-                let cid_dl = content_id.clone();
-                let previews_dl = previews.clone();
-                match run_blocking(async move {
-                    let s3 = S3Client::new(s3_config).map_err(se)?;
-                    fetch_stub_preview(&s3, &bucket, &previews_dl, &cid_dl)
-                        .await
-                        .map_err(se)
-                }) {
-                    Ok(PreviewFetch::Fetched | PreviewFetch::Present) => {
+                let fetched = {
+                    let superseded = || load.is_some_and(|l| l.is_superseded());
+                    let Some(_permit) = EDITOR_PREVIEW_FETCHES.acquire(&superseded) else {
+                        log::debug!(
+                            "smart preview fetch {}: load superseded before it started",
+                            path.display()
+                        );
+                        return None;
+                    };
+                    let mut s3_config = self.s3.config().clone();
+                    s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
+                    s3_config.request_timeout = Some(std::time::Duration::from_secs(60));
+                    let bucket = self.bucket.clone();
+                    let cid_dl = content_id.clone();
+                    let previews_dl = previews.clone();
+                    let load_dl = load.cloned();
+                    // `Ok(None)` is a fetch the superseded load cancelled.
+                    // The permit is held until the fetch thread has ended,
+                    // so the bound covers the buffered body, not the wait.
+                    run_blocking(async move {
+                        let s3 = S3Client::new(s3_config).map_err(se)?;
+                        let cancel = CancelFlag::new();
+                        let fetch = fetch_stub_preview_cancellable(
+                            &s3,
+                            &bucket,
+                            &previews_dl,
+                            &cid_dl,
+                            &cancel,
+                        );
+                        tokio::pin!(fetch);
+                        // The engine polls a `CancelFlag`; the editor's
+                        // cancellation is a generation counter. Bridge the
+                        // two at the engine's own poll interval.
+                        let load_superseded = async {
+                            match &load_dl {
+                                Some(load) => {
+                                    while !load.is_superseded() {
+                                        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+                                    }
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        };
+                        let result = tokio::select! {
+                            result = &mut fetch => result,
+                            () = load_superseded => {
+                                cancel.cancel();
+                                fetch.await
+                            }
+                        };
+                        match result {
+                            Ok(outcome) => Ok(Some(outcome)),
+                            Err(TransferError::Cancelled) => Ok(None),
+                            Err(e) => Err(se(e)),
+                        }
+                    })
+                };
+                match fetched {
+                    Ok(Some(PreviewFetch::Fetched | PreviewFetch::Present)) => {
                         self.enforce_preview_budget(Some(&content_id));
                     }
-                    Ok(PreviewFetch::NotPublished | PreviewFetch::Throttled) => return None,
+                    Ok(Some(PreviewFetch::NotPublished | PreviewFetch::Throttled)) => return None,
+                    Ok(None) => {
+                        log::debug!(
+                            "smart preview fetch {}: cancelled, load superseded",
+                            path.display()
+                        );
+                        return None;
+                    }
                     Err(e) => {
                         log::debug!("smart preview fetch {}: {e}", path.display());
                         return None;
@@ -3166,9 +3353,14 @@ mod imp {
         /// renders the replacement.
         ///
         /// Fast path, one `stat`: the §2.5 pre-check facts — the length equals
-        /// `record.size` and the mtime equals `record.mtime_unix_ns` (at whole
-        /// seconds when the record carries a whole-second journal mtime, which
-        /// is what a download stamps on the file). A different length is a
+        /// `record.size` and the mtime equals `record.mtime_unix_ns` exactly,
+        /// to the nanosecond. A download stamps the file with the record's
+        /// whole-second journal mtime at zero nanoseconds, so the file the
+        /// engine wrote matches exactly; comparing at whole seconds instead
+        /// would also accept a same-size replacement written later in that
+        /// second and open the old photo's preview for it (PR 68 review). A
+        /// filesystem that cannot store the stamp exactly just takes the hash
+        /// below. A different length is a
         /// different file. An equal length under a different mtime is not
         /// proof either way — the §2.2 earliest-mtime rule lowers a `Synced`
         /// record's mtime without re-stamping the user's file
@@ -3192,14 +3384,7 @@ mod imp {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos() as i64);
-            const NANOS_PER_SEC: i64 = 1_000_000_000;
-            let mtime_matches = file_ns.is_some_and(|ns| {
-                ns == record.mtime_unix_ns
-                    || (record.mtime_unix_ns.rem_euclid(NANOS_PER_SEC) == 0
-                        && ns.div_euclid(NANOS_PER_SEC)
-                            == record.mtime_unix_ns.div_euclid(NANOS_PER_SEC))
-            });
-            if mtime_matches {
+            if file_ns == Some(record.mtime_unix_ns) {
                 return true;
             }
             // The journal `blake3` is the hash of the published bytes; the
@@ -3242,7 +3427,7 @@ mod imp {
                     if !record.deleted
                         && record.pinned
                         && record.kind == Kind::Original
-                        && let Some(cid) = stub_content_id(&record)
+                        && let Some(cid) = tracked_content_id(&record)
                     {
                         protected.insert(cid);
                     }
@@ -3291,13 +3476,8 @@ mod imp {
             if record.deleted || record.kind != Kind::Original || record.state == ItemState::Stub {
                 return Ok(());
             }
-            let content_id = match record
-                .content_id
-                .clone()
-                .or_else(|| record.blake3.as_ref().map(ContentId::from_blake3))
-            {
-                Some(cid) => cid,
-                None => return Ok(()),
+            let Some(content_id) = tracked_content_id(&record) else {
+                return Ok(());
             };
             let dir = self.preview_store_dir();
             let dng_path = dir.join(format!(
@@ -3416,7 +3596,7 @@ mod imp {
                     continue;
                 }
                 // The key `store_proxy` writes under; no identity, no proxy.
-                let Some(content_id) = stub_content_id(&record) else {
+                let Some(content_id) = tracked_content_id(&record) else {
                     continue;
                 };
                 if !admit_local_proxy(
@@ -4087,7 +4267,7 @@ mod imp {
             if record.deleted || record.state != ItemState::Stub || record.kind != Kind::Original {
                 return None;
             }
-            stub_content_id(&record)
+            tracked_content_id(&record)
         }
 
         /// Links the durable `_small` (and, when resident, `_medium`) thumbs of
@@ -4172,11 +4352,18 @@ mod imp {
             if record.deleted || record.state != ItemState::Stub || record.kind != Kind::Original {
                 return Err(se("fetch_stub_thumbs: not a stub original"));
             }
-            let Some(cid) = stub_content_id(&record) else {
+            let Some(cid) = tracked_content_id(&record) else {
                 return Err(se("fetch_stub_thumbs: not a stub with a known content id"));
             };
             let store = self.thumb_store_dir();
-            let allow_medium = record.pinned;
+            // The importing client leaves its own medium tile under
+            // `previews/` (one `is_file`, not a directory scan). The engine
+            // fetch only looks in `thumbs/`, so without this check a pinned
+            // stub whose small tile was missing downloaded a second medium
+            // copy there, and being pinned neither copy was ever evicted
+            // (PR 68 review; the cycle's pump checks both directories too).
+            let allow_medium = record.pinned
+                && !stub_thumb_path(&self.preview_store_dir(), &cid, ThumbSize::Medium).is_file();
             if !allow_medium && stub_small_thumb_present(&store, &cid) {
                 return Ok(ThumbFetch::Present);
             }
@@ -4204,20 +4391,25 @@ mod imp {
         /// Reads the durable `_medium.jpg` thumbnail for the stub at
         /// `image_path` (fetching it on demand from S3 if absent). Returns
         /// `None` when not a stub or when no bucket thumbnail is published.
+        ///
+        /// A read from either store directory stamps the file's mtime with
+        /// now, as [`Self::proxy_handle`] does for a smart preview:
+        /// `evict_preview_store` orders medium thumbs by mtime, so without
+        /// the stamp a tile viewed over and over in Quick Cull kept its
+        /// download time, was evicted ahead of newer tiles nobody had
+        /// opened, and cost another GET on the next visit (PR 68 review).
         pub fn stub_medium_thumb_bytes(&self, image_path: &Path) -> Option<Vec<u8>> {
             let cid = self.stub_content_id_for(image_path)?;
             let store = self.thumb_store_dir();
             let medium = stub_thumb_path(&store, &cid, ThumbSize::Medium);
-            if let Ok(bytes) = std::fs::read(&medium)
-                && !bytes.is_empty()
-            {
-                return Some(bytes);
-            }
             let preview_med = stub_thumb_path(&self.preview_store_dir(), &cid, ThumbSize::Medium);
-            if let Ok(bytes) = std::fs::read(&preview_med)
-                && !bytes.is_empty()
-            {
-                return Some(bytes);
+            for durable in [&medium, &preview_med] {
+                if let Ok(bytes) = std::fs::read(durable)
+                    && !bytes.is_empty()
+                {
+                    let _ = rrcloud_core::mtime::set_mtime(durable, std::time::SystemTime::now());
+                    return Some(bytes);
+                }
             }
             let mut s3_config = self.s3.config().clone();
             s3_config.connect_timeout = Some(std::time::Duration::from_secs(10));
@@ -4858,6 +5050,12 @@ mod imp {
             let thumbs_dir = self.thumb_store_dir();
             let budget_bytes = self.preview_budget_bytes();
 
+            // §4.3: an unpinned stub's budgeted `_medium.jpg` is fetched only
+            // inside the `preview_prefetch_months` recency window, the same
+            // rule the smart-preview pump below applies (zero means pinned
+            // only). Without it the thumb pump, which runs first, spent the
+            // shared budget on medium tiles from the whole library. Small
+            // grid tiles are never windowed.
             if !cancel.is_cancelled() {
                 match pump_stub_thumbs_budgeted(
                     &self.db,
@@ -4865,6 +5063,7 @@ mod imp {
                     &self.bucket,
                     &thumbs_dir,
                     Some((&previews_dir, budget_bytes)),
+                    Some((self.settings.preview_prefetch_months, now_unix())),
                     cancel,
                     STUB_THUMBS_PER_CYCLE,
                 )
@@ -5040,8 +5239,168 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use rrcloud_core::semhash::{Blake3Hex, ContentId};
+
         use super::super::is_empty_file;
-        use super::{Configured, ItemState, item_state_ui};
+        use super::{
+            Configured, FetchGate, ItemRecord, ItemState, fill_preview_facts, item_state_ui,
+            tracked_content_id,
+        };
+
+        /// §1.2 (PR 68 review): an explicit content id that is not the
+        /// record's blake3 names another photo's preview and is rejected;
+        /// a record with only one of the two keeps its identity.
+        #[test]
+        fn conflicting_content_id_and_blake3_name_no_identity() {
+            let b3 = Blake3Hex::from_bytes(b"the bytes this record tracks");
+            let own = ContentId::from_blake3(&b3);
+            let other = ContentId::from_blake3(&Blake3Hex::from_bytes(b"another photo"));
+
+            assert_eq!(
+                tracked_content_id(&stub_record(Some(&own), &b3)),
+                Some(own.clone())
+            );
+            assert_eq!(
+                tracked_content_id(&stub_record(Some(&other), &b3)),
+                None,
+                "an id that disagrees with the hash must not select a preview"
+            );
+            let mut hash_only = stub_record(None, &b3);
+            assert_eq!(
+                tracked_content_id(&hash_only),
+                Some(own),
+                "the hash fallback for records with no explicit id is kept"
+            );
+            hash_only.blake3 = None;
+            assert_eq!(tracked_content_id(&hash_only), None);
+            let mut id_only = stub_record(Some(&other), &b3);
+            id_only.blake3 = None;
+            assert_eq!(tracked_content_id(&id_only), Some(other));
+        }
+
+        fn stub_record(content_id: Option<&ContentId>, blake3: &Blake3Hex) -> ItemRecord {
+            let mut record: ItemRecord = serde_json::from_value(serde_json::json!({
+                "kind": "original",
+                "state": "stub",
+                "size": 1,
+                "mtime_unix_ns": 0,
+                "blake3": null,
+                "sem_hash": null,
+                "vv": rrcloud_core::clock::VersionVector::new(),
+                "content_id": null,
+                "w": null,
+                "h": null,
+                "pinned": false,
+                "last_access_unix": 0,
+                "verified_remote": true,
+                "attested": true,
+                "base_unknown": false,
+                "deleted": false,
+            }))
+            .expect("item record");
+            record.blake3 = Some(blake3.clone());
+            record.content_id = content_id.cloned();
+            record
+        }
+
+        /// PR 68 review: the dims write-back runs in a later transaction than
+        /// the read. A version that replaced the item in the same state must
+        /// not inherit the old photo's dimensions or derived content id.
+        #[test]
+        fn preview_facts_are_not_written_onto_a_replaced_version() {
+            let old_b3 = Blake3Hex::from_bytes(b"old version");
+            let old_cid = ContentId::from_blake3(&old_b3);
+            let new_b3 = Blake3Hex::from_bytes(b"new version");
+            let seen = stub_record(None, &old_b3);
+
+            // Same version still stored: filled, including the derived id.
+            let mut stored = seen.clone();
+            assert!(fill_preview_facts(
+                &mut stored,
+                &seen,
+                &old_cid,
+                (8256, 5504)
+            ));
+            assert_eq!((stored.w, stored.h), (Some(8256), Some(5504)));
+            assert_eq!(stored.content_id, Some(old_cid.clone()));
+
+            // Replaced by a blake3-only version in the same state: untouched.
+            let mut replaced = stub_record(None, &new_b3);
+            assert!(!fill_preview_facts(
+                &mut replaced,
+                &seen,
+                &old_cid,
+                (8256, 5504)
+            ));
+            assert_eq!((replaced.w, replaced.h), (None, None));
+            assert_eq!(replaced.content_id, None, "the old id is not grafted on");
+
+            // Replaced by a version that differs only in its explicit id.
+            let new_cid = ContentId::from_blake3(&new_b3);
+            let mut relabelled = stub_record(Some(&new_cid), &old_b3);
+            assert!(!fill_preview_facts(
+                &mut relabelled,
+                &seen,
+                &old_cid,
+                (8256, 5504)
+            ));
+            assert_eq!((relabelled.w, relabelled.h), (None, None));
+        }
+
+        /// PR 68 review: the editor preview gate never hands out more than
+        /// its permits, a superseded waiter leaves without one, and a
+        /// released permit goes to a waiter that is still current.
+        #[test]
+        fn fetch_gate_bounds_holders_and_releases_superseded_waiters() {
+            static GATE: FetchGate = FetchGate::new(2);
+            let never = || false;
+            let first = GATE.acquire(&never).expect("first permit");
+            let second = GATE.acquire(&never).expect("second permit");
+
+            // Already superseded: refused even though it never had to wait.
+            assert!(GATE.acquire(&|| true).is_none());
+
+            // Full gate: a waiter superseded while waiting gives up, and its
+            // `superseded` check is what ended the wait.
+            let polls = Cell::new(0_u32);
+            let gave_up = GATE.acquire(&|| {
+                polls.set(polls.get() + 1);
+                polls.get() > 2
+            });
+            assert!(gave_up.is_none(), "a superseded waiter takes no permit");
+            assert!(polls.get() > 2);
+
+            // Full gate: a current waiter blocks until a holder lets go.
+            static ACQUIRED: AtomicBool = AtomicBool::new(false);
+            static HELD: AtomicUsize = AtomicUsize::new(2);
+            let waiter = std::thread::spawn(|| {
+                let permit = GATE.acquire(&|| false).expect("permit after release");
+                assert!(
+                    HELD.load(Ordering::SeqCst) < 2,
+                    "admitted while both permits were still held"
+                );
+                ACQUIRED.store(true, Ordering::SeqCst);
+                drop(permit);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert!(
+                !ACQUIRED.load(Ordering::SeqCst),
+                "a third fetch must wait while two are in flight"
+            );
+            HELD.store(1, Ordering::SeqCst);
+            drop(first);
+            waiter.join().expect("waiter");
+            assert!(ACQUIRED.load(Ordering::SeqCst));
+            drop(second);
+
+            // Every permit is back.
+            let a = GATE.acquire(&never).expect("permit");
+            let b = GATE.acquire(&never).expect("permit");
+            drop((a, b));
+        }
 
         #[test]
         fn placeholder_states_cover_every_not_yet_local_original() {

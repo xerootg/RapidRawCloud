@@ -26,9 +26,11 @@ import java.io.File
  *
  * Returns just the `sync` sub-object as a JSON string (matching
  * `rrcloud_core::android::bridge`'s minimal `AndroidSyncSettings` shape:
- * `enabled`/`endpoint`/`bucket`/`region`/`previewBudgetGb` — the whole
- * block is handed over, so the background cycle reads the same
- * `previewBudgetGb` the foreground cycle enforces, §3.5), or `null` when
+ * `enabled`/`endpoint`/`bucket`/`region`/`previewBudgetGb`/
+ * `previewPrefetchMonths` — the whole block is handed over, so the
+ * background cycle reads the same `previewBudgetGb` and
+ * `previewPrefetchMonths` the foreground cycle enforces, §3.5 / §4.3), or
+ * `null` when
  * `settings.json`
  * does not exist yet or has no `sync` block — both read by the Rust side
  * as "not configured".

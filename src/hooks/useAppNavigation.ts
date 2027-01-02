@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { dirname, homeDir } from '@tauri-apps/api/path';
@@ -20,6 +20,7 @@ import {
   livePreviewUrls,
   loadImage,
   openEditorSession,
+  registerEditorLeave,
 } from '../utils/backendPayload';
 import { adjustmentsFromMetadata } from '../utils/developDefaults';
 import { isSameValue } from '../utils/editHistory';
@@ -50,6 +51,10 @@ let exifLoadGeneration = 0;
 let imageSelectGeneration = 0;
 
 const EXIF_CHUNK_SIZE = 250;
+
+const lowMemoryActive = () =>
+  useSyncStore.getState().status?.lowMemoryActive === true ||
+  useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
 
 const loadExifForImages = async (
   files: ImageFile[],
@@ -131,7 +136,12 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
   } = refs;
 
   const goHome = useCallback(() => {
-    enterLibrary();
+    // Home from the Library with a video project still open closes it here,
+    // not through `backToLibrary`: it gets the same leave as every other
+    // project close, or Low-RAM mode keeps its frames and preview URLs.
+    const previewUrls = livePreviewUrls();
+    const projectPath = enterLibrary();
+    if (projectPath) leaveEditorSession(projectPath, previewUrls);
     useLibraryStore.getState().setLibrary({
       rootPaths: [],
       currentFolderPath: null,
@@ -165,9 +175,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     // commit (and load editor buffers) after this leave.
     imageSelectGeneration += 1;
     const leavingSessionId = closeEditorSession();
-    const lowMemLeave =
-      useSyncStore.getState().status?.lowMemoryActive === true ||
-      useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
+    const lowMemLeave = lowMemoryActive();
 
     if (!lowMemLeave && !projectPath && selectedImage?.path && cachedEditStateRef.current) {
       globalImageCache.set(selectedImage.path, cachedEditStateRef.current);
@@ -235,6 +243,9 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
     setUI({ activeView: 'library', slideDirection: 1 });
   }, [refs]);
 
+  // For leaves that start outside this hook (`leaveEditorToLibrary`).
+  useEffect(() => registerEditorLeave(backToLibrary), [backToLibrary]);
+
   const handleBackToLibrary = useCallback(() => {
     void confirmProjectLeave().then((confirmed) => {
       if (confirmed) backToLibrary();
@@ -243,6 +254,11 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
   const handleImageSelect = useCallback(
     async (path: string, openInEditor: boolean = true) => {
+      // Low-RAM mode: a selection that only follows the Library (a filter
+      // exit, a rename) would commit an editor occupant and load its buffers
+      // while the Library is showing, with no leave to follow. Its callers
+      // move the Library selection themselves, so nothing else is lost.
+      if (!openInEditor && useUIStore.getState().activeView !== 'editor' && lowMemoryActive()) return;
       if (routeLibraryOpen(path, openInEditor)) return;
       const generation = ++imageSelectGeneration;
       const { selectedImage, isSliderDragging, resetHistory, stashHistory, setEditor } = useEditorStore.getState();
@@ -514,9 +530,7 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
           const leavingSessionId = closeEditorSession();
           debouncedSave.flush();
           // §3.7: flush hint before tearing down the editor for this image.
-          const lowMemLeave =
-            useSyncStore.getState().status?.lowMemoryActive === true ||
-            useSettingsStore.getState().appSettings?.sync?.lowMemoryMode === true;
+          const lowMemLeave = lowMemoryActive();
           if (lowMemLeave) {
             globalImageCache.clear();
             cachedEditStateRef.current = null;
@@ -595,9 +609,15 @@ export function useAppNavigation({ clearThumbnailQueue, refs }: AppNavigationPro
 
       if (!preserveEditor) {
         // Not a bare `enterLibrary()`: an album opened over the editor must
-        // send the same leave as Back, or Low-RAM mode keeps its buffers.
-        backToLibrary();
+        // send the same leave as Back, or Low-RAM mode keeps its buffers. The
+        // leave runs after the await, as in the folder switch: a selection
+        // still pending is dropped before it, and one that commits during it
+        // is the occupant `backToLibrary()` then tears down with its own
+        // session, instead of being hidden behind the Library with its
+        // buffers loaded.
+        imageSelectGeneration += 1;
         await invoke('cancel_thumbnail_generation');
+        backToLibrary();
         clearThumbnailQueue();
         setLibrary({ libraryScrollTop: 0 });
         globalImageCache.clear();
