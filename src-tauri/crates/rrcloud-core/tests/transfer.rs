@@ -4117,8 +4117,22 @@ async fn stub_thumb_pump_fetches_published_thumbs_and_throttles_unpublished_ones
         "two GETs for the published pair, one NoSuchKey for the other"
     );
 
-    // Second pass: present thumbs cost nothing; the unpublished one is
-    // inside its negative-cache window.
+    // Second pass: `_small.nothumb` throttles pass 1 for `cid_b`, while pass 2
+    // checks `_medium.jpg` once and records its independent `_medium.nothumb`.
+    let s = pump_stub_thumbs(&db, &s3, &bucket, thumbs.path(), &CancelFlag::new(), 10)
+        .await
+        .unwrap();
+    assert!(s.fetched.is_empty());
+    assert_eq!(s.not_published, 1);
+    let gets_after_second = s3.get_keys().len();
+    assert_eq!(
+        gets_after_second,
+        gets_after_first + 1,
+        "pass 2 checks medium once independently of _small.nothumb"
+    );
+
+    // Third pass: present thumbs cost nothing and both size markers on `cid_b`
+    // are inside their negative-cache window.
     let s = pump_stub_thumbs(&db, &s3, &bucket, thumbs.path(), &CancelFlag::new(), 10)
         .await
         .unwrap();
@@ -4126,7 +4140,7 @@ async fn stub_thumb_pump_fetches_published_thumbs_and_throttles_unpublished_ones
     assert_eq!(s.not_published, 0);
     assert_eq!(
         s3.get_keys().len(),
-        gets_after_first,
+        gets_after_second,
         "no network for present or throttled stubs"
     );
     assert_eq!(

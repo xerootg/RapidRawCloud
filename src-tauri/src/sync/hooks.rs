@@ -235,10 +235,12 @@ pub fn is_empty_placeholder(path: &Path) -> bool {
 /// A locally present smart preview for a sync stub (ARCHITECTURE.md §4.4).
 /// Carries the proxy DNG path and the **original** (journal) dimensions the
 /// proxy-mode load must report, plus the proxy's own long edge so the loader
-/// can compute `proxy_scale`. Always compiled so the loader branch is
-/// unconditional; `proxy_handle` returns `None` when sync is off or no proxy
-/// is present, leaving the upstream hydrate/decode path untouched.
-#[derive(Clone, Debug, PartialEq)]
+/// can compute `proxy_scale`, and an optional RAII read lease keeping preview
+/// store eviction from unlinking `dng_path` before the decoder reads it.
+/// Always compiled so the loader branch is unconditional; `proxy_handle`
+/// returns `None` when sync is off or no proxy is present, leaving the
+/// upstream hydrate/decode path untouched.
+#[derive(Clone, Debug)]
 pub struct ProxyHandle {
     /// Path to the local `.pxy.dng` smart preview.
     pub dng_path: PathBuf,
@@ -248,6 +250,22 @@ pub struct ProxyHandle {
     pub orig_height: u32,
     /// The proxy DNG's long edge (`<= 2560`), for `proxy_scale`.
     pub proxy_long_edge: u32,
+    /// Optional RAII read lease protecting `dng_path` against concurrent
+    /// preview-store eviction while the editor opens and reads the file.
+    pub(crate) _read_lease: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Open file handle acquired while the engine + read lease were held, so
+    /// the decoder can still read the validated proxy bytes even if an Android
+    /// background handoff unlinks `dng_path` before decoding begins.
+    pub(crate) _open_file: Option<std::sync::Arc<std::fs::File>>,
+}
+
+impl PartialEq for ProxyHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.dng_path == other.dng_path
+            && self.orig_width == other.orig_width
+            && self.orig_height == other.orig_height
+            && self.proxy_long_edge == other.proxy_long_edge
+    }
 }
 
 /// Returns a [`ProxyHandle`] when `path` is a sync stub whose smart preview
@@ -263,6 +281,637 @@ pub fn proxy_handle(path: &Path) -> Option<ProxyHandle> {
     {
         let _ = path;
         None
+    }
+}
+
+/// Resolves the smart-preview [`ProxyHandle`] to open `path` with in the
+/// editor (§4.3 / §4.4):
+/// - For a cloud stub: uses the local `.pxy.dng` if cached, otherwise fetches
+///   `.rrcloud/v1/previews/<content_id>.pxy.dng` from S3 on demand off the
+///   async executor (`spawn_blocking`) so opening a synced photo edits the
+///   2560 px proxy instead of hydrating the full RAW.
+/// - For a resident (`Hydrated`/`Synced`) RAW original: also prefers its local
+///   or remote `.pxy.dng` when Low-RAM mode is active or when the full RAW's
+///   GPU develop peak would exceed available system memory.
+///
+/// The lookup is tied to the `load_image` call that `load` identifies
+/// (PR 68 review). Switching photos bumps `load_image_generation`, but the
+/// loader only looks at it again once this lookup has returned. Without the
+/// token every cache miss ran its S3 GET to the end, so stepping quickly
+/// through uncached photos left one obsolete request per photo buffering and
+/// validating up to 64 MiB (`MAX_STUB_PREVIEW_BYTES`) at once — on the
+/// Low-RAM devices the smart preview exists to protect. With it:
+/// - a superseded lookup stops the request in flight
+///   (`rrcloud_core::transfer::fetch_stub_preview_cancellable`) and installs
+///   nothing;
+/// - at most `EDITOR_PREVIEW_FETCH_PERMITS` editor preview GETs run at a
+///   time, and a lookup that is superseded while it waits for a permit gives
+///   up without sending a request.
+///
+/// The token is required, and it must carry the generation the load was
+/// ADMITTED with (`begin_editor_load`), not the counter's value when the hook
+/// is reached: the loader awaits other work between admission and this call,
+/// and a load superseded in that gap would otherwise adopt its successor's
+/// generation, pass for current, take one of the fetch permits and make the
+/// photo actually on screen wait behind it.
+///
+/// A superseded lookup returns `None`; the loader's own generation check
+/// right after the hook turns that into "Load cancelled". Always `None` with
+/// `sync` off (upstream parity).
+pub async fn editor_proxy_handle(path: &Path, load: EditorLoadToken) -> Option<ProxyHandle> {
+    #[cfg(feature = "sync")]
+    {
+        let owned = path.to_path_buf();
+        tokio::task::spawn_blocking(move || imp::editor_proxy_handle(&owned, Some(&load)))
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (path, load);
+        None
+    }
+}
+
+/// One `load_image` call's claim on the editor: the shared
+/// `AppState::load_image_generation` counter plus the generation the call was
+/// admitted with (`begin_editor_load`). The load is superseded as soon as the
+/// counter moves on — a newer `load_image`, a video open, or a Low-RAM leave.
+/// Always compiled so the loader can build one with `sync` off.
+#[derive(Clone, Debug)]
+pub struct EditorLoadToken {
+    generation: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    admitted: usize,
+}
+
+impl EditorLoadToken {
+    /// A token for the load admitted as `admitted` on `generation`.
+    pub fn new(
+        generation: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        admitted: usize,
+    ) -> Self {
+        Self {
+            generation,
+            admitted,
+        }
+    }
+
+    /// `true` once the editor has moved on from this load.
+    pub fn is_superseded(&self) -> bool {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst) != self.admitted
+    }
+}
+
+/// Admits a new `load_image` call, resets the editor and preloader for it, and
+/// returns its `(generation, preload_guard)` pair. Stale or already-closed
+/// editor session IDs are rejected before anything shared (including
+/// `image_preloader`) is touched. With `sync` on, admission, editor reset, and
+/// `image_preloader.begin_load` run together under the editor session lock
+/// (`low_memory::begin_editor_load`), so an older invocation cannot clobber a
+/// newer session's image, caches, or preloader tracking.
+pub fn begin_editor_load<'a>(
+    state: &'a crate::app::state::AppState,
+    source_path_str: &str,
+    session_id: Option<u64>,
+) -> Result<(usize, crate::decode::image_preload::LoadGuard<'a>), String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::begin_editor_load(state, source_path_str, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = session_id;
+        Ok(reset_editor_for_load(state, source_path_str))
+    }
+}
+
+/// Upstream's opening of `load_image`, moved here verbatim so the `sync` build
+/// can run it under the editor session lock: claim the preloader's active load
+/// guard for `source_path_str`, bump `load_image_generation` (cancels every
+/// older load) and `image_load_epoch` (cancels every in-flight video frame
+/// install), then drop the previous image, the per-source render caches and
+/// the patch cache. Returns `(new_generation, preload_guard)`. If upstream adds
+/// a reset step to `load_image`, it belongs in here.
+pub(crate) fn reset_editor_for_load<'a>(
+    state: &'a crate::app::state::AppState,
+    source_path_str: &str,
+) -> (usize, crate::decode::image_preload::LoadGuard<'a>) {
+    use std::sync::atomic::Ordering;
+    let preload_guard = state.image_preloader.begin_load(source_path_str);
+    let generation = state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
+    *state
+        .original_image
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    crate::render::cache_utils::clear_source_caches(state);
+    state
+        .patch_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    (generation, preload_guard)
+}
+
+/// Scopes synchronous still decodes performed during `video_install_frame`'s
+/// blocking `render_still` pass to `load_epoch` (`AppState::image_load_epoch`),
+/// so closing the video project or switching sessions cancels any nested
+/// `get_or_decode_pristine(..., None)` call and prevents it from refilling
+/// `decoded_image_cache` after Low-RAM teardown.
+#[cfg(feature = "sync")]
+pub fn video_frame_decode_scope(
+    app: &tauri::AppHandle,
+    load_epoch: usize,
+) -> crate::sync::low_memory::VideoFrameDecodeScope {
+    crate::sync::low_memory::video_frame_decode_scope(app, load_epoch)
+}
+
+#[cfg(not(feature = "sync"))]
+pub fn video_frame_decode_scope(app: &tauri::AppHandle, load_epoch: usize) {
+    let _ = (app, load_epoch);
+}
+
+/// Resolves the effective decode cancellation token for `get_or_decode_pristine`:
+/// keeps an explicit caller `cancel_token` (`load_image`), or falls back to an
+/// active [`video_frame_decode_scope`] epoch token when `sync` is on.
+pub fn effective_decode_cancel_token(
+    state: &crate::app::state::AppState,
+    cancel_token: Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)>,
+) -> Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::effective_decode_cancel_token(state, cancel_token)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = state;
+        cancel_token
+    }
+}
+
+/// Admits a `video_seek` / `video_install_frame` call for the editor session
+/// that owns it and returns the `image_load_epoch` token its frame install
+/// must still match. With `sync` on the session is checked under the editor
+/// session lock (`low_memory::begin_video_frame`), so a call for a session a
+/// Low-RAM leave already closed fails here, before it decodes anything. With
+/// `sync` off this is upstream's `current_load_epoch`.
+pub fn begin_video_frame(app: &tauri::AppHandle, session_id: Option<u64>) -> Result<usize, String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::begin_video_frame(app, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = session_id;
+        Ok(crate::video::commands::current_load_epoch(app))
+    }
+}
+
+/// Installs a decoded video frame as the editor image from the preview
+/// worker. With `sync` on, upstream's epoch check and the publication run
+/// under the editor session lock (`low_memory::install_video_frame`), the same
+/// lock a Low-RAM teardown invalidates the epoch under, so a frame that
+/// finishes decoding after the project was closed is dropped instead of being
+/// left resident in the Library. With `sync` off this is upstream's
+/// `video::install_frame`.
+pub fn install_video_frame(
+    state: &crate::app::state::AppState,
+    frame: crate::app::state::LoadedImage,
+    load_epoch: usize,
+) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::install_video_frame(state, frame, load_epoch)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        crate::video::install_frame(state, frame, load_epoch)
+    }
+}
+
+/// Publishes `loaded` into `state.original_image` under the editor session
+/// lock so an unawaited Low-RAM `leave_editor` and an in-flight `load_image`
+/// cannot race.
+pub fn publish_loaded_image(
+    state: &crate::app::state::AppState,
+    session_id: Option<u64>,
+    my_generation: usize,
+    loaded: crate::app::state::LoadedImage,
+) -> Result<(), String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::publish_loaded_image(state, session_id, my_generation, loaded)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+            return Err("Load cancelled".to_string());
+        }
+        *state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(loaded);
+        Ok(())
+    }
+}
+
+/// Validates an incoming `apply_adjustments` request against the active editor
+/// session and loaded image path under the editor session lock, returning the
+/// `load_image_generation` captured atomically under that lock.
+pub fn admit_editor_preview_job(
+    state: &crate::app::state::AppState,
+    expected_path: Option<&str>,
+    session_id: Option<u64>,
+) -> Result<usize, String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::admit_editor_preview_job(state, expected_path, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        let loaded_guard = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(loaded) = loaded_guard.as_ref() else {
+            return Err("No original image loaded".to_string());
+        };
+        if expected_path.is_some_and(|p| p != loaded.path) {
+            return Err("Superseded or worker failed".to_string());
+        }
+        Ok(state.load_image_generation.load(Ordering::SeqCst))
+    }
+}
+
+/// Atomically snapshots `(original_image, load_image_generation)` under the
+/// editor session lock for `generate_uncropped_preview` while checking that
+/// `session_id` owns the published image and `expected_path` matches.
+pub fn snapshot_editor_image(
+    state: &crate::app::state::AppState,
+    expected_path: Option<&str>,
+    session_id: Option<u64>,
+) -> Result<(crate::app::state::LoadedImage, usize), String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::snapshot_editor_image(state, expected_path, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        let loaded = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "No original image loaded".to_string())?;
+        if expected_path.is_some_and(|p| p != loaded.path) {
+            return Err("Load cancelled".to_string());
+        }
+        let generation = state.load_image_generation.load(Ordering::SeqCst);
+        Ok((loaded, generation))
+    }
+}
+
+/// Atomically snapshots `(original_image, load_image_generation)` for a queued
+/// preview worker job under the editor session lock.
+pub fn snapshot_preview_job_image(
+    state: &crate::app::state::AppState,
+    expected_generation: Option<usize>,
+    expected_path: Option<&str>,
+    expected_session_id: Option<u64>,
+) -> Result<(crate::app::state::LoadedImage, usize), String> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::snapshot_preview_job_image(
+            state,
+            expected_generation,
+            expected_path,
+            expected_session_id,
+        )
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = expected_session_id;
+        let loaded_guard = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let generation = state.load_image_generation.load(Ordering::SeqCst);
+        if expected_generation.is_some_and(|g| g != generation) {
+            return Err("Superseded or worker failed".to_string());
+        }
+        let loaded = loaded_guard
+            .as_ref()
+            .ok_or("No original image loaded")?
+            .clone();
+        drop(loaded_guard);
+        if expected_path.is_some_and(|p| p != loaded.path) {
+            return Err("Superseded or worker failed".to_string());
+        }
+        Ok((loaded, generation))
+    }
+}
+
+/// Atomically snapshots `(original_image.path, load_image_generation)` under
+/// the editor session lock for `pending_viewer_render`.
+pub fn snapshot_loaded_path_and_generation(
+    state: &crate::app::state::AppState,
+) -> Option<(String, usize)> {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::snapshot_loaded_path_and_generation(state)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let loaded_guard = state
+            .original_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = loaded_guard.as_ref().map(|loaded| loaded.path.clone())?;
+        let generation = state.load_image_generation.load(Ordering::SeqCst);
+        Some((path, generation))
+    }
+}
+
+/// Returns `true` when an in-flight editor preview / uncropped render is still
+/// allowed to publish for `(expected_generation, session_id)`.
+pub fn can_publish_editor_render(
+    state: &crate::app::state::AppState,
+    expected_generation: Option<usize>,
+    session_id: Option<u64>,
+) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::can_publish_editor_render(state, expected_generation, session_id)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = session_id;
+        expected_generation.is_none_or(|g| state.load_image_generation.load(Ordering::SeqCst) == g)
+    }
+}
+
+/// Removes an unusable cached `.pxy.dng` file so a failed proxy read/decode is
+/// treated as a cache miss and falls back to the original load path.
+pub fn invalidate_proxy_handle(handle: &ProxyHandle) {
+    invalidate_proxy_handle_with(handle, false);
+}
+
+/// Removes an unusable cached `.pxy.dng` file and, when `confirmed_invalid` is
+/// `true` (confirmed pixel/header decode failure, not a transient file-read
+/// error), records its `.noproxy` negative-cache marker so editor opens and
+/// background prefetch do not immediately re-download the broken preview.
+pub fn invalidate_proxy_handle_with(handle: &ProxyHandle, confirmed_invalid: bool) {
+    #[cfg(feature = "sync")]
+    {
+        let _ = rrcloud_core::transfer::invalidate_cached_stub_preview_reclaimed(
+            &handle.dng_path,
+            handle._open_file.as_deref(),
+            confirmed_invalid,
+        );
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (handle, confirmed_invalid);
+    }
+}
+
+/// Re-applies the Low-RAM runtime profile after `AppSettings` is saved (and at
+/// startup before background workers spawn). No-op when `sync` is off.
+pub fn on_settings_saved(app: &tauri::AppHandle, settings: &crate::app::settings::AppSettings) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::apply_profile(app, settings);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (app, settings);
+    }
+}
+
+/// Applies the Low-RAM WebKit cache model to the `"main"` webview window right
+/// after `setup()` builds it (Wry creates a dedicated `WebContext` for the
+/// window rather than sharing `WebContext::default()`). No-op when `sync` is off.
+pub fn on_main_window_built(app: &tauri::AppHandle, settings: &crate::app::settings::AppSettings) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::apply_main_window_profile(app, settings);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (app, settings);
+    }
+}
+
+/// Releases resident editor CPU/GPU buffers when leaving the editor for the
+/// library under Low-RAM mode, guarded by `editor_session_id`. No-op otherwise
+/// and when `sync` is off.
+pub fn leave_editor(app: &tauri::AppHandle, editor_session_id: Option<u64>) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::release_editor_memory(app, editor_session_id);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (app, editor_session_id);
+    }
+}
+
+/// Effective byte cap for `DecodedImageCache` (`default_bytes` unchanged when
+/// Low-RAM mode or `sync` is off).
+pub fn decoded_cache_budget_bytes(default_bytes: usize) -> usize {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::decoded_cache_budget_bytes(default_bytes)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        default_bytes
+    }
+}
+
+/// Hard-enforces the Low-RAM `DecodedImageCache` entry and byte limits after
+/// upstream's `evict` pass, which never drops the newest or the `current`
+/// entry (see `low_memory::enforce_decoded_cache_limits`). The one entry kept
+/// regardless is the frame the editor itself holds, recognised by `image_ptr`
+/// (the entry's `Arc::as_ptr`, `0` when compacted). Generic over the
+/// entry type because upstream's `DecodedEntry` is private. No-op when
+/// Low-RAM mode or `sync` is off.
+pub fn enforce_decoded_cache_limits<T>(
+    capacity: usize,
+    default_budget_bytes: usize,
+    items: &mut Vec<T>,
+    byte_size: impl Fn(&T) -> usize,
+    image_ptr: impl Fn(&T) -> usize,
+) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::enforce_decoded_cache_limits(
+            capacity,
+            default_budget_bytes,
+            items,
+            byte_size,
+            image_ptr,
+        );
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (items, capacity, default_budget_bytes, byte_size, image_ptr);
+    }
+}
+
+/// Caches a finished pristine decode for `get_or_decode_pristine`. Under
+/// Low-RAM mode a decode whose `cancel_token` was invalidated (editor teardown
+/// or a newer load) is returned but **not** cached, checked under the cache
+/// lock (see `low_memory::cache_pristine`). Otherwise, and with `sync` off,
+/// this is upstream's `cache_pristine`.
+pub fn cache_pristine(
+    state: &crate::app::state::AppState,
+    path_str: String,
+    fingerprint: Option<crate::render::cache_utils::DecodeFingerprint>,
+    image: image::DynamicImage,
+    exif: std::collections::HashMap<String, String>,
+    cancel_token: &Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)>,
+    is_editor_load: bool,
+) -> (
+    std::sync::Arc<image::DynamicImage>,
+    std::collections::HashMap<String, String>,
+) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::cache_pristine(
+            state,
+            path_str,
+            fingerprint,
+            image,
+            exif,
+            cancel_token,
+            is_editor_load,
+        )
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (cancel_token, is_editor_load);
+        crate::decode::image_loader::cache_pristine(state, path_str, fingerprint, image, exif)
+    }
+}
+
+/// Called on the preview worker thread after each editor / viewer preview
+/// job: under Low-RAM mode, re-clears the render buffers a job that outlived
+/// the editor teardown wrote back (see
+/// `low_memory::sweep_after_preview_job`). No-op otherwise and when `sync` is
+/// off.
+pub fn after_preview_job(state: &crate::app::state::AppState) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::sweep_after_preview_job(state);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = state;
+    }
+}
+
+/// Effective editor preview target resolution (`configured` unchanged when
+/// Low-RAM mode or `sync` is off).
+pub fn effective_preview_resolution(configured: u32) -> u32 {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::effective_preview_resolution(configured)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        configured
+    }
+}
+
+/// Effective thumbnail worker thread count (`configured` unchanged when
+/// Low-RAM mode or `sync` is off).
+pub fn effective_thumbnail_threads(configured: usize) -> usize {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::effective_thumbnail_threads(configured)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        configured
+    }
+}
+
+/// Whether thumbnail worker `worker_index` (`0..configured`) is active under
+/// the current memory profile (`worker 0` is always active; extra workers park
+/// on the queue condvar while Low-RAM mode is active and wake when toggled off).
+pub fn thumbnail_worker_enabled(worker_index: usize, configured: usize) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::thumbnail_worker_enabled(worker_index, configured)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (worker_index, configured);
+        true
+    }
+}
+
+/// Effective `(max_entries, max_bytes)` for `thumbnail_source_cache`.
+pub fn thumbnail_source_cache_limits(defaults: (usize, usize)) -> (usize, usize) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::thumbnail_source_cache_limits(defaults)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        defaults
+    }
+}
+
+/// Whether `thumbnail_source_cache` should admit a working image of
+/// `entry_bytes`. Under Low-RAM mode a single oversized working image
+/// (`entry_bytes > max_bytes`) is rejected outright; with Low-RAM Off (and when
+/// `sync` is off) upstream's single-entry admission policy stands (`max_entries
+/// > 0`), evicting older entries while still caching the active working image.
+pub fn admit_thumbnail_source(entry_bytes: usize, max_entries: usize, max_bytes: usize) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::admit_thumbnail_source(entry_bytes, max_entries, max_bytes)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (entry_bytes, max_bytes);
+        max_entries > 0
+    }
+}
+
+/// Effective `(lut_bytes, swatch_lut_bytes)` budgets for `LutCache`.
+pub fn lut_cache_budgets(defaults: (usize, usize)) -> (usize, usize) {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::lut_cache_budgets(defaults)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        defaults
+    }
+}
+
+/// Effective fraction of total RAM reserved by `MemoryBudget`.
+pub fn memory_budget_fraction(default_fraction: f64) -> f64 {
+    #[cfg(feature = "sync")]
+    {
+        crate::sync::low_memory::memory_budget_fraction(default_fraction)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        default_fraction
     }
 }
 
@@ -331,7 +980,7 @@ pub fn proxy_as_shot(proxy_bytes: &[u8]) -> Option<crate::decode::as_shot::AsSho
 
 /// The grid thumbnails for the cloud stub at `image_path`, surfaced into the
 /// webview thumbnail cache under the exact key the generator looks up
-/// (§3.5 thumb seeding): `Some((small, medium))` cache paths when the
+/// (§3.5 thumb seeding): `Some((small, medium, generation))` cache paths when the
 /// bucket's worker-generated `_small`/`_medium` JPEGs are (or could just
 /// now be) fetched for it, `None` when sync is off, the path is not a stub,
 /// the stub's content identity is unknown, or the preview worker has not
@@ -341,16 +990,178 @@ pub fn proxy_as_shot(proxy_bytes: &[u8]) -> Option<crate::decode::as_shot::AsSho
 pub fn stub_thumbnails(
     image_path: &Path,
     cache_thumbnails_dir: &Path,
-) -> Option<(PathBuf, PathBuf)> {
+    force_regenerate: bool,
+) -> Option<(PathBuf, PathBuf, Option<u64>)> {
     #[cfg(feature = "sync")]
     {
-        imp::stub_thumbnails(image_path, cache_thumbnails_dir)
+        imp::stub_thumbnails(image_path, cache_thumbnails_dir, force_regenerate)
     }
     #[cfg(not(feature = "sync"))]
     {
-        let _ = (image_path, cache_thumbnails_dir);
+        let _ = (image_path, cache_thumbnails_dir, force_regenerate);
         None
     }
+}
+
+/// Refreshes the durable `_medium.jpg` thumbnail's LRU mtime when `image_path`
+/// is a cloud stub served through the thumbnail worker's disk-cache hit path
+/// (`library/thumbnails.rs`). Fast no-op for non-stubs and when `sync` is off.
+/// Returns `true` for transient decode cancellations that must not be persisted
+/// in the video engine's `failed_stills` failure cache.
+pub fn is_transient_still_decode_error(error: &str) -> bool {
+    #[cfg(feature = "sync")]
+    {
+        error.eq_ignore_ascii_case("load cancelled") || error.contains("Load cancelled")
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Validates a thumbnail worker disk-cache hit on `medium_path` under the
+/// per-alias lock, refreshes any durable stub medium thumbnail mtime for
+/// `image_path`, and returns `(true, generation)` captured while holding the
+/// lock (or `(false, None)` if `medium_path` was unlinked concurrently).
+pub fn note_thumbnail_cache_hit(image_path: &Path, medium_path: &Path) -> (bool, Option<u64>) {
+    #[cfg(feature = "sync")]
+    {
+        imp::touch_stub_medium_thumb(image_path);
+        let generation = rrcloud_core::transfer::ensure_medium_alias_generation_value(medium_path);
+        (generation.is_some(), generation)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (image_path, medium_path);
+        (true, None)
+    }
+}
+
+/// Batch collector for `app::storage::prune_thumbnails` so normal disk-cache
+/// pruning retires each unlinked `*_medium.jpg` generation and seeded-alias
+/// record under its per-alias lock while emitting at most ONE batched
+/// `sync-medium-thumbnails-evicted` event to the webview per prune pass.
+#[derive(Default)]
+pub struct ThumbnailPruneBatch {
+    #[cfg(feature = "sync")]
+    evicted: Vec<rrcloud_core::transfer::EvictedMediumAlias>,
+}
+
+impl ThumbnailPruneBatch {
+    pub fn remove_file(&mut self, path: &Path) -> bool {
+        #[cfg(feature = "sync")]
+        {
+            let (removed, evicted) = imp::remove_cached_thumbnail_file_collect(path);
+            if let Some(ev) = evicted {
+                self.evicted.push(ev);
+            }
+            removed
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            std::fs::remove_file(path).is_ok()
+        }
+    }
+
+    pub fn finish(self) {
+        #[cfg(feature = "sync")]
+        {
+            imp::emit_collected_evicted_thumbnails(self.evicted);
+        }
+    }
+}
+
+/// Unlinks a single file from `$APPCACHE/thumbnails`, retiring its
+/// medium-thumbnail generation and any seeded-alias record under the per-alias
+/// lock when `path` is a `*_medium.jpg` entry.
+pub fn remove_cached_thumbnail_file(path: &Path) -> bool {
+    let mut batch = ThumbnailPruneBatch::default();
+    let removed = batch.remove_file(path);
+    batch.finish();
+    removed
+}
+
+/// Drops all in-memory medium-thumbnail generation and alias entries under
+/// `thumb_cache_dir` when the user clears the entire thumbnail disk cache.
+pub fn on_thumbnail_cache_cleared(thumb_cache_dir: &Path) {
+    #[cfg(feature = "sync")]
+    {
+        imp::on_thumbnail_cache_cleared(thumb_cache_dir);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = thumb_cache_dir;
+    }
+}
+
+pub fn touch_stub_medium_thumb(image_path: &Path) {
+    #[cfg(feature = "sync")]
+    {
+        imp::touch_stub_medium_thumb(image_path);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = image_path;
+    }
+}
+
+/// Atomically writes a locally rendered `$APPCACHE/thumbnails/<hash>_medium.jpg`
+/// via temp-sibling + rename under the per-alias lock so writing a
+/// hydrated/local medium thumbnail never truncates an old hardlink in place or
+/// races an eviction pass, clears any old stub-alias ownership record, and
+/// mints a generation token only after the atomic replacement succeeds.
+pub fn write_local_medium_thumbnail(
+    medium_path: &Path,
+    medium_data: &[u8],
+) -> std::io::Result<Option<u64>> {
+    #[cfg(feature = "sync")]
+    {
+        imp::write_local_medium_thumbnail(medium_path, medium_data).map(Some)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        write_medium_thumbnail_atomic(medium_path, medium_data).map(|()| None)
+    }
+}
+
+fn write_medium_thumbnail_atomic(medium_path: &Path, medium_data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = medium_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = medium_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "medium.jpg".to_owned());
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".rr.thumb-{name}-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = file.write_all(medium_data).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, medium_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// The raw `_medium.jpg` thumbnail bytes for the cloud stub at `image_path`
@@ -383,6 +1194,41 @@ pub fn ensure_local(path: &Path, reason: &str) -> std::io::Result<PathBuf> {
     {
         let _ = reason;
         Ok(path.to_path_buf())
+    }
+}
+
+/// "Pair with cloud" return on desktop (docs/CLOUD_SETUP.md §6). On Linux and
+/// Windows the OS hands the `rapidraw://auth-callback?...` redirect to the
+/// app by launching it again with the URL as an argument. The
+/// single-instance plugin forwards that argument list to the running
+/// instance, whose launch-request parser would take the URL for a file to
+/// open ("1 file could not be opened") while the pairing screen waits
+/// forever, because `on_open_url` only sees the arguments of the process it
+/// was registered in.
+///
+/// Called from the single-instance callback in `lib.rs` with the forwarded
+/// arguments: every callback URL is emitted to the webview as
+/// `rrcloud-pair-callback` (the same event the deep-link plugin's
+/// `on_open_url` forwarding uses, so the Sync settings screen finishes the
+/// pairing either way) and removed from the list that goes on to the
+/// launch-request parser. Forward-only, like the `setup()` hook: the URL is
+/// untrusted input and `sync_pair_complete` validates its `state`.
+///
+/// Without the `sync` feature the arguments pass through unchanged.
+pub fn take_pair_callbacks(app: &tauri::AppHandle, args: &[String]) -> Vec<String> {
+    #[cfg(feature = "sync")]
+    {
+        use tauri::Emitter;
+        let (callbacks, rest) = crate::sync::pairing::split_pair_callbacks(args);
+        for url in callbacks {
+            let _ = app.emit("rrcloud-pair-callback", url);
+        }
+        rest
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = app;
+        args.to_vec()
     }
 }
 
@@ -641,6 +1487,61 @@ pub fn original_dims_for((width, height): (u32, u32), proxy_scale: f32) -> (u32,
 /// develop (measured ~52 bytes per pixel transient on Mali) is what
 /// Android's low-memory killer reaps the foreground app for. When sync is
 /// off this is upstream's behaviour: always `true`.
+#[cfg(feature = "sync")]
+pub(crate) fn imp_resident_raw_exceeds_ram(path: &Path) -> bool {
+    imp::resident_raw_exceeds_available_ram(path)
+}
+
+#[cfg(feature = "sync")]
+pub(crate) fn imp_probe_header_pixels(path: &Path) -> Option<u64> {
+    imp::probe_header_pixel_count(path)
+}
+
+#[cfg(feature = "sync")]
+pub(crate) fn imp_available_memory_with(sys: Option<&mut sysinfo::System>) -> Option<u64> {
+    imp::available_memory_with(sys)
+}
+
+#[cfg(feature = "sync")]
+#[doc(hidden)]
+pub fn set_available_memory_override_for_tests(bytes: Option<u64>) {
+    imp::set_available_memory_override(bytes);
+}
+
+/// Checks before hydrating a cloud stub in `load_image` (after any smart
+/// preview attempt missed or failed) whether the stub's known journal
+/// dimensions would exceed available system memory to develop as a full RAW,
+/// returning a retryable error instead of downloading and OOM-terminating.
+/// Always `Ok(())` when `sync` is off.
+pub fn check_editor_stub_headroom(path: &Path) -> Result<(), String> {
+    #[cfg(feature = "sync")]
+    {
+        imp::check_editor_stub_headroom(path)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Checks before developing an uncached RAW in the editor (`get_or_decode_pristine`
+/// when `is_editor_load` is `true`, after any smart preview attempt missed or
+/// failed) whether its estimated GPU RAW develop peak fits in available system
+/// memory, returning a retryable error when it does not. Always `Ok(())` when
+/// `sync` is off.
+pub fn check_editor_decode_headroom(path: &Path) -> Result<(), String> {
+    #[cfg(feature = "sync")]
+    {
+        imp::check_editor_decode_headroom(path)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 pub fn preload_fits(path: &Path) -> bool {
     #[cfg(feature = "sync")]
     {
@@ -664,6 +1565,44 @@ mod imp {
     /// Measured on a Pixel 10a (Mali-G715, Vulkan): a 6048x4032 NEF took
     /// RSS from 756 MB to 2016 MB, about 52 bytes per pixel; rounded up.
     const GPU_DEVELOP_BYTES_PER_PIXEL: u64 = 56;
+
+    static AVAILABLE_MEMORY_OVERRIDE_BYTES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(u64::MAX);
+
+    pub(crate) fn set_available_memory_override(bytes: Option<u64>) {
+        AVAILABLE_MEMORY_OVERRIDE_BYTES.store(
+            bytes.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    pub(crate) fn available_memory_with(sys: Option<&mut sysinfo::System>) -> Option<u64> {
+        let ovr = AVAILABLE_MEMORY_OVERRIDE_BYTES.load(std::sync::atomic::Ordering::SeqCst);
+        if ovr != u64::MAX {
+            return Some(ovr);
+        }
+        if let Some(sys) = sys {
+            sys.refresh_memory();
+            return Some(sys.available_memory());
+        }
+        let mut owned = sysinfo::System::new().ok()?;
+        owned.refresh_memory();
+        Some(owned.available_memory())
+    }
+
+    fn available_memory_bytes() -> Option<u64> {
+        available_memory_with(None)
+    }
+
+    fn format_headroom_error(path: &Path, pixels: u64, available_bytes: u64) -> String {
+        let needed_mb = pixels.saturating_mul(GPU_DEVELOP_BYTES_PER_PIXEL) / (1024 * 1024);
+        let avail_mb = available_bytes / (1024 * 1024);
+        let mp = (pixels as f64) / 1_000_000.0;
+        format!(
+            "Not enough available memory to develop full RAW '{}' ({mp:.1} MP needs ~{needed_mb} MB, {avail_mb} MB available). Wait for its smart preview or free memory and try again.",
+            path.display()
+        )
+    }
 
     /// Pure budget rule behind [`preload_fits`]: a background develop may
     /// start only when its measured peak fits in the memory the OS reports
@@ -694,7 +1633,16 @@ mod imp {
         Some(width as u64 * height as u64)
     }
 
+    pub(crate) fn probe_header_pixel_count(path: &Path) -> Option<u64> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| header_pixel_count(path)))
+            .ok()
+            .flatten()
+    }
+
     pub fn preload_fits(path: &Path) -> bool {
+        if crate::sync::low_memory::is_active() {
+            return false;
+        }
         // A cloud placeholder (iCloud dataless file, Immich placeholder,
         // sync stub) must not be touched here: reading it could hydrate it
         // and block the preload worker. Let upstream's own
@@ -708,24 +1656,19 @@ mod imp {
         // rawler asserts on some malformed headers even in a dry run; a
         // panic here would take the single preloader thread with it (the
         // real decode runs under upstream's own `catch_unwind`).
-        let probed =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| header_pixel_count(path)));
-        let Some(pixels) = probed.unwrap_or(None) else {
+        let Some(pixels) = probe_header_pixel_count(path) else {
             return true;
         };
-        // sysinfo 0.40: `System::new` is fallible on unsupported platforms;
-        // without a reading the preload is simply allowed (upstream behaviour).
-        let Ok(mut sys) = sysinfo::System::new() else {
+        let Some(available) = available_memory_bytes() else {
             return true;
         };
-        sys.refresh_memory();
-        let fits = develop_fits(pixels, sys.available_memory());
+        let fits = develop_fits(pixels, available);
         if !fits {
             log::info!(
                 "preload: skipping '{}' ({} MP) — would not fit in {} MB available",
                 path.display(),
                 pixels / 1_000_000,
-                sys.available_memory() / (1024 * 1024)
+                available / (1024 * 1024)
             );
         }
         fits
@@ -854,6 +1797,69 @@ mod imp {
         global_manager().and_then(|mgr| mgr.proxy_handle(path))
     }
 
+    /// True when `path` is a resident file whose full-resolution GPU RAW
+    /// develop peak would exceed currently available system memory.
+    pub(crate) fn resident_raw_exceeds_available_ram(path: &Path) -> bool {
+        if !crate::decode::formats::is_raw_file(path)
+            || crate::library::file_ops::is_cloud_placeholder(path)
+        {
+            return false;
+        }
+        let Some(pixels) = probe_header_pixel_count(path) else {
+            return false;
+        };
+        let Some(available) = available_memory_bytes() else {
+            return false;
+        };
+        !develop_fits(pixels, available)
+    }
+
+    pub fn check_editor_stub_headroom(path: &Path) -> Result<(), String> {
+        if !crate::decode::formats::is_raw_file(path) {
+            return Ok(());
+        }
+        let Some(mgr) = global_manager() else {
+            return Ok(());
+        };
+        let Some((w, h)) = mgr.stub_recorded_dimensions(path) else {
+            return Ok(());
+        };
+        let Some(available) = available_memory_bytes() else {
+            return Ok(());
+        };
+        let pixels = (w as u64).saturating_mul(h as u64);
+        if !develop_fits(pixels, available) {
+            return Err(format_headroom_error(path, pixels, available));
+        }
+        Ok(())
+    }
+
+    pub fn check_editor_decode_headroom(path: &Path) -> Result<(), String> {
+        if !crate::decode::formats::is_raw_file(path)
+            || crate::library::file_ops::is_cloud_placeholder(path)
+        {
+            return Ok(());
+        }
+        let Some(pixels) = probe_header_pixel_count(path) else {
+            return Ok(());
+        };
+        let Some(available) = available_memory_bytes() else {
+            return Ok(());
+        };
+        if !develop_fits(pixels, available) {
+            return Err(format_headroom_error(path, pixels, available));
+        }
+        Ok(())
+    }
+
+    pub fn editor_proxy_handle(
+        path: &Path,
+        load: Option<&super::EditorLoadToken>,
+    ) -> Option<super::ProxyHandle> {
+        let mgr = global_manager()?;
+        mgr.editor_proxy_handle_auto(path, load)
+    }
+
     pub fn stub_as_shot(path: &Path) -> Option<crate::decode::as_shot::AsShot> {
         // §4.4: a stub has no readable original, so its as-shot inputs come
         // from its smart preview. No proxy (editing it hydrates first): the
@@ -905,11 +1911,86 @@ mod imp {
     pub fn stub_thumbnails(
         image_path: &Path,
         cache_thumbnails_dir: &Path,
-    ) -> Option<(PathBuf, PathBuf)> {
+        force_regenerate: bool,
+    ) -> Option<(PathBuf, PathBuf, Option<u64>)> {
         // §3.5 thumb seeding for cloud stubs: link (fetching on demand) the
         // bucket's thumbs into the webview cache. No configured manager ⇒
         // `None`, so the generator's placeholder path is unchanged.
-        global_manager().and_then(|mgr| mgr.stub_thumbnails(image_path, cache_thumbnails_dir))
+        global_manager().and_then(|mgr| {
+            mgr.stub_thumbnails_with(image_path, cache_thumbnails_dir, force_regenerate)
+        })
+    }
+
+    pub fn touch_stub_medium_thumb(image_path: &Path) {
+        if let Some(mgr) = global_manager() {
+            mgr.touch_stub_medium_thumb(image_path);
+        }
+    }
+
+    pub fn write_local_medium_thumbnail(
+        medium_path: &Path,
+        medium_data: &[u8],
+    ) -> std::io::Result<u64> {
+        rrcloud_core::transfer::with_medium_alias_lock(medium_path, || {
+            super::write_medium_thumbnail_atomic(medium_path, medium_data)?;
+            if let Some(mgr) = global_manager() {
+                mgr.clear_seeded_medium_alias_locked(medium_path);
+            } else {
+                rrcloud_core::transfer::clear_seeded_medium_alias_locked(None, medium_path);
+            }
+            Ok(rrcloud_core::transfer::bump_medium_alias_generation_locked(
+                medium_path,
+            ))
+        })
+    }
+
+    pub fn remove_cached_thumbnail_file_collect(
+        path: &Path,
+    ) -> (bool, Option<rrcloud_core::transfer::EvictedMediumAlias>) {
+        let is_medium = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("_medium.jpg"));
+        if !is_medium {
+            return (std::fs::remove_file(path).is_ok(), None);
+        }
+        rrcloud_core::transfer::with_medium_alias_lock(path, || {
+            let removed = match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return (false, None),
+            };
+            let generation = rrcloud_core::transfer::retire_medium_alias_generation_locked(path);
+            let image_path = if let Some(mgr) = global_manager() {
+                mgr.take_seeded_medium_alias_locked(path)
+            } else {
+                rrcloud_core::transfer::clear_seeded_medium_alias_locked(None, path);
+                None
+            };
+            let evicted = removed.then(|| rrcloud_core::transfer::EvictedMediumAlias {
+                alias_path: path.to_path_buf(),
+                image_path,
+                generation,
+            });
+            (removed, evicted)
+        })
+    }
+
+    pub fn emit_collected_evicted_thumbnails(
+        evicted: Vec<rrcloud_core::transfer::EvictedMediumAlias>,
+    ) {
+        if !evicted.is_empty()
+            && let Some(mgr) = global_manager()
+        {
+            mgr.emit_evicted_medium_aliases(evicted);
+        }
+    }
+
+    pub fn on_thumbnail_cache_cleared(thumb_cache_dir: &Path) {
+        if let Some(mgr) = global_manager() {
+            mgr.clear_seeded_medium_aliases_under(thumb_cache_dir);
+        }
+        rrcloud_core::transfer::clear_medium_alias_registry_under(thumb_cache_dir);
     }
 
     pub fn stub_medium_thumb_bytes(image_path: &Path) -> Option<Vec<u8>> {

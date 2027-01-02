@@ -162,10 +162,7 @@ pub fn run() {
     {
         if !is_headless {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-                log::info!(
-                    "New instance launched with args: {:?}. Focusing main window.",
-                    argv
-                );
+                log::info!("New instance launched. Focusing main window.");
                 if let Some(window) = app.get_webview_window("main") {
                     if let Err(e) = window.unminimize() {
                         log::error!("Failed to unminimize window: {}", e);
@@ -175,7 +172,8 @@ pub fn run() {
                     }
                 }
 
-                let forwarded_args = argv.get(1..).unwrap_or(&[]);
+                let forwarded_args =
+                    &crate::sync::hooks::take_pair_callbacks(app, argv.get(1..).unwrap_or(&[]));
                 emit_launch_request(
                     app,
                     resolve_gui_launch_paths(
@@ -347,6 +345,7 @@ pub fn run() {
                 let cache_size = settings.image_cache_size.unwrap_or(5) as usize;
                 state.decoded_image_cache.lock().unwrap().set_capacity(cache_size);
             }
+            crate::sync::hooks::on_settings_saved(&app_handle, &settings);
             crate::app::storage::apply_cache_limits(&settings);
 
             let backend =
@@ -481,6 +480,7 @@ pub fn run() {
             }
 
             let window = window_builder.build().expect("Failed to build window");
+            crate::sync::hooks::on_main_window_built(&app_handle, &settings);
 
             #[cfg(not(target_os = "android"))]
             app::settings::apply_saved_ui_scale(&window, &settings);
@@ -663,8 +663,20 @@ pub fn run() {
             merge_session: Arc::new(Mutex::new(None)),
             merge_generation: Arc::new(AtomicU64::new(0)),
             indexing_task_handle: Mutex::new(None),
-            lut_cache: Mutex::new(LutCache::new(LUT_CACHE_BUDGET_BYTES)),
-            swatch_lut_cache: Mutex::new(LutCache::new(SWATCH_LUT_CACHE_BUDGET_BYTES)),
+            lut_cache: Mutex::new(LutCache::new(
+                crate::sync::hooks::lut_cache_budgets((
+                    LUT_CACHE_BUDGET_BYTES,
+                    SWATCH_LUT_CACHE_BUDGET_BYTES,
+                ))
+                .0,
+            )),
+            swatch_lut_cache: Mutex::new(LutCache::new(
+                crate::sync::hooks::lut_cache_budgets((
+                    LUT_CACHE_BUDGET_BYTES,
+                    SWATCH_LUT_CACHE_BUDGET_BYTES,
+                ))
+                .1,
+            )),
             pending_open_paths: Mutex::new(Vec::new()),
             open_generation: AtomicUsize::new(0),
             pending_edit_session: Mutex::new(None),
@@ -678,7 +690,7 @@ pub fn run() {
             uncropped_source_cache: Mutex::new(HashMap::new()),
             thumbnail_source_cache: Mutex::new(HashMap::new()),
             load_image_generation: Arc::new(AtomicUsize::new(0)),
-            image_load_epoch: AtomicUsize::new(0),
+            image_load_epoch: Arc::new(AtomicUsize::new(0)),
             full_warped_cache: Mutex::new(None),
             full_warped_build_lock: Mutex::new(()),
             lazy_mask_source_cache: Mutex::new(None),
@@ -691,7 +703,9 @@ pub fn run() {
             decode_flights: Default::default(),
             image_preloader: Default::default(),
             thumbnail_manager: ThumbnailManager::new(),
-            memory_budget: crate::app::memory_budget::MemoryBudget::from_total_ram(0.6),
+            memory_budget: crate::app::memory_budget::MemoryBudget::from_total_ram(
+                crate::sync::hooks::memory_budget_fraction(0.6),
+            ),
             metadata_manager: MetadataManager::new(),
             disks_cache: Mutex::new(None),
             disks_cache_refreshing: AtomicBool::new(false),
@@ -900,6 +914,8 @@ pub fn run() {
             sync::commands::sync_resolve_conflict,
             #[cfg(feature = "sync")]
             sync::commands::sync_flush_path,
+            #[cfg(feature = "sync")]
+            sync::commands::sync_next_editor_epoch,
             #[cfg(feature = "sync")]
             sync::commands::sync_retire_device,
             #[cfg(feature = "sync")]

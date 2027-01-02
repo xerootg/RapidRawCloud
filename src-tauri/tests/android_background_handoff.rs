@@ -620,7 +620,11 @@ fn stub_medium_thumb_bytes_serves_present_thumb_and_returns_none_when_absent() {
     )
     .expect("write durable medium thumb");
     std::fs::write(
-        thumbs_dir.join(format!("{}.nothumb", jpg_cid.as_str())),
+        rrcloud_core::transfer::stub_thumb_missing_marker(
+            &thumbs_dir,
+            &jpg_cid,
+            rrcloud_core::keys::ThumbSize::Medium,
+        ),
         b"",
     )
     .expect("write nothumb marker");

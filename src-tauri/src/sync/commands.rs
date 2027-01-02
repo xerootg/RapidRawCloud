@@ -56,6 +56,10 @@ pub struct SyncStatusDto {
     pub device_id: Option<String>,
     /// The shared device registry (§2.10) for the settings device panel.
     pub peer_devices: Vec<PeerDevice>,
+    /// Whether the Low-RAM / Chromebook runtime profile is currently active.
+    pub low_memory_active: bool,
+    /// Whether hardware auto-detection recommends Low-RAM mode on this device.
+    pub low_memory_auto_detected: bool,
 }
 
 // ===== testable command cores (no Tauri types) ============================
@@ -85,6 +89,8 @@ pub fn status_core(manager: &SyncManager, credentials_configured: bool) -> SyncS
         credentials_configured,
         device_id: manager.device_id(),
         peer_devices: manager.peer_devices(),
+        low_memory_active: crate::sync::low_memory::is_active(),
+        low_memory_auto_detected: crate::sync::low_memory::auto_detected(),
     }
 }
 
@@ -421,12 +427,42 @@ pub async fn sync_retire_device(
 
 /// §3.7 editor-hold flush hint: the webview calls this at the three
 /// `debouncedSave` flush points so the editor-open path's queued sidecar is
-/// admitted promptly on image-switch / back-to-library. Advisory (the P1
-/// admission policy already quiesces every dirty item), so it is best-effort
-/// and never fails.
+/// admitted promptly on image-switch / back-to-library. When `leave_editor` is
+/// `Some(true)` (leaving the Editor back to the Library), Low-RAM mode also
+/// releases resident editor CPU/GPU buffers on a blocking worker thread so GPU
+/// render locks never stall the main window's Library transition.
 #[tauri::command]
-pub fn sync_flush_path(path: String, state: State<'_, AppState>) {
-    state.sync_manager.note_flush_hint(&PathBuf::from(path));
+pub async fn sync_flush_path(
+    path: Option<String>,
+    leave_editor: Option<bool>,
+    editor_session_id: Option<u64>,
+    app: AppHandle,
+) -> Result<(), String> {
+    use tauri::Manager;
+    tokio::task::spawn_blocking(move || {
+        if let Some(path) = path.filter(|p| !p.is_empty())
+            && let Some(state) = app.try_state::<AppState>()
+        {
+            state.sync_manager.note_flush_hint(&PathBuf::from(path));
+        }
+        if leave_editor == Some(true) {
+            crate::sync::hooks::leave_editor(&app, editor_session_id);
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Allocates a fresh webview session epoch for `EDITOR_SESSION_GATE` on
+/// `"main"` window boot or reload so restarted local session counters never
+/// fall below a prior webview's high-water mark and pre-reload requests cannot
+/// publish. Secondary windows (such as `"viewer"`) never advance the epoch.
+#[tauri::command]
+pub fn sync_next_editor_epoch(window: tauri::WebviewWindow, state: State<'_, AppState>) -> u64 {
+    if window.label() != "main" {
+        return crate::sync::low_memory::current_editor_session_epoch();
+    }
+    crate::sync::low_memory::next_editor_session_epoch(&state)
 }
 
 /// Kicks a wholeness reconcile (§3.5) — the settings "Verify library" action.

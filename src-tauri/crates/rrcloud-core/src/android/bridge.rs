@@ -49,8 +49,9 @@ mod imp {
     use crate::semhash::ContentId;
     use crate::state::{StateError, SyncDb};
     use crate::transfer::{
-        probe_backend, pump_downloads, pump_stub_thumbs, pump_uploads, repair_stub_state_drift,
-        stored_backend_profile, stub_pending_originals_bounded, CancelFlag, TransferConfig,
+        enforce_preview_store_budget, probe_backend, pump_downloads, pump_stub_thumbs_budgeted,
+        pump_uploads, repair_stub_state_drift, stored_backend_profile,
+        stub_pending_originals_bounded, CancelFlag, TransferConfig,
     };
     use crate::worker::mint_worker_device_id;
 
@@ -83,11 +84,48 @@ mod imp {
         bucket: String,
         #[serde(default)]
         region: String,
+        /// `sync.previewBudgetGb` (`app_settings::SyncSettings
+        /// ::preview_budget_gb`, §3.5 / §4.3): the cap on the durable
+        /// smart-preview + medium-thumb store this cycle writes into. The
+        /// default must stay equal to the app's
+        /// `default_preview_budget_gb` — a `settings.json` written before
+        /// the setting existed has no such key on either side.
+        #[serde(default = "default_preview_budget_gb", rename = "previewBudgetGb")]
+        preview_budget_gb: u32,
+        /// `sync.previewPrefetchMonths` (`app_settings::SyncSettings
+        /// ::preview_prefetch_months`, §4.3): how many of the most recent
+        /// months get their unpinned `_medium.jpg` thumbs fetched in the
+        /// background (`0` = pinned only). The default must stay equal to
+        /// the app's `default_preview_prefetch_months`, for the same reason
+        /// as `preview_budget_gb` above.
+        #[serde(
+            default = "default_preview_prefetch_months",
+            rename = "previewPrefetchMonths"
+        )]
+        preview_prefetch_months: u32,
+    }
+
+    /// Mirrors `app_settings::default_preview_budget_gb` (kept in sync by
+    /// hand, like the struct above).
+    fn default_preview_budget_gb() -> u32 {
+        10
+    }
+
+    /// Mirrors `app_settings::default_preview_prefetch_months` (kept in sync
+    /// by hand, like the struct above).
+    fn default_preview_prefetch_months() -> u32 {
+        12
     }
 
     impl AndroidSyncSettings {
         fn is_usable(&self) -> bool {
             self.enabled && !self.endpoint.is_empty() && !self.bucket.is_empty()
+        }
+
+        /// `preview_budget_gb` in bytes — the same arithmetic as the
+        /// foreground cycle's `SyncManager::preview_budget_bytes`.
+        fn preview_budget_bytes(&self) -> u64 {
+            (self.preview_budget_gb as u64).saturating_mul(1024 * 1024 * 1024)
         }
     }
 
@@ -401,11 +439,36 @@ mod imp {
         bucket: &str,
         root: PathBuf,
         thumbs_dir: PathBuf,
+        previews_dir: PathBuf,
+        preview_budget_bytes: u64,
+        preview_prefetch_months: u32,
         budget: CycleBudget,
         cancel: CancelFlag,
     ) -> Result<(), String> {
         arm_budget_cancel(budget, cancel.clone());
         let stopped = || cancel.is_cancelled() || budget.is_expired(now_ms());
+        let enforce_local_preview_budget = || {
+            let no_extra = std::collections::HashSet::new();
+            if let Err(e) = enforce_preview_store_budget(
+                db,
+                &previews_dir,
+                &thumbs_dir,
+                preview_budget_bytes,
+                &no_extra,
+            ) {
+                log::warn!("preview store eviction: {e}");
+                let _ = crate::transfer::prune_orphaned_medium_aliases(&thumbs_dir, &previews_dir);
+            }
+        };
+
+        if stopped() {
+            return Ok(());
+        }
+
+        // Enforce `preview_budget_gb` before the first network operation so a
+        // reduced budget reclaims local disk space even if a request fails or
+        // the WorkManager window expires early.
+        enforce_local_preview_budget();
 
         if stopped() {
             return Ok(());
@@ -546,7 +609,31 @@ mod imp {
         // the cloud badge) instead of a blank tile. Runs BEFORE the download
         // pump: it is a handful of tiny GETs, and the pump may spend the rest
         // of the window on pinned originals.
-        match pump_stub_thumbs(db, s3, bucket, &thumbs_dir, &cancel, STUB_THUMBS_PER_CYCLE).await {
+        //
+        // Budget-aware, with the SAME admission policy as the foreground
+        // cycle (`sync::manager`): `_small` grid tiles are always fetched,
+        // unpinned `_medium` thumbs only while the store shared with the
+        // smart previews has `preview_budget_gb` headroom. Both cycles write
+        // the one durable thumb store, so an unbudgeted pump here would
+        // refill the medium thumbs the foreground LRU just evicted while the
+        // UI is closed — including at a budget of zero.
+        //
+        // The §4.3 recency window is part of that policy: unpinned medium
+        // thumbs are fetched only for the `previewPrefetchMonths` most recent
+        // months (none at `0`), so a background cycle cannot spend the shared
+        // budget on the whole library's medium tiles. Small tiles ignore it.
+        match pump_stub_thumbs_budgeted(
+            db,
+            s3,
+            bucket,
+            &thumbs_dir,
+            Some((&previews_dir, preview_budget_bytes)),
+            Some((preview_prefetch_months, now_ms().div_euclid(1000))),
+            &cancel,
+            STUB_THUMBS_PER_CYCLE,
+        )
+        .await
+        {
             Ok(s) => {
                 if !s.fetched.is_empty() || s.not_published > 0 {
                     log::info!(
@@ -564,6 +651,16 @@ mod imp {
                 first_error.get_or_insert(format!("stub thumb pass failed: {e}"));
             }
         }
+
+        if stopped() {
+            return first_error.map_or(Ok(()), Err);
+        }
+
+        // Re-check `preview_budget_gb` after the thumbnail pump to account for
+        // newly fetched medium tiles and any pin updates applied during catch-up;
+        // `enforce_preview_store_budget` already prunes orphaned medium aliases
+        // on success, with standalone pruning kept only as an error fallback.
+        enforce_local_preview_budget();
 
         if stopped() {
             return first_error.map_or(Ok(()), Err);
@@ -689,12 +786,20 @@ mod imp {
         // background cycle fetches is exactly what the grid links on its
         // next look.
         let thumbs_dir = state_dir.join("thumbs");
+        // The durable smart-preview store, `<state_dir>/previews` — the
+        // host app's `SyncManager::preview_store_dir`
+        // (`app_data_dir/rrcloud/previews`). Read here only to measure what
+        // `preview_budget_gb` already holds; this cycle fetches no proxies.
+        let previews_dir = state_dir.join("previews");
         let outcome = runtime.block_on(run_bounded_cycle(
             &db,
             &s3,
             &settings.bucket,
             root,
             thumbs_dir,
+            previews_dir,
+            settings.preview_budget_bytes(),
+            settings.preview_prefetch_months,
             budget,
             cancel,
         ));

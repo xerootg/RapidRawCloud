@@ -135,6 +135,18 @@ pub fn build_authorize_url(
     Ok(url.to_string())
 }
 
+/// Splits launch arguments forwarded by the single-instance plugin into
+/// pairing callback URLs and everything else, preserving order. On Linux and
+/// Windows the OS delivers the redirect by launching the app again with the
+/// URL as an argument; `hooks::take_pair_callbacks` uses this to route the URL
+/// to the pairing screen instead of the file-open parser. Matches on the same
+/// prefix as the deep-link forwarding in `lib.rs` `setup()`.
+pub fn split_pair_callbacks(args: &[String]) -> (Vec<String>, Vec<String>) {
+    args.iter()
+        .cloned()
+        .partition(|arg| arg.starts_with(REDIRECT_URI))
+}
+
 /// Parse `rapidraw://auth-callback?...` into `(code, state)`. Surfaces the
 /// provider's `error`/`error_description` (e.g. the user hit "Deny").
 pub fn parse_callback(callback_url: &str) -> Result<(String, String), String> {
@@ -173,6 +185,7 @@ pub fn merge_cloud_sync(local: &SyncSettings, cloud: &SyncSettings) -> SyncSetti
     let mut merged = cloud.clone();
     merged.auto_watch_dcim = local.auto_watch_dcim;
     merged.watched_media_buckets = local.watched_media_buckets.clone();
+    merged.low_memory_mode = local.low_memory_mode;
     merged
 }
 
@@ -301,10 +314,22 @@ pub async fn sync_pair_begin(discovery_url: String, app: AppHandle) -> Result<St
     Ok(authorize_url)
 }
 
+/// Result returned by [`sync_pair_complete`] once credentials and settings have
+/// been persisted: carries `reconfigure_error` separately so the webview always
+/// reconciles the newly saved `sync` settings into its save queue even when the
+/// live engine rejected reconfiguration.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairCompleteOutcome {
+    pub sync: SyncSettings,
+    pub reconfigure_error: Option<String>,
+}
+
 /// Completes a pair flow from the `rapidraw://auth-callback?...` URL the
 /// deep link delivered: code exchange (PKCE), config fetch, then apply —
 /// credentials into the platform store, settings persisted, and the engine
-/// reconfigured. Returns the applied [`SyncSettings`] so the UI can refresh.
+/// reconfigured. Returns the applied [`SyncSettings`] (plus any post-save
+/// reconfiguration error) so the UI and settings queue always reconcile.
 ///
 /// If no library folder is open yet, settings + credentials are still fully
 /// applied and the engine picks them up when a library opens — the returned
@@ -315,7 +340,7 @@ pub async fn sync_pair_complete(
     callback_url: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<SyncSettings, String> {
+) -> Result<PairCompleteOutcome, String> {
     let (code, cb_state) = parse_callback(&callback_url)?;
     let pending = PENDING
         .lock()
@@ -406,6 +431,7 @@ pub async fn sync_pair_complete(
         .cloned()
         .or_else(|| app_settings.last_root_path.clone())
         .map(std::path::PathBuf::from);
+    let mut reconfigure_error = None;
     if let Some(sync_root) = sync_root {
         let state_dir = app
             .path()
@@ -427,19 +453,23 @@ pub async fn sync_pair_complete(
             // raced the half-hourly SyncCycleWorker and the UI showed a
             // scary "state db is already open in another process" even
             // though the pair had succeeded. Any OTHER configure failure
-            // (bad endpoint, unwritable state dir, ...) still surfaces.
+            // (bad endpoint, unwritable state dir, ...) still surfaces
+            // alongside `applied_sync` so the webview reconciles saved state.
             if e.contains("already open in another process") {
                 log::warn!(
                     "pair: configure deferred (state db busy — a background \
                      sync cycle holds it); settings + credentials applied: {e}"
                 );
             } else {
-                return Err(e);
+                reconfigure_error = Some(e);
             }
         }
     }
 
-    Ok(applied_sync)
+    Ok(PairCompleteOutcome {
+        sync: applied_sync,
+        reconfigure_error,
+    })
 }
 
 #[cfg(test)]
@@ -527,6 +557,22 @@ mod tests {
     }
 
     #[test]
+    fn callback_urls_are_taken_out_of_the_launch_arguments() {
+        let args: Vec<String> = [
+            "/photos/a.nef",
+            "rapidraw://auth-callback?code=abc&state=xyz",
+            "rapidraw://other",
+            "/photos/b.nef",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (callbacks, rest) = split_pair_callbacks(&args);
+        assert_eq!(callbacks, ["rapidraw://auth-callback?code=abc&state=xyz"]);
+        assert_eq!(rest, ["/photos/a.nef", "rapidraw://other", "/photos/b.nef"]);
+    }
+
+    #[test]
     fn merge_cloud_sync_preserves_device_local_dcim_fields() {
         // User decision (2026-10-07): a camera-roll watch list is a
         // per-device fact; pairing must never push one device's folders
@@ -535,6 +581,7 @@ mod tests {
             endpoint: "http://old.local".into(),
             auto_watch_dcim: true,
             watched_media_buckets: vec!["Camera".into(), "158ND750".into()],
+            low_memory_mode: Some(true),
             ..SyncSettings::default()
         };
 
@@ -547,6 +594,7 @@ mod tests {
             // choices) — they must not matter.
             auto_watch_dcim: false,
             watched_media_buckets: vec!["SomeoneElsesFolder".into()],
+            low_memory_mode: Some(false),
             ..SyncSettings::default()
         };
 
@@ -557,6 +605,7 @@ mod tests {
         // Device-local fields preserved verbatim:
         assert!(merged.auto_watch_dcim);
         assert_eq!(merged.watched_media_buckets, vec!["Camera", "158ND750"]);
+        assert_eq!(merged.low_memory_mode, Some(true));
     }
 
     #[test]

@@ -5,6 +5,14 @@ import { AppSettings } from '../types/settings';
 import { SupportedTypes } from '../types/library';
 import { Invokes } from '../types/invokes';
 import { DEFAULT_THEME_ID } from '../utils/themes';
+import {
+  enqueueSettingsTask,
+  setCommittedAppSettings,
+  SettingsUpdater,
+  stageSettingsUpdate,
+  stampSettingsSnapshot,
+  stripSearchCriteria,
+} from '../utils/settingsQueue';
 
 interface SettingsState {
   appSettings: AppSettings | null;
@@ -17,7 +25,7 @@ interface SettingsState {
   setAppSettings: (settings: AppSettings | null) => void;
   setTheme: (theme: string) => void;
   setSupportedTypes: (types: SupportedTypes | null) => void;
-  handleSettingsChange: (newSettings: AppSettings) => Promise<void>;
+  handleSettingsChange: (update: SettingsUpdater) => Promise<void>;
 }
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
@@ -34,29 +42,59 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
-  setAppSettings: (settings) => set({ appSettings: settings }),
+  setAppSettings: (settings) => {
+    set({ appSettings: setCommittedAppSettings(stampSettingsSnapshot(settings)) });
+  },
 
   setTheme: (theme) => set({ theme }),
 
   setSupportedTypes: (types) => set({ supportedTypes: types }),
 
-  handleSettingsChange: async (newSettings: AppSettings) => {
-    if (!newSettings) {
+  handleSettingsChange: async (update: SettingsUpdater) => {
+    if (!update) {
       console.error('handleSettingsChange was called with null settings. Aborting save operation.');
       return;
     }
 
-    if (newSettings.theme && newSettings.theme !== get().theme) {
-      set({ theme: newSettings.theme });
+    const staged = stageSettingsUpdate(get().appSettings, update);
+    if (!staged) return;
+
+    if (staged.optimistic) {
+      if (staged.optimistic.theme && staged.optimistic.theme !== get().theme) {
+        set({ theme: staged.optimistic.theme });
+      }
+      set({ appSettings: staged.optimistic });
     }
 
-    const { searchCriteria: _searchCriteria, ...settingsToSave } = newSettings as any;
-    set({ appSettings: newSettings });
-
-    try {
-      await invoke(Invokes.SaveSettings, { settings: settingsToSave });
-    } catch (err) {
-      console.error('Failed to save settings:', err);
-    }
+    await enqueueSettingsTask(async () => {
+      const nextCommitted = staged.computeNextCommitted();
+      if (!nextCommitted) {
+        const reconciled = staged.discardPending();
+        if (reconciled) {
+          set({ appSettings: reconciled });
+        }
+        return;
+      }
+      const settingsToSave = stripSearchCriteria(nextCommitted) as any;
+      try {
+        await invoke(Invokes.SaveSettings, { settings: settingsToSave });
+        const reconciled = staged.markCommitted(nextCommitted);
+        if (reconciled) {
+          if (reconciled.theme && reconciled.theme !== get().theme) {
+            set({ theme: reconciled.theme });
+          }
+          set({ appSettings: reconciled });
+        }
+      } catch (err) {
+        console.error('Failed to save settings:', err);
+        const reconciled = staged.retainAsUnsavedDraft();
+        if (reconciled) {
+          if (reconciled.theme && reconciled.theme !== get().theme) {
+            set({ theme: reconciled.theme });
+          }
+          set({ appSettings: reconciled });
+        }
+      }
+    });
   },
 }));

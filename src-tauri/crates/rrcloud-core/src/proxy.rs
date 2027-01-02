@@ -780,10 +780,465 @@ fn requantize_color_matrix(c: f32) -> f32 {
 /// [`PROXY_SOFTWARE_TAG`] (§4.2 step 7), the marker the load path keys the
 /// `(apply_ungamma=false, apply_calibration=true)` pin on.
 pub fn read_software_tag(dng_bytes: &[u8]) -> Option<String> {
-    let reader = GenericTiffReader::new_with_buffer(dng_bytes, 0, 0, None).ok()?;
-    reader
-        .get_entry(TiffCommonTag::Software)
-        .and_then(|e| e.value.as_string().cloned())
+    if dng_bytes.is_empty() {
+        return None;
+    }
+    std::panic::catch_unwind(|| {
+        let reader = GenericTiffReader::new_with_buffer(dng_bytes, 0, 0, None).ok()?;
+        reader
+            .get_entry(TiffCommonTag::Software)
+            .and_then(|e| e.value.as_string().cloned())
+    })
+    .ok()
+    .flatten()
+}
+
+fn jpeg_sof_dimensions(buf: &[u8]) -> Option<(u32, u32, u8)> {
+    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < buf.len() && buf[i] == 0xFF {
+            i += 1;
+        }
+        if i >= buf.len() {
+            return None;
+        }
+        let marker = buf[i];
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        let seg_bytes: [u8; 2] = buf.get(i..i + 2)?.try_into().ok()?;
+        let seg_len = u16::from_be_bytes(seg_bytes) as usize;
+        if seg_len < 2 || i + seg_len > buf.len() {
+            return None;
+        }
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            if seg_len < 8 {
+                return None;
+            }
+            let h = u16::from_be_bytes([buf[i + 3], buf[i + 4]]) as u32;
+            let w = u16::from_be_bytes([buf[i + 5], buf[i + 6]]) as u32;
+            let comps = buf[i + 7];
+            return Some((w, h, comps));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+/// Validates every TIFF IFD and embedded JPEG stream inside `buf` so a crafted
+/// `.pxy.dng` cannot pair a bounded `LinearRaw` IFD with an oversized embedded
+/// JPEG preview (which Quick Cull's `cull.rs` inspects directly).
+fn validate_tiff_ifds_and_embedded_jpegs(buf: &[u8]) -> Result<(), ProxyError> {
+    let le = match buf.get(..4) {
+        Some([0x49, 0x49, 0x2A, 0x00]) => true,
+        Some([0x4D, 0x4D, 0x00, 0x2A]) => false,
+        _ => return Err(ProxyError::Decode("invalid TIFF byte-order header".into())),
+    };
+    let rd16 = |o: usize| -> Option<u32> {
+        let b: [u8; 2] = buf.get(o..o + 2)?.try_into().ok()?;
+        Some(u32::from(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }))
+    };
+    let rd32 = |o: usize| -> Option<u32> {
+        let b: [u8; 4] = buf.get(o..o + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    let rd_values = |entry_off: usize| -> Option<Vec<u32>> {
+        let ty = rd16(entry_off + 2)?;
+        let count = rd32(entry_off + 4)? as usize;
+        if count > 4096 {
+            return None;
+        }
+        match ty {
+            3 => {
+                // SHORT (2 bytes each): inline in value slot when count <= 2.
+                if count <= 2 {
+                    let mut out = Vec::with_capacity(count);
+                    for j in 0..count {
+                        out.push(rd16(entry_off + 8 + j * 2)?);
+                    }
+                    Some(out)
+                } else {
+                    let base = rd32(entry_off + 8)? as usize;
+                    let mut out = Vec::with_capacity(count);
+                    for j in 0..count {
+                        out.push(rd16(base.checked_add(j * 2)?)?);
+                    }
+                    Some(out)
+                }
+            }
+            4 | 13 => {
+                // LONG / IFD (4 bytes each): inline when count == 1.
+                if count == 1 {
+                    Some(vec![rd32(entry_off + 8)?])
+                } else if count == 0 {
+                    Some(Vec::new())
+                } else {
+                    let base = rd32(entry_off + 8)? as usize;
+                    let mut out = Vec::with_capacity(count);
+                    for j in 0..count {
+                        out.push(rd32(base.checked_add(j * 4)?)?);
+                    }
+                    Some(out)
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let root = rd32(4).ok_or_else(|| ProxyError::Decode("truncated TIFF header".into()))?;
+    let mut queue = vec![root];
+    let mut seen = std::collections::HashSet::new();
+
+    while let Some(ifd) = queue.pop() {
+        if ifd == 0 || !seen.insert(ifd) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return Err(ProxyError::Decode(
+                "proxy DNG exceeds maximum IFD count".into(),
+            ));
+        }
+        let ifd_off = ifd as usize;
+        let n = rd16(ifd_off)
+            .ok_or_else(|| ProxyError::Decode("truncated TIFF IFD entry count".into()))?
+            as usize;
+
+        let mut compression = 0u32;
+        let mut strip_offsets: Vec<u32> = Vec::new();
+        let mut strip_counts: Vec<u32> = Vec::new();
+        let mut tile_offsets: Vec<u32> = Vec::new();
+        let mut tile_counts: Vec<u32> = Vec::new();
+        let mut old_jpeg_off: Option<u32> = None;
+        let mut old_jpeg_len: Option<u32> = None;
+
+        for idx in 0..n {
+            let e = ifd_off
+                .checked_add(2)
+                .and_then(|x| x.checked_add(idx.checked_mul(12)?))
+                .ok_or_else(|| ProxyError::Decode("TIFF IFD offset overflow".into()))?;
+            let tag =
+                rd16(e).ok_or_else(|| ProxyError::Decode("truncated TIFF IFD entry".into()))?;
+            match tag {
+                256 | 257 => {
+                    let vals = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid IFD dimension tag".into()))?;
+                    let dim = vals.first().copied().unwrap_or(0);
+                    if dim == 0 || dim > PROXY_LONG_EDGE {
+                        return Err(ProxyError::Decode(format!(
+                            "proxy DNG IFD dimension {dim} exceeds PROXY_LONG_EDGE ({PROXY_LONG_EDGE})"
+                        )));
+                    }
+                }
+                259 => {
+                    if let Some(vals) = rd_values(e) {
+                        compression = vals.first().copied().unwrap_or(0);
+                    }
+                }
+                273 => {
+                    strip_offsets = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid StripOffsets tag".into()))?;
+                }
+                279 => {
+                    strip_counts = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid StripByteCounts tag".into()))?;
+                }
+                324 => {
+                    tile_offsets = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid TileOffsets tag".into()))?;
+                }
+                325 => {
+                    tile_counts = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid TileByteCounts tag".into()))?;
+                }
+                513 => {
+                    old_jpeg_off = rd_values(e).and_then(|v| v.first().copied());
+                }
+                514 => {
+                    old_jpeg_len = rd_values(e).and_then(|v| v.first().copied());
+                }
+                330 => {
+                    let subs = rd_values(e)
+                        .ok_or_else(|| ProxyError::Decode("invalid SubIFDs tag".into()))?;
+                    if subs.len() > 16 {
+                        return Err(ProxyError::Decode("too many SubIFDs in proxy DNG".into()));
+                    }
+                    queue.extend(subs);
+                }
+                _ => {}
+            }
+        }
+
+        let check_jpeg_span = |off: u32, len: u32| -> Result<(), ProxyError> {
+            let start = off as usize;
+            let end = start
+                .checked_add(len as usize)
+                .ok_or_else(|| ProxyError::Decode("JPEG span overflow".into()))?;
+            let slice = buf
+                .get(start..end)
+                .ok_or_else(|| ProxyError::Decode("JPEG span out of bounds".into()))?;
+            let (w, h, comps) = jpeg_sof_dimensions(slice).ok_or_else(|| {
+                ProxyError::Decode("malformed JPEG stream inside proxy DNG".into())
+            })?;
+            if w == 0
+                || h == 0
+                || w > PROXY_LONG_EDGE
+                || h > PROXY_LONG_EDGE
+                || !(1..=4).contains(&comps)
+            {
+                return Err(ProxyError::Decode(format!(
+                    "proxy DNG JPEG stream {w}x{h}x{comps} exceeds PROXY_LONG_EDGE ({PROXY_LONG_EDGE})"
+                )));
+            }
+            Ok(())
+        };
+
+        if matches!(compression, 6 | 7) {
+            if strip_offsets.len() != strip_counts.len() || tile_offsets.len() != tile_counts.len()
+            {
+                return Err(ProxyError::Decode(
+                    "mismatched strip/tile offset and byte-count arrays".into(),
+                ));
+            }
+            for (&off, &len) in strip_offsets.iter().zip(strip_counts.iter()) {
+                check_jpeg_span(off, len)?;
+            }
+            for (&off, &len) in tile_offsets.iter().zip(tile_counts.iter()) {
+                check_jpeg_span(off, len)?;
+            }
+        }
+        if old_jpeg_off.is_some() || old_jpeg_len.is_some() {
+            let (Some(off), Some(len)) = (old_jpeg_off, old_jpeg_len) else {
+                return Err(ProxyError::Decode(
+                    "incomplete JPEGInterchangeFormat tags in proxy DNG".into(),
+                ));
+            };
+            check_jpeg_span(off, len)?;
+        }
+
+        let next_pos = ifd_off
+            .checked_add(2)
+            .and_then(|x| x.checked_add(n.checked_mul(12)?))
+            .ok_or_else(|| ProxyError::Decode("TIFF next-IFD offset overflow".into()))?;
+        let next_ifd = rd32(next_pos)
+            .ok_or_else(|| ProxyError::Decode("truncated TIFF next-IFD pointer".into()))?;
+        if next_ifd != 0 {
+            queue.push(next_ifd);
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `dng_bytes` is a structurally bounded RapidRawCloud smart
+/// preview DNG before caching or decoding it (§4.2 / §4.3):
+/// - `Software` TIFF tag equals [`PROXY_SOFTWARE_TAG`];
+/// - every IFD and embedded JPEG stream fits within [`PROXY_LONG_EDGE`];
+/// - dry-run `rawler` metadata decode (`dummy = true`, no pixel buffer
+///   allocation) parses cleanly without panicking;
+/// - 3-channel (`cpp == 3`), 16-bit (`bps == 16`),
+///   [`RawPhotometricInterpretation::LinearRaw`];
+/// - non-zero dimensions with `width.max(height) <= PROXY_LONG_EDGE`, bounded
+///   checked sample count (`width * height * cpp <= PROXY_LONG_EDGE² * 3`),
+///   and any crop/active-area rectangles contained within `(width, height)`.
+///
+/// Returns the validated `(width, height)` of the proxy DNG.
+pub fn validate_proxy_dng(dng_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
+    if dng_bytes.is_empty() {
+        return Err(ProxyError::Decode("empty proxy DNG".into()));
+    }
+
+    let inspected = std::panic::catch_unwind(|| -> Result<(u32, u32), ProxyError> {
+        validate_tiff_ifds_and_embedded_jpegs(dng_bytes)?;
+        let tiff = GenericTiffReader::new_with_buffer(dng_bytes, 0, 0, None)
+            .map_err(|e| ProxyError::Decode(e.to_string()))?;
+        let software = tiff
+            .get_entry(TiffCommonTag::Software)
+            .and_then(|e| e.value.as_string());
+        if software.map(String::as_str) != Some(PROXY_SOFTWARE_TAG) {
+            return Err(ProxyError::Decode(
+                "missing RapidRawCloud/pxy1 Software tag".into(),
+            ));
+        }
+        for ifd in tiff.find_ifds_with_tag(TiffCommonTag::NewSubFileType) {
+            if let Some(entry) = ifd.get_entry(TiffCommonTag::NewSubFileType) {
+                // Bit 2 (`0x4`) marks transparency (`4`) and semantic (`0x10004`)
+                // mask subimages in DNG 1.7. `rawler` skips masks during
+                // metadata-only (`dummy = true`) inspection but decodes them on
+                // open, and the smart-preview writer never emits mask subimages.
+                if entry.force_u32(0) & 0x4 != 0 {
+                    return Err(ProxyError::Unsupported(
+                        "proxy DNG must not contain mask subimages".into(),
+                    ));
+                }
+            }
+        }
+
+        let source = RawSource::new_from_slice(dng_bytes);
+        let decoder =
+            rawler::get_decoder(&source).map_err(|e| ProxyError::Decode(e.to_string()))?;
+        let raw = decoder
+            .raw_image(&source, &RawDecodeParams::default(), true)
+            .map_err(|e| ProxyError::Decode(e.to_string()))?;
+
+        if !matches!(raw.photometric, RawPhotometricInterpretation::LinearRaw) {
+            return Err(ProxyError::Unsupported(
+                "proxy DNG must use LinearRaw photometric interpretation".into(),
+            ));
+        }
+        if raw.cpp != 3 || raw.bps != 16 {
+            return Err(ProxyError::Unsupported(format!(
+                "proxy DNG must be 3-channel 16-bit (got cpp={}, bps={})",
+                raw.cpp, raw.bps
+            )));
+        }
+        if raw.width == 0 || raw.height == 0 {
+            return Err(ProxyError::Decode("proxy DNG has zero dimensions".into()));
+        }
+        let max_edge = PROXY_LONG_EDGE as usize;
+        if raw.width > max_edge || raw.height > max_edge {
+            return Err(ProxyError::Decode(format!(
+                "proxy DNG dimensions {}x{} exceed PROXY_LONG_EDGE ({PROXY_LONG_EDGE})",
+                raw.width, raw.height
+            )));
+        }
+        let max_samples = max_edge * max_edge * 3;
+        let samples = raw
+            .width
+            .checked_mul(raw.height)
+            .and_then(|px| px.checked_mul(raw.cpp))
+            .ok_or_else(|| ProxyError::Decode("proxy DNG sample count overflow".into()))?;
+        if samples == 0 || samples > max_samples {
+            return Err(ProxyError::Decode(format!(
+                "proxy DNG sample count {samples} exceeds max {max_samples}"
+            )));
+        }
+        for area in [raw.active_area, raw.crop_area].into_iter().flatten() {
+            let end_x = area.p.x.checked_add(area.d.w);
+            let end_y = area.p.y.checked_add(area.d.h);
+            if area.d.w == 0
+                || area.d.h == 0
+                || end_x.is_none_or(|x| x > raw.width)
+                || end_y.is_none_or(|y| y > raw.height)
+            {
+                return Err(ProxyError::Decode(
+                    "proxy DNG crop/active area exceeds image bounds".into(),
+                ));
+            }
+        }
+        Ok((raw.width as u32, raw.height as u32))
+    });
+
+    match inspected {
+        Ok(res) => res,
+        Err(_) => Err(ProxyError::Decode(
+            "rawler panicked inspecting proxy DNG header".into(),
+        )),
+    }
+}
+
+/// Validates both the [`validate_proxy_dng`] header bounds and full pixel
+/// decompression/develop of `dng_bytes` within [`PROXY_LONG_EDGE`]. Used by
+/// worker reconciliation before recording an existing legacy `.pxy.dng` as
+/// healthy so corrupt strip payloads trigger regeneration from the verified
+/// original instead of poisoning future cycles.
+pub fn validate_proxy_dng_decodable(dng_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
+    let header_dims = validate_proxy_dng(dng_bytes)?;
+    let decoded = std::panic::catch_unwind(|| -> Result<(u32, u32), ProxyError> {
+        let source = RawSource::new_from_slice(dng_bytes);
+        let decoder =
+            rawler::get_decoder(&source).map_err(|e| ProxyError::Decode(e.to_string()))?;
+        let raw = decoder
+            .raw_image(&source, &RawDecodeParams::default(), false)
+            .map_err(|e| ProxyError::Decode(e.to_string()))?;
+        let dims = (raw.width as u32, raw.height as u32);
+        if dims != header_dims {
+            return Err(ProxyError::Decode(format!(
+                "decoded proxy dims {}x{} disagree with header {}x{}",
+                dims.0, dims.1, header_dims.0, header_dims.1
+            )));
+        }
+        let developed = RawDevelop::default()
+            .develop_image(raw)
+            .map_err(|e| ProxyError::Develop(e.to_string()))?;
+        let dev_dim = developed.dim();
+        let (dw, dh) = (dev_dim.w as u32, dev_dim.h as u32);
+        if dw == 0 || dh == 0 || dw.max(dh) > PROXY_LONG_EDGE {
+            return Err(ProxyError::Develop(format!(
+                "developed proxy dims {dw}x{dh} exceed {PROXY_LONG_EDGE}px limit"
+            )));
+        }
+        Ok((dw, dh))
+    });
+    match decoded {
+        Ok(res) => res,
+        Err(_) => Err(ProxyError::Decode(
+            "rawler panicked decoding proxy DNG pixels".into(),
+        )),
+    }
+}
+
+/// Measures the original displayed `(orig_width, orig_height)` using the exact
+/// §2.2 / §4.2 step 1–3 develop + orientation provenance as
+/// [`generate_proxy_with`], without downscaling or encoding `.pxy.dng` / JPEG
+/// thumbnails. Used by the worker to reconcile missing dimensions once when a
+/// `.pxy.dng` already exists in the bucket from an older build.
+pub fn measure_original_dimensions(raw_bytes: &[u8]) -> Result<(u32, u32), ProxyError> {
+    let source = RawSource::new_from_slice(raw_bytes);
+    let decoder = rawler::get_decoder(&source).map_err(|e| ProxyError::Decode(e.to_string()))?;
+    let rd = RawDecodeParams::default();
+    let mut raw_image = decoder
+        .raw_image(&source, &rd, false)
+        .map_err(|e| ProxyError::Decode(e.to_string()))?;
+    let metadata = decoder
+        .raw_metadata(&source, &rd)
+        .map_err(|e| ProxyError::Decode(e.to_string()))?;
+    let orientation = metadata
+        .exif
+        .orientation
+        .and_then(Orientation::from_u16)
+        .unwrap_or(Orientation::Normal);
+    for level in raw_image.whitelevel.0.iter_mut() {
+        *level = u32::MAX;
+    }
+    let developer = RawDevelop::new_with(&[
+        ProcessingStep::Rescale,
+        ProcessingStep::Demosaic,
+        ProcessingStep::CropActiveArea,
+        ProcessingStep::CropDefault,
+    ]);
+    let intermediate = developer
+        .develop_image(raw_image)
+        .map_err(|e| ProxyError::Develop(e.to_string()))?;
+    let dim = intermediate.dim();
+    let (cam_w, cam_h) = (dim.w as u32, dim.h as u32);
+    if cam_w == 0 || cam_h == 0 {
+        return Err(ProxyError::Develop(
+            "develop produced an empty image".into(),
+        ));
+    }
+    Ok(if orientation_swaps_axes(orientation) {
+        (cam_h, cam_w)
+    } else {
+        (cam_w, cam_h)
+    })
 }
 
 /// The original's as-shot exposure a proxy carries ([`crate::as_shot`]), or
@@ -796,6 +1251,178 @@ pub fn read_as_shot_exposure(dng_bytes: &[u8]) -> Option<AsShotExposure> {
         Value::Byte(data) | Value::Undefined(data) => AsShotExposure::decode(data),
         _ => None,
     }
+}
+
+/// Reads the IFD0 `DNGPrivateData` [`AsShotExposure`] record directly from
+/// `dng_path` by seeking only through the TIFF header and root IFD table
+/// (at most `MAX_TIFF_IFD_ENTRIES` 12-byte entries + 24 payload bytes),
+/// avoiding a full-file heap read while distinguishing `Err(io_err)` from a
+/// readable file that lacks a valid record (`Ok(None)`).
+pub fn read_as_shot_exposure_from_path(
+    dng_path: &std::path::Path,
+) -> std::io::Result<Option<AsShotExposure>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const DNG_PRIVATE_DATA_TAG: u16 = 50740;
+    const RECORD_BYTES: u32 = 24;
+    const MAX_ROOT_IFD_ENTRIES: usize = 4_096;
+
+    let mut file = std::fs::File::open(dng_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 8 {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr)?;
+    let le = match (&hdr[0..2], &hdr[2..4]) {
+        (b"II", [0x2A, 0x00]) => true,
+        (b"MM", [0x00, 0x2A]) => false,
+        _ => return Ok(None),
+    };
+    let rd_u16 = |b: &[u8]| -> u16 {
+        let arr = [b[0], b[1]];
+        if le {
+            u16::from_le_bytes(arr)
+        } else {
+            u16::from_be_bytes(arr)
+        }
+    };
+    let rd_u32 = |b: &[u8]| -> u32 {
+        let arr = [b[0], b[1], b[2], b[3]];
+        if le {
+            u32::from_le_bytes(arr)
+        } else {
+            u32::from_be_bytes(arr)
+        }
+    };
+
+    let ifd0_off = u64::from(rd_u32(&hdr[4..8]));
+    if ifd0_off.saturating_add(2) > file_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(ifd0_off))?;
+    let mut count_buf = [0u8; 2];
+    file.read_exact(&mut count_buf)?;
+    let entry_count = usize::from(rd_u16(&count_buf));
+    if entry_count > MAX_ROOT_IFD_ENTRIES {
+        return Ok(None);
+    }
+    let table_bytes = entry_count * 12;
+    if ifd0_off
+        .saturating_add(2)
+        .saturating_add(table_bytes as u64)
+        > file_len
+    {
+        return Ok(None);
+    }
+    let mut table = vec![0u8; table_bytes];
+    file.read_exact(&mut table)?;
+    for entry in table.as_chunks::<12>().0 {
+        let tag = rd_u16(&entry[0..2]);
+        if tag != DNG_PRIVATE_DATA_TAG {
+            continue;
+        }
+        let typ = rd_u16(&entry[2..4]);
+        let count = rd_u32(&entry[4..8]);
+        if !matches!(typ, 1 | 7) || count != RECORD_BYTES {
+            return Ok(None);
+        }
+        let data_off = u64::from(rd_u32(&entry[8..12]));
+        if data_off.saturating_add(u64::from(RECORD_BYTES)) > file_len {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(data_off))?;
+        let mut payload = [0u8; RECORD_BYTES as usize];
+        file.read_exact(&mut payload)?;
+        return Ok(AsShotExposure::decode(&payload));
+    }
+    Ok(None)
+}
+
+/// A tiny LinearRaw proxy written by the real DNG writer, built the way
+/// `generate_proxy_with` builds one (no corpus needed). Exposed for
+/// cross-crate integration tests (`src-tauri/tests/`).
+#[doc(hidden)]
+pub fn synthetic_proxy_dng(as_shot_exposure: &AsShotExposure) -> Vec<u8> {
+    synthetic_proxy_dng_with_dims(8, 6, as_shot_exposure)
+}
+
+/// Same as [`synthetic_proxy_dng`] with explicit `(w, h)` dimensions (used by
+/// validation tests to construct both valid and oversized tagged DNGs).
+#[doc(hidden)]
+pub fn synthetic_proxy_dng_with_dims(
+    w: usize,
+    h: usize,
+    as_shot_exposure: &AsShotExposure,
+) -> Vec<u8> {
+    let pix = PixU16::new_with(vec![1000u16; w * h * 3], w * 3, h);
+    let mut raw = RawImage::new(
+        rawler::decoders::Camera::default(),
+        pix,
+        3,
+        [1.0, 1.0, 1.0, f32::NAN],
+        RawPhotometricInterpretation::LinearRaw,
+        Some(BlackLevel::new(&[0u32, 0, 0], 1, 1, 3)),
+        Some(WhiteLevel(vec![PROXY_WHITE_LEVEL as u32; 3])),
+        false,
+    );
+    raw.bps = 16;
+    write_proxy_dng(
+        &raw,
+        &rawler::decoders::RawMetadata::default(),
+        Orientation::Normal,
+        None,
+        as_shot_exposure,
+    )
+    .expect("write synthetic proxy")
+}
+
+/// Synthetic DNG original carrying an explicit `BaselineExposure` SRATIONAL tag
+/// (used by tests covering legacy zero-baseline `AsShotExposure` reconciliation).
+#[doc(hidden)]
+pub fn synthetic_dng_with_baseline_exposure(
+    w: usize,
+    h: usize,
+    baseline_ev: (i32, i32),
+) -> Vec<u8> {
+    let pix = PixU16::new_with(vec![1000u16; w * h * 3], w * 3, h);
+    let mut raw = RawImage::new(
+        rawler::decoders::Camera::default(),
+        pix,
+        3,
+        [1.0, 1.0, 1.0, f32::NAN],
+        RawPhotometricInterpretation::LinearRaw,
+        Some(BlackLevel::new(&[0u32, 0, 0], 1, 1, 3)),
+        Some(WhiteLevel(vec![PROXY_WHITE_LEVEL as u32; 3])),
+        false,
+    );
+    raw.bps = 16;
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_6).expect("dng writer");
+        let compression = CompressionParams::default();
+        {
+            let mut sub = dng.subframe(0);
+            sub.raw_image(
+                &raw,
+                CropMode::None,
+                DngCompression::Lossless,
+                DngPhotometricConversion::Original,
+                &compression,
+            )
+            .expect("write subframe");
+            sub.finalize().expect("finalize subframe");
+        }
+        dng.load_base_tags(&raw).expect("load base tags");
+        dng.root_ifd_mut()
+            .add_tag(ExifTag::Orientation, Orientation::Normal.to_u16());
+        dng.root_ifd_mut().add_tag(
+            DngTag::BaselineExposure,
+            rawler::formats::tiff::SRational::new(baseline_ev.0, baseline_ev.1),
+        );
+        dng.close().expect("close dng");
+    }
+    buf.into_inner()
 }
 
 #[cfg(test)]
@@ -828,32 +1455,6 @@ mod tests {
         let nominal = PROXY_WHITE_LEVEL as f32 / u16::MAX as f32;
         assert!((nominal - 0.5).abs() < 0.01, "nominal white ≈ 0.5");
         assert_eq!(PROXY_BLACK_LEVEL, 0);
-    }
-
-    /// A tiny LinearRaw proxy written by the real DNG writer, built the way
-    /// `generate_proxy_with` builds one (no corpus needed).
-    fn synthetic_proxy_dng(as_shot_exposure: &AsShotExposure) -> Vec<u8> {
-        let (w, h) = (8usize, 6usize);
-        let pix = PixU16::new_with(vec![1000u16; w * h * 3], w * 3, h);
-        let mut raw = RawImage::new(
-            rawler::decoders::Camera::default(),
-            pix,
-            3,
-            [1.0, 1.0, 1.0, f32::NAN],
-            RawPhotometricInterpretation::LinearRaw,
-            Some(BlackLevel::new(&[0u32, 0, 0], 1, 1, 3)),
-            Some(WhiteLevel(vec![PROXY_WHITE_LEVEL as u32; 3])),
-            false,
-        );
-        raw.bps = 16;
-        write_proxy_dng(
-            &raw,
-            &rawler::decoders::RawMetadata::default(),
-            Orientation::Normal,
-            None,
-            as_shot_exposure,
-        )
-        .expect("write synthetic proxy")
     }
 
     /// §4.4: the original's as-shot exposure survives the DNG writer and is
@@ -889,5 +1490,65 @@ mod tests {
         assert_eq!(read_as_shot_exposure(&dng), None);
         assert_eq!(read_as_shot_exposure(b"not a tiff"), None);
         assert_eq!(read_as_shot_exposure(&[]), None);
+    }
+
+    #[test]
+    fn validate_proxy_dng_rejects_mask_subimages() {
+        let valid = synthetic_proxy_dng(&AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.5,
+        });
+        assert!(validate_proxy_dng(&valid).is_ok());
+
+        // Locate the root IFD's `NewSubFileType` (TIFF tag 254 = 0x00FE, type
+        // LONG = 4, count = 1, inline value = 0) and flip it to a transparency
+        // mask (`4`) and a semantic mask (`0x10004`). Because `synthetic_proxy_dng`
+        // writes a little-endian TIFF (`II\x2a\x00`), the 12-byte IFD entry is
+        // `[0xFE, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, val_le32...]`.
+        let needle = [0xFE, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+        let pos = valid
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("NewSubFileType entry in synthetic proxy DNG");
+
+        for mask_subfile_type in [4u32, 0x10004u32] {
+            let mut mutated = valid.clone();
+            mutated[pos + 8..pos + 12].copy_from_slice(&mask_subfile_type.to_le_bytes());
+            let err = validate_proxy_dng(&mutated)
+                .expect_err("mask NewSubFileType must be rejected by validate_proxy_dng");
+            assert!(
+                err.to_string().contains("mask"),
+                "unexpected error for subfile type {mask_subfile_type:#x}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_exposure_readers_parse_metadata_without_full_buffer() {
+        let exp = AsShotExposure {
+            scene_referred: true,
+            dng_baseline: None,
+            highlight_preservation: 0.75,
+        };
+        let mut dng = synthetic_proxy_dng_with_dims(24, 16, &exp);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("test.pxy.dng");
+        std::fs::write(&p, &dng).unwrap();
+
+        assert_eq!(read_as_shot_exposure_from_path(&p).unwrap(), Some(exp));
+        assert_eq!(
+            AsShotExposure::from_original_path(&p),
+            AsShotExposure::from_original_bytes(&dng),
+        );
+
+        let creator = b"RapidRawCloud\0";
+        let at = dng
+            .windows(creator.len())
+            .position(|w| w == creator)
+            .unwrap();
+        dng[at] = b'X';
+        std::fs::write(&p, &dng).unwrap();
+        assert_eq!(read_as_shot_exposure_from_path(&p).unwrap(), None);
     }
 }

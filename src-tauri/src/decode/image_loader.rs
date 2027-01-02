@@ -12,7 +12,7 @@ use crate::library::sidecars::parse_virtual_path;
 use crate::metadata::sidecar::ImageMetadata;
 use crate::metadata::{exif_processing, sidecar};
 use crate::render::adjustment_utils::effective_baseline_exposure;
-use crate::render::cache_utils::{DecodeFingerprint, FlightRole, clear_source_caches};
+use crate::render::cache_utils::{DecodeFingerprint, FlightRole};
 use crate::render::color_space::{
     OutputColorSpace, fit_gamut, srgb_decode, srgb_encode, srgb_to_working, srgb_transfer,
     working_profile,
@@ -1184,6 +1184,8 @@ pub fn get_or_decode_pristine(
     settings: &AppSettings,
     cancel_token: Option<(Arc<AtomicUsize>, usize)>,
 ) -> Result<(Arc<DynamicImage>, HashMap<String, String>), String> {
+    let is_editor_load = cancel_token.is_some();
+    let cancel_token = crate::sync::hooks::effective_decode_cancel_token(state, cancel_token);
     let path_str = source_path.to_string_lossy().to_string();
     // §3.5 guard: every pristine decode (editor, video stills, culling) reads
     // the original's bytes; a cloud stub is hydrated in place first.
@@ -1211,9 +1213,21 @@ pub fn get_or_decode_pristine(
         if let Some(hit) = cached() {
             return Ok(hit);
         }
+        if is_editor_load {
+            crate::sync::hooks::check_editor_decode_headroom(source_path)?;
+        }
 
-        let (image, exif) = decode_pristine(source_path, &path_str, settings, cancel_token)?;
-        return Ok(cache_pristine(state, path_str, fingerprint, image, exif));
+        let (image, exif) =
+            decode_pristine(source_path, &path_str, settings, cancel_token.clone())?;
+        return Ok(crate::sync::hooks::cache_pristine(
+            state,
+            path_str,
+            fingerprint,
+            image,
+            exif,
+            &cancel_token,
+            is_editor_load,
+        ));
     }
 }
 
@@ -1242,29 +1256,15 @@ fn file_has_gain_map(source_path: &Path) -> bool {
 #[tauri::command]
 pub async fn load_image(
     path: String,
+    session_id: Option<u64>,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<LoadImageResult, String> {
     let (source_path, sidecar_path) = parse_virtual_path(&path);
     let source_path_str = source_path.to_string_lossy().to_string();
-    let _preload_guard = state.image_preloader.begin_load(&source_path_str);
-
-    state.image_load_epoch.fetch_add(1, Ordering::SeqCst);
-    let my_generation = state.load_image_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let (my_generation, _preload_guard) =
+        crate::sync::hooks::begin_editor_load(&state, &source_path_str, session_id)?;
     let cancel_token = Some((state.load_image_generation.clone(), my_generation));
-
-    {
-        *state
-            .original_image
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        clear_source_caches(&state);
-        state
-            .patch_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
 
     crate::integrations::immich::ensure_local(&app_handle, &source_path).await?;
 
@@ -1279,31 +1279,73 @@ pub async fn load_image(
         .unwrap()
         .promote(&source_path_str);
 
+    // P3/§4.4 smart-preview ("proxy edit mode") load: for any cloud stub whose
+    // `.pxy.dng` is local or fetchable from S3 — and, under Low-RAM mode or
+    // tight memory, also for tracked resident RAW originals — decode the proxy
+    // instead of the full RAW while reporting the ORIGINAL (journal) dims.
+    // Always `None` when `sync` is off.
+    let proxy_candidate = crate::sync::hooks::editor_proxy_handle(
+        &source_path,
+        crate::sync::hooks::EditorLoadToken::new(
+            state.load_image_generation.clone(),
+            my_generation,
+        ),
+    )
+    .await;
+    if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+        return Err("Load cancelled".to_string());
+    }
+    if let Some(handle) = proxy_candidate {
+        match crate::sync::proxy_load::load_image_from_proxy(
+            path.clone(),
+            handle.clone(),
+            metadata.clone(),
+            settings.clone(),
+            &state,
+            session_id,
+            my_generation,
+        )
+        .await
+        {
+            Ok(result) => {
+                drop(_preload_guard);
+                return Ok(result);
+            }
+            Err(crate::sync::proxy_load::ProxyLoadError::Cancelled) => {
+                return Err("Load cancelled".to_string());
+            }
+            Err(crate::sync::proxy_load::ProxyLoadError::InvalidData(err)) => {
+                log::warn!(
+                    "Smart preview validation/decode failed for '{}' ({}); invalidating cached proxy and loading original",
+                    source_path_str,
+                    err
+                );
+                crate::sync::hooks::invalidate_proxy_handle_with(&handle, true);
+            }
+            Err(crate::sync::proxy_load::ProxyLoadError::ReadIo(err)) => {
+                log::warn!(
+                    "Smart preview transient read failed for '{}' ({}); keeping cached proxy and loading original",
+                    source_path_str,
+                    err
+                );
+            }
+        }
+        if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+            return Err("Load cancelled".to_string());
+        }
+    }
+
     // A 0-byte file under a configured sync is a placeholder whatever the
     // stub mirror says: the mirror can lag the durable state (issue #37), and
     // the alternative is handing an empty file to the RAW decoder, which
-    // surfaces as "No decoder found". §3.5 guard: a RapidRawCloud sync stub is
-    // hydrated in place and the load proceeds on the real bytes; a non-stub
-    // placeholder (macOS iCloud) keeps upstream's error in `decode_pristine`.
+    // surfaces as "No decoder found". §3.5 guard: a RapidRawCloud sync stub
+    // without a smart preview is hydrated in place and the load proceeds on
+    // the real bytes; a non-stub placeholder (macOS iCloud) keeps upstream's
+    // error in `decode_pristine`.
+    crate::sync::hooks::check_editor_stub_headroom(&source_path)?;
     if crate::sync::hooks::is_stub(&source_path)
         || crate::sync::hooks::is_empty_placeholder(&source_path)
     {
-        // P3 proxy edit mode (§4.4): if a smart preview is present locally,
-        // decode the PROXY instead of hydrating, but report the ORIGINAL
-        // (journal) dimensions. `proxy_handle` is `None` when sync is off or no
-        // proxy is present, so this is inert on the upstream/hydrate path.
-        if let Some(handle) = crate::sync::hooks::proxy_handle(&source_path) {
-            drop(_preload_guard);
-            return crate::sync::proxy_load::load_image_from_proxy(
-                path,
-                handle,
-                metadata,
-                settings.clone(),
-                state,
-                my_generation,
-            )
-            .await;
-        }
         crate::sync::hooks::ensure_local(&source_path, "load_image").map_err(|e| e.to_string())?;
     }
 
@@ -1340,16 +1382,21 @@ pub async fn load_image(
         );
     }
 
-    *state.original_image.lock().unwrap() = Some(LoadedImage {
-        path: path.clone(),
-        image: pristine_arc,
-        is_raw,
-        as_shot,
-        has_gain_map: !is_raw && file_has_gain_map(&source_path),
-        source_time: None,
-        footage: false,
-        lens_source: None,
-    });
+    crate::sync::hooks::publish_loaded_image(
+        &state,
+        session_id,
+        my_generation,
+        LoadedImage {
+            path: path.clone(),
+            image: pristine_arc,
+            is_raw,
+            as_shot,
+            has_gain_map: !is_raw && file_has_gain_map(&source_path),
+            source_time: None,
+            footage: false,
+            lens_source: None,
+        },
+    )?;
 
     crate::ai::jobs::prioritize(&app_handle, &path);
 

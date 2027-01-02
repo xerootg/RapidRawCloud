@@ -413,6 +413,21 @@ fn process_and_get_dynamic_image_inner(
         _ => None,
     };
 
+    let generation_stale = || {
+        display_output
+            .and_then(|output| output.expected_generation)
+            .is_some_and(|g| {
+                state
+                    .load_image_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != g
+            })
+    };
+
+    if generation_stale() {
+        return Err("Superseded or worker failed".to_string());
+    }
+
     if let Some(analytics) = analytics_config {
         if let (Some((output_buffer, row_stride)), Some(submission)) =
             (async_readback, final_submission)
@@ -443,11 +458,17 @@ fn process_and_get_dynamic_image_inner(
                     },
                     compute_waveform: analytics.compute_waveform,
                     active_waveform_channel: analytics.active_waveform_channel,
+                    expected_generation: analytics.expected_generation,
+                    session_id: analytics.session_id,
                 });
             } else {
                 log::warn!("Skipping analytics for a high-precision CPU readback");
             }
         }
+    }
+
+    if generation_stale() {
+        return Err("Superseded or worker failed".to_string());
     }
 
     let image_size = [width as f32, height as f32];
@@ -479,20 +500,24 @@ fn process_and_get_dynamic_image_inner(
 
     if display_output.is_some_and(|output| output.to_viewer)
         && let Some(display_textures) = &display_textures
-        && let Some(display) = context
+    {
+        let mut viewer_display = context
             .viewer_display
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-    {
-        display.show_frame(
-            device,
-            queue,
-            cut.as_ref()
-                .map_or(&display_textures.working_texture, |cut| &cut.texture),
-            [width, height],
-            context.limits.max_texture_dimension_2d,
-        );
+            .unwrap_or_else(|e| e.into_inner());
+        if generation_stale() {
+            return Err("Superseded or worker failed".to_string());
+        }
+        if let Some(display) = viewer_display.as_mut() {
+            display.show_frame(
+                device,
+                queue,
+                cut.as_ref()
+                    .map_or(&display_textures.working_texture, |cut| &cut.texture),
+                [width, height],
+                context.limits.max_texture_dimension_2d,
+            );
+        }
     }
     if let (Some(output), Some(textures)) = (texture_output, &display_textures) {
         let format = output_precision.texture_format();

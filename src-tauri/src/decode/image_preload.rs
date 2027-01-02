@@ -1,6 +1,6 @@
 use crate::app::settings::load_settings;
 use crate::app::state::AppState;
-use crate::decode::image_loader::{cache_pristine, decode_pristine};
+use crate::decode::image_loader::decode_pristine;
 use crate::library::sidecars::parse_virtual_path;
 use crate::render::cache_utils::{DecodeFingerprint, FlightRole, HalfImage};
 use std::collections::VecDeque;
@@ -160,6 +160,37 @@ impl ImagePreloader {
         LoadGuard {
             preloader: self,
             ticket: state.load_ticket,
+        }
+    }
+
+    pub fn cancel_preloads(&self, clear_current: bool) {
+        let mut state = self.lock();
+        if clear_current {
+            state.load_ticket += 1;
+            state.current = None;
+            state.loading = false;
+            state.frame_rendered = false;
+            self.awaiting_frame.store(false, Ordering::Relaxed);
+        } else if !state.loading {
+            state.load_ticket += 1;
+        }
+        state.decode_at = None;
+        state.request = None;
+        state.targets.clear();
+        state.queue.clear();
+        state.compact_at = None;
+        let mut clear_boost = clear_current;
+        if let Some(running) = state.running.as_mut() {
+            if clear_current || !running.adopted {
+                running.adopted = false;
+                running.cancel.store(1, Ordering::SeqCst);
+                clear_boost = true;
+            }
+        } else {
+            clear_boost = true;
+        }
+        if clear_boost {
+            self.set_boosted(&mut state, false);
         }
     }
 
@@ -361,9 +392,19 @@ impl ImagePreloader {
         }
 
         let cancel_token = Some((Arc::clone(cancel), 0));
-        match self.in_background(|| decode_pristine(source_path, path, &settings, cancel_token)) {
+        match self
+            .in_background(|| decode_pristine(source_path, path, &settings, cancel_token.clone()))
+        {
             Ok((image, exif)) => {
-                cache_pristine(app_state, path.to_string(), Some(fingerprint), image, exif);
+                let _ = crate::sync::hooks::cache_pristine(
+                    app_state,
+                    path.to_string(),
+                    Some(fingerprint),
+                    image,
+                    exif,
+                    &cancel_token,
+                    false,
+                );
             }
             Err(e) if !e.contains("cancelled") => {
                 log::debug!("Preloading '{}' failed: {}", path, e);

@@ -36,17 +36,19 @@ fn process_preview_job(
     compute_waveform: bool,
     active_waveform_channel: Option<&str>,
     target: PreviewTarget,
+    expected_generation: Option<usize>,
+    expected_path: Option<&str>,
+    expected_session_id: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let fn_start = std::time::Instant::now();
     let context = get_or_init_gpu_context(&state, app_handle)?;
 
-    let image_generation = state.load_image_generation.load(Ordering::SeqCst);
-    let loaded_image_guard = state.original_image.lock().unwrap();
-    let loaded_image = loaded_image_guard
-        .as_ref()
-        .ok_or("No original image loaded")?
-        .clone();
-    drop(loaded_image_guard);
+    let (loaded_image, image_generation) = crate::sync::hooks::snapshot_preview_job_image(
+        &state,
+        expected_generation,
+        expected_path,
+        expected_session_id,
+    )?;
 
     let settings = load_settings(app_handle.clone()).unwrap_or_default();
     let is_raw = loaded_image.is_raw;
@@ -86,6 +88,7 @@ fn process_preview_job(
             &adjustments_json,
             content,
             is_interactive,
+            Some(image_generation),
         );
     }
 
@@ -104,7 +107,9 @@ fn process_preview_job(
     let live_quality = settings.live_preview_quality.as_deref().unwrap_or("high");
 
     let default_preview_dim = settings.editor_preview_resolution.unwrap_or(1920);
-    let preview_dim = target_resolution.unwrap_or(default_preview_dim);
+    let preview_dim = crate::sync::hooks::effective_preview_resolution(
+        target_resolution.unwrap_or(default_preview_dim),
+    );
 
     let has_roi = roi.is_some();
     let (interactive_divisor, interactive_quality) = match live_quality {
@@ -165,6 +170,7 @@ fn process_preview_job(
             &loaded_image.path,
             full_size,
             preview.scale,
+            Some(image_generation),
         );
     }
 
@@ -256,6 +262,8 @@ fn process_preview_job(
                 active_waveform_channel: channel_filter,
                 sender: tx,
                 space: render.output_space,
+                expected_generation: Some(image_generation),
+                session_id: expected_session_id,
             })
     } else {
         None
@@ -288,6 +296,13 @@ fn process_preview_job(
     let cutout = (use_wgpu_renderer && layer == DisplayLayer::Edited)
         .then(|| editor_render.cutout(&context, &adjustments_clone))
         .flatten();
+    if !crate::sync::hooks::can_publish_editor_render(
+        &state,
+        expected_generation,
+        expected_session_id,
+    ) {
+        return Err("Superseded or worker failed".to_string());
+    }
     let final_processed_image_result =
         crate::render::gpu::output::process_and_get_dynamic_image_with_analytics(
             &context,
@@ -302,6 +317,7 @@ fn process_preview_job(
                 content: crate::render::gpu::display::display_content_key(&loaded_image.path),
                 precision: display::frame_precision(render.output_space, render.headroom),
                 cutout: cutout.as_ref(),
+                expected_generation: Some(image_generation),
             }),
             analytics_config,
         );
@@ -313,12 +329,20 @@ fn process_preview_job(
                 content,
                 frame_resolution,
                 jpeg_bytes,
+                Some(image_generation),
             );
         }
         target == PreviewTarget::Viewer
     };
 
     if let Ok(final_processed_image) = final_processed_image_result {
+        if !crate::sync::hooks::can_publish_editor_render(
+            &state,
+            expected_generation,
+            expected_session_id,
+        ) {
+            return Err("Superseded or worker failed".to_string());
+        }
         if use_wgpu_renderer {
             if deliver_to_viewer(None) {
                 return Ok(Vec::new());
@@ -326,19 +350,28 @@ fn process_preview_job(
             if layer == DisplayLayer::Original {
                 return Ok(b"WGPU_RENDER".to_vec());
             }
-            if state
-                .wgpu_presented_generation
-                .swap(image_generation, Ordering::SeqCst)
-                != image_generation
-            {
+            if state.wgpu_presented_generation.load(Ordering::SeqCst) != image_generation {
                 let _ = context.device.poll(wgpu::PollType::Wait {
                     submission_index: None,
                     timeout: Some(std::time::Duration::from_millis(500)),
                 });
+                if !crate::sync::hooks::can_publish_editor_render(
+                    &state,
+                    expected_generation,
+                    expected_session_id,
+                ) {
+                    return Err("Superseded or worker failed".to_string());
+                }
+                state
+                    .wgpu_presented_generation
+                    .store(image_generation, Ordering::SeqCst);
             }
             let _ = app_handle.emit(
                 "wgpu-frame-ready",
-                serde_json::json!({ "path": loaded_image.path }),
+                serde_json::json!({
+                    "path": loaded_image.path,
+                    "sessionId": expected_session_id,
+                }),
             );
             return Ok(b"WGPU_RENDER".to_vec());
         }
@@ -436,6 +469,14 @@ pub fn start_analytics_worker(app_handle: tauri::AppHandle) {
             }
             last_run = Some(std::time::Instant::now());
 
+            let state = app_handle.state::<AppState>();
+            if job
+                .expected_generation
+                .is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+            {
+                continue;
+            }
+
             let frame = job.frame.into_srgb();
             let histogram_data = calculate_histogram(&frame).ok();
 
@@ -446,11 +487,17 @@ pub fn start_analytics_worker(app_handle: tauri::AppHandle) {
             };
 
             if histogram_data.is_some() || waveform_data.is_some() {
-                let state = app_handle.state::<AppState>();
+                if job
+                    .expected_generation
+                    .is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+                {
+                    continue;
+                }
                 let channel = state.analytics_channel.lock().unwrap().clone();
                 if let Some(channel) = channel {
                     let packet = encode_analytics_packet(
                         &job.path,
+                        job.session_id,
                         1.0 / frame.peak,
                         histogram_data.as_ref(),
                         waveform_data.as_ref(),
@@ -470,6 +517,13 @@ fn catch_render_panic(render: impl FnOnce() -> Result<Vec<u8>, String>) -> Resul
 fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
     let state = app_handle.state::<AppState>();
     let responder = job.responder;
+    if !crate::sync::hooks::can_publish_editor_render(
+        &state,
+        Some(job.load_generation),
+        job.session_id,
+    ) {
+        return;
+    }
     let rendered_source = (job.layer == DisplayLayer::Edited
         && state.image_preloader.is_awaiting_frame())
     .then(|| {
@@ -495,12 +549,23 @@ fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
             job.compute_waveform,
             job.active_waveform_channel.as_deref(),
             PreviewTarget::Editor,
+            Some(job.load_generation),
+            job.expected_path.as_deref(),
+            job.session_id,
         )
     });
+    crate::sync::hooks::after_preview_job(&app_handle.state::<AppState>());
     match result {
         Ok(bytes) => {
-            let _ = responder.send(bytes);
             let state = app_handle.state::<AppState>();
+            if !crate::sync::hooks::can_publish_editor_render(
+                &state,
+                Some(job.load_generation),
+                job.session_id,
+            ) {
+                return;
+            }
+            let _ = responder.send(bytes);
             if let Some((generation, path)) = rendered_source
                 && state.load_image_generation.load(Ordering::SeqCst) == generation
             {
@@ -511,13 +576,15 @@ fn run_editor_job(app_handle: &tauri::AppHandle, job: PreviewJob) {
             }
         }
         Err(e) => {
-            log::error!("Preview worker error: {}", e);
+            if e != "Superseded or worker failed" {
+                log::error!("Preview worker error: {}", e);
+            }
         }
     }
 }
 
 fn run_viewer_job(app_handle: &tauri::AppHandle) {
-    let Some((adjustments, target_resolution)) =
+    let Some((adjustments, target_resolution, expected_path, load_generation)) =
         crate::platform::viewer_window::pending_viewer_render(app_handle)
     else {
         return;
@@ -535,9 +602,15 @@ fn run_viewer_job(app_handle: &tauri::AppHandle) {
             false,
             None,
             PreviewTarget::Viewer,
+            Some(load_generation),
+            Some(expected_path.as_str()),
+            None,
         )
     });
-    if let Err(e) = result {
+    crate::sync::hooks::after_preview_job(&app_handle.state::<AppState>());
+    if let Err(e) = result
+        && e != "Superseded or worker failed"
+    {
         log::error!("Viewer preview error: {}", e);
     }
 }
@@ -569,7 +642,7 @@ pub fn start_preview_worker(app_handle: tauri::AppHandle) {
                     }
                     PreviewTask::Viewer => viewer_pending = true,
                     PreviewTask::InstallFrame(frame, load_epoch, installed) => {
-                        let done = crate::video::install_frame(
+                        let done = crate::sync::hooks::install_video_frame(
                             &app_handle.state::<AppState>(),
                             frame,
                             load_epoch,

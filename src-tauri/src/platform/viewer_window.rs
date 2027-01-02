@@ -101,6 +101,7 @@ fn resolution_gap(session: &ViewerSession, resolution: u32) -> u32 {
     let resolution = resolution.min(full);
     match session.target_resolution {
         Some(target) => {
+            let target = crate::sync::hooks::effective_preview_resolution(target);
             let floor = if target >= full {
                 full
             } else {
@@ -129,17 +130,15 @@ fn render_target(session: &ViewerSession) -> Option<u32> {
     (!satisfied).then_some(target)
 }
 
-pub fn pending_viewer_render(app_handle: &AppHandle) -> Option<(serde_json::Value, u32)> {
+pub fn pending_viewer_render(
+    app_handle: &AppHandle,
+) -> Option<(serde_json::Value, u32, String, usize)> {
     if !viewer_is_open(app_handle) {
         return None;
     }
     let state = app_handle.state::<AppState>();
-    let loaded_path = state
-        .original_image
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|image| image.path.clone())?;
+    let (loaded_path, load_generation) =
+        crate::sync::hooks::snapshot_loaded_path_and_generation(&state)?;
     let viewer = viewer_state(&state);
     let target = render_target(&viewer.session)?;
     let source = viewer
@@ -147,7 +146,12 @@ pub fn pending_viewer_render(app_handle: &AppHandle) -> Option<(serde_json::Valu
         .source
         .as_ref()
         .filter(|source| source.path == loaded_path)?;
-    Some((source.adjustments.clone(), target))
+    Some((
+        source.adjustments.clone(),
+        target,
+        loaded_path,
+        load_generation,
+    ))
 }
 
 pub fn schedule_viewer_render(app_handle: &AppHandle) {
@@ -175,11 +179,18 @@ pub fn record_editor_source(
     adjustments: &serde_json::Value,
     content: FrameContent,
     interactive: bool,
+    expected_generation: Option<usize>,
 ) {
     if !viewer_is_open(app_handle) {
         return;
     }
-    viewer_state(&app_handle.state::<AppState>()).session.source = Some(ViewerSource {
+    let state = app_handle.state::<AppState>();
+    let mut viewer = viewer_state(&state);
+    if expected_generation.is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+    {
+        return;
+    }
+    viewer.session.source = Some(ViewerSource {
         path: path.to_string(),
         adjustments: adjustments.clone(),
         content,
@@ -206,7 +217,13 @@ pub fn handle_display_changed(
     schedule_viewer_render(app_handle);
 }
 
-pub fn sync_viewer_image(app_handle: &AppHandle, path: &str, base_size: (u32, u32), scale: f32) {
+pub fn sync_viewer_image(
+    app_handle: &AppHandle,
+    path: &str,
+    base_size: (u32, u32),
+    scale: f32,
+    expected_generation: Option<usize>,
+) {
     if !viewer_is_open(app_handle) || scale <= 0.0 {
         return;
     }
@@ -218,6 +235,11 @@ pub fn sync_viewer_image(app_handle: &AppHandle, path: &str, base_size: (u32, u3
     let state = app_handle.state::<AppState>();
     {
         let mut viewer = viewer_state(&state);
+        if expected_generation
+            .is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+        {
+            return;
+        }
         if viewer.session.image.as_ref() == Some(&image) {
             return;
         }
@@ -261,19 +283,28 @@ pub fn record_viewer_frame(
     content: FrameContent,
     resolution: u32,
     jpeg_bytes: Option<&[u8]>,
+    expected_generation: Option<usize>,
 ) {
-    {
+    let stored_jpeg = {
         let state = app_handle.state::<AppState>();
         let mut viewer = viewer_state(&state);
+        if expected_generation
+            .is_some_and(|g| state.load_image_generation.load(Ordering::SeqCst) != g)
+        {
+            return;
+        }
         viewer.session.shown = Some(ShownFrame {
             content,
             resolution,
         });
         if let Some(bytes) = jpeg_bytes {
             viewer.session.frame = Some(bytes.to_vec());
+            true
+        } else {
+            false
         }
-    }
-    if jpeg_bytes.is_some() {
+    };
+    if stored_jpeg {
         notify_viewer(app_handle, "viewer-updated");
     }
 }

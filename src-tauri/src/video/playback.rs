@@ -1168,13 +1168,15 @@ pub async fn video_export_frame(
 #[tauri::command]
 pub async fn video_install_frame(
     request: FrameRequest,
+    session_id: Option<u64>,
     app_handle: AppHandle,
 ) -> Result<FrameSize, String> {
-    let load_epoch = super::commands::current_load_epoch(&app_handle);
+    let load_epoch = crate::sync::hooks::begin_video_frame(&app_handle, session_id)?;
     let handle = app_handle.clone();
     let path = request.view.content_path.clone();
     let time = request.time;
     let image = blocking(move || {
+        let _frame_scope = crate::sync::hooks::video_frame_decode_scope(&handle, load_epoch);
         let ((width, height), packed) = render_still(&handle, &request, None)?;
         let rgb = Rgb32FImage::from_raw(width, height, wide_samples(&packed))
             .ok_or("Frame size mismatch")?;

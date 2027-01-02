@@ -543,15 +543,21 @@ fn generate_thumbnail_data_with_metadata(
             let mut cache = state.thumbnail_source_cache.lock().unwrap();
             cache.remove(path_str);
             let bytes = |entry: &ThumbnailSource| entry.image.as_bytes().len();
-            let mut total: usize = cache.values().map(|entry| bytes(entry)).sum();
-            while !cache.is_empty()
-                && (cache.len() >= THUMBNAIL_SOURCE_CACHE_ENTRIES
-                    || total + bytes(&base) > THUMBNAIL_SOURCE_CACHE_BYTES)
-            {
-                let key = cache.keys().next().cloned().unwrap();
-                total -= cache.remove(&key).map_or(0, |entry| bytes(&entry));
+            let (max_entries, max_bytes) = crate::sync::hooks::thumbnail_source_cache_limits((
+                THUMBNAIL_SOURCE_CACHE_ENTRIES,
+                THUMBNAIL_SOURCE_CACHE_BYTES,
+            ));
+            let base_bytes = bytes(&base);
+            if crate::sync::hooks::admit_thumbnail_source(base_bytes, max_entries, max_bytes) {
+                let mut total: usize = cache.values().map(|entry| bytes(entry)).sum();
+                while !cache.is_empty()
+                    && (cache.len() >= max_entries || total + base_bytes > max_bytes)
+                {
+                    let key = cache.keys().next().cloned().unwrap();
+                    total -= cache.remove(&key).map_or(0, |entry| bytes(&entry));
+                }
+                cache.insert(path_str.to_string(), Arc::clone(&base));
             }
-            cache.insert(path_str.to_string(), Arc::clone(&base));
             base
         };
 
@@ -764,7 +770,7 @@ fn generate_project_thumbnail(
     force_regenerate: bool,
     app_handle: &AppHandle,
     settings: &AppSettings,
-) -> Option<(String, String, u8, bool)> {
+) -> Option<(String, String, u8, bool, Option<u64>)> {
     let cover = crate::video::project_files::project_cover(Path::new(path_str))
         .filter(|cover| !is_video_project_file(cover))?;
     let cover_hash = get_cache_key_hash(&cover, settings)?;
@@ -773,27 +779,41 @@ fn generate_project_thumbnail(
     let medium_path = thumb_cache_dir.join(format!("{}_medium.jpg", cache_hash));
 
     if !force_regenerate && small_path.exists() && medium_path.exists() {
-        crate::app::storage::mark_used(&small_path);
-    } else {
-        let (cover_small, cover_medium, _, _) = generate_single_thumbnail_and_cache(
-            &cover,
-            thumb_cache_dir,
-            gpu_context,
-            None,
-            false,
-            app_handle,
-            settings,
-            None,
-        )?;
-        let written =
-            fs::copy(cover_small, &small_path).ok()? + fs::copy(cover_medium, &medium_path).ok()?;
-        crate::app::storage::record_thumbnail_write(written);
+        let (hit, generation) =
+            crate::sync::hooks::note_thumbnail_cache_hit(Path::new(path_str), &medium_path);
+        if hit {
+            crate::app::storage::mark_used(&small_path);
+            crate::app::storage::mark_used(&medium_path);
+            return Some((
+                small_path.to_string_lossy().into_owned(),
+                medium_path.to_string_lossy().into_owned(),
+                0,
+                false,
+                generation,
+            ));
+        }
     }
+    let (cover_small, cover_medium, _, _, _) = generate_single_thumbnail_and_cache(
+        &cover,
+        thumb_cache_dir,
+        gpu_context,
+        None,
+        false,
+        app_handle,
+        settings,
+        None,
+    )?;
+    let small_len = fs::copy(cover_small, &small_path).ok()?;
+    let medium_bytes = fs::read(cover_medium).ok()?;
+    let generation =
+        crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_bytes).ok()?;
+    crate::app::storage::record_thumbnail_write(small_len + medium_bytes.len() as u64);
     Some((
         small_path.to_string_lossy().into_owned(),
         medium_path.to_string_lossy().into_owned(),
         0,
         false,
+        generation,
     ))
 }
 
@@ -807,7 +827,7 @@ pub fn generate_single_thumbnail_and_cache(
     app_handle: &AppHandle,
     settings: &AppSettings,
     before_decode: Option<&dyn Fn()>,
-) -> Option<(String, String, u8, bool)> {
+) -> Option<(String, String, u8, bool, Option<u64>)> {
     if is_video_project_file(path_str) {
         return generate_project_thumbnail(
             path_str,
@@ -856,7 +876,8 @@ pub fn generate_single_thumbnail_and_cache(
     if let Some(remote) =
         crate::integrations::immich::placeholder_thumbnail(app_handle, path_str, thumb_cache_dir)
     {
-        return remote.map(|(small, medium)| (small, medium, rating, is_edited));
+        return remote
+            .map(|(small, medium, generation)| (small, medium, rating, is_edited, generation));
     }
 
     let cache_hash = compute_thumbnail_cache_hash(path_str, &adjustments_bytes, settings)?;
@@ -865,13 +886,19 @@ pub fn generate_single_thumbnail_and_cache(
     let medium_path = thumb_cache_dir.join(format!("{}_medium.jpg", cache_hash));
 
     if !force_regenerate && small_path.exists() && medium_path.exists() {
-        crate::app::storage::mark_used(&small_path);
-        return Some((
-            small_path.to_string_lossy().into_owned(),
-            medium_path.to_string_lossy().into_owned(),
-            rating,
-            is_edited,
-        ));
+        let (hit, generation) =
+            crate::sync::hooks::note_thumbnail_cache_hit(&source_path, &medium_path);
+        if hit {
+            crate::app::storage::mark_used(&small_path);
+            crate::app::storage::mark_used(&medium_path);
+            return Some((
+                small_path.to_string_lossy().into_owned(),
+                medium_path.to_string_lossy().into_owned(),
+                rating,
+                is_edited,
+                generation,
+            ));
+        }
     }
 
     // §3.5 cloud stub: there are no local bytes to decode, so surface the
@@ -886,16 +913,20 @@ pub fn generate_single_thumbnail_and_cache(
         .map(|m| m.len() == 0)
         .unwrap_or(false);
     if is_cloud_placeholder(&source_path) || is_empty_source {
-        return crate::sync::hooks::stub_thumbnails(&source_path, thumb_cache_dir).map(
-            |(small, medium)| {
-                (
-                    small.to_string_lossy().into_owned(),
-                    medium.to_string_lossy().into_owned(),
-                    rating,
-                    is_edited,
-                )
-            },
-        );
+        return crate::sync::hooks::stub_thumbnails(
+            &source_path,
+            thumb_cache_dir,
+            force_regenerate,
+        )
+        .map(|(small, medium, generation)| {
+            (
+                small.to_string_lossy().into_owned(),
+                medium.to_string_lossy().into_owned(),
+                rating,
+                is_edited,
+                generation,
+            )
+        });
     }
 
     let target_width_small = settings.small_thumbnail_resolution.unwrap_or(480);
@@ -918,14 +949,16 @@ pub fn generate_single_thumbnail_and_cache(
             encode_thumbnail(&thumb_image, target_width_medium),
         )
     {
-        let _ = fs::write(&small_path, &small_data);
-        let _ = fs::write(&medium_path, &medium_data);
+        fs::write(&small_path, &small_data).ok()?;
+        let generation =
+            crate::sync::hooks::write_local_medium_thumbnail(&medium_path, &medium_data).ok()?;
         crate::app::storage::record_thumbnail_write((small_data.len() + medium_data.len()) as u64);
         return Some((
             small_path.to_string_lossy().into_owned(),
             medium_path.to_string_lossy().into_owned(),
             rating,
             is_edited,
+            generation,
         ));
     }
     None
@@ -942,7 +975,7 @@ pub fn start_thumbnail_workers(app_handle: tauri::AppHandle) {
     let state = app_handle.state::<AppState>();
     let manager = state.thumbnail_manager.clone();
     let settings = load_settings(app_handle.clone()).unwrap_or_default();
-    let thread_count = settings.thumbnail_worker_threads.unwrap_or(4).clamp(1, 16);
+    let thread_count = settings.thumbnail_worker_threads.unwrap_or(4).clamp(1, 16) as usize;
 
     for worker in 0..thread_count {
         let app_clone = app_handle.clone();
@@ -952,7 +985,9 @@ pub fn start_thumbnail_workers(app_handle: tauri::AppHandle) {
             loop {
                 let path_to_process: String = {
                     let mut queue = manager_clone.queue.lock().unwrap();
-                    while queue.is_empty() {
+                    while queue.is_empty()
+                        || !crate::sync::hooks::thumbnail_worker_enabled(worker, thread_count)
+                    {
                         queue = manager_clone.cvar.wait(queue).unwrap();
                     }
                     let path = queue.pop_back().unwrap();
@@ -994,12 +1029,13 @@ pub fn start_thumbnail_workers(app_handle: tauri::AppHandle) {
                         Some(&prefetch),
                     );
 
-                    if let Some((small_path, medium_path, rating, is_edited)) = result {
+                    if let Some((small_path, medium_path, rating, is_edited, generation)) = result {
                         emit_thumbnail_generated(
                             &app_clone,
                             &path_to_process,
                             &small_path,
                             &medium_path,
+                            generation,
                             rating,
                             is_edited,
                         );
@@ -1136,6 +1172,7 @@ pub(crate) fn emit_thumbnail_seeded(
     path: &str,
     small_thumbnail_path: &str,
     medium_thumbnail_path: &str,
+    preview_generation: Option<u64>,
 ) {
     let _ = app_handle.emit(
         "thumbnail-generated",
@@ -1143,6 +1180,7 @@ pub(crate) fn emit_thumbnail_seeded(
             "path": path,
             "thumbnailPath": small_thumbnail_path,
             "previewPath": medium_thumbnail_path,
+            "previewGeneration": preview_generation,
         }),
     );
 }
@@ -1152,6 +1190,7 @@ pub fn emit_thumbnail_generated(
     path: &str,
     small_thumbnail_path: &str,
     medium_thumbnail_path: &str,
+    preview_generation: Option<u64>,
     rating: u8,
     is_edited: bool,
 ) {
@@ -1161,6 +1200,7 @@ pub fn emit_thumbnail_generated(
             "path": path,
             "thumbnailPath": small_thumbnail_path,
             "previewPath": medium_thumbnail_path,
+            "previewGeneration": preview_generation,
             "rating": rating,
             "is_edited": is_edited
         }),
@@ -1182,6 +1222,7 @@ pub fn clear_thumbnail_cache(app_handle: AppHandle) -> Result<(), String> {
 
     fs::create_dir_all(&thumb_cache_dir)
         .map_err(|e| format!("Failed to recreate thumbnail cache directory: {}", e))?;
+    crate::sync::hooks::on_thumbnail_cache_cleared(&thumb_cache_dir);
     crate::app::storage::reset_thumbnail_estimate();
 
     Ok(())
@@ -1294,12 +1335,13 @@ pub(crate) fn regenerate_thumbnails(
             None,
         );
 
-        if let Some((small_path, medium_path, rating, is_edited)) = result {
+        if let Some((small_path, medium_path, rating, is_edited, generation)) = result {
             emit_thumbnail_generated(
                 app_handle,
                 path_str,
                 &small_path,
                 &medium_path,
+                generation,
                 rating,
                 is_edited,
             );

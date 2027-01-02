@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import DockSection from './DockSection';
 import { useIsAndroid } from '../../../hooks/useOsPlatform';
 import { invoke } from '@tauri-apps/api/core';
@@ -8,6 +8,13 @@ import { useSyncStore } from '../../../store/useSyncStore';
 import { useSyncActions } from '../../../hooks/useSyncActions';
 import { Invokes } from '../../../types/invokes';
 import { SyncSettings } from '../../../types/sync';
+import {
+  commitSyncSettings,
+  enqueueSettingsTask,
+  getCommittedAppSettings,
+  setCommittedAppSettings,
+  stripSearchCriteria,
+} from '../../../utils/settingsQueue';
 import DeviceManagementPanel from './DeviceManagementPanel';
 import RecentlyDeletedView from './RecentlyDeletedView';
 import DiagnosticsSection from './DiagnosticsSection';
@@ -26,6 +33,7 @@ const DEFAULT_SYNC: SyncSettings = {
   autoWatchDcim: false,
   watchedMediaBuckets: [],
   workerBackfill: false,
+  lowMemoryMode: null,
 };
 
 /**
@@ -37,11 +45,13 @@ const DEFAULT_SYNC: SyncSettings = {
  */
 export default function SyncSettingsSection() {
   const appSettings = useSettingsStore((s) => s.appSettings);
-  const handleSettingsChange = useSettingsStore((s) => s.handleSettingsChange);
   const status = useSyncStore((s) => s.status);
   const { refreshStatus, configure, setCredentials } = useSyncActions();
 
   const [form, setForm] = useState<SyncSettings>(appSettings?.sync ?? DEFAULT_SYNC);
+  const [lowMemError, setLowMemError] = useState('');
+  const [reconfigError, setReconfigError] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
   const [accessKey, setAccessKey] = useState('');
   const [secretKey, setSecretKey] = useState('');
   const [savingCreds, setSavingCreds] = useState(false);
@@ -51,6 +61,50 @@ export default function SyncSettingsSection() {
   const [pickerManual, setPickerManual] = useState('');
   const [pairState, setPairState] = useState<'idle' | 'waiting' | 'applying' | 'done' | 'error'>('idle');
   const [pairMessage, setPairMessage] = useState('');
+  const ignoreSyncRef = useRef<SyncSettings | null>(null);
+  const formRef = useRef<SyncSettings>(form);
+  const pendingSavesRef = useRef(0);
+
+  const updateForm = (updater: SyncSettings | ((prev: SyncSettings) => SyncSettings)) => {
+    setForm((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      formRef.current = next;
+      return next;
+    });
+  };
+
+  const enqueueSave = (work: () => Promise<void>) => {
+    pendingSavesRef.current += 1;
+    setSavingSettings(true);
+    return enqueueSettingsTask(work).finally(() => {
+      pendingSavesRef.current -= 1;
+      if (pendingSavesRef.current === 0) {
+        setSavingSettings(false);
+      }
+    });
+  };
+
+  const publishReconciledSync = (nextSync: SyncSettings) => {
+    const fallback = useSettingsStore.getState().appSettings;
+    const reconciled =
+      commitSyncSettings(nextSync) ?? (fallback ? setCommittedAppSettings({ ...fallback, sync: nextSync }) : null);
+    if (reconciled) {
+      ignoreSyncRef.current = reconciled.sync ?? nextSync;
+      const prevTheme = useSettingsStore.getState().theme;
+      useSettingsStore.setState({
+        appSettings: reconciled,
+        ...(reconciled.theme && reconciled.theme !== prevTheme ? { theme: reconciled.theme } : {}),
+      });
+    }
+  };
+
+  const persistSyncSettings = async (nextSync: SyncSettings) => {
+    const diskBase = getCommittedAppSettings() ?? useSettingsStore.getState().appSettings;
+    if (!diskBase) return;
+    const nextDiskSettings = { ...diskBase, sync: nextSync };
+    await invoke(Invokes.SaveSettings, { settings: stripSearchCriteria(nextDiskSettings) });
+    publishReconciledSync(nextSync);
+  };
 
   useEffect(() => {
     void refreshStatus();
@@ -61,28 +115,37 @@ export default function SyncSettingsSection() {
   // and applies the whole sync config + credentials.
   useEffect(() => {
     const un = listen<string>('rrcloud-pair-callback', async (event) => {
-      setPairState('applying');
-      setPairMessage('Finishing sign-in…');
-      try {
-        const applied = await invoke<SyncSettings>(Invokes.SyncPairComplete, {
-          callbackUrl: event.payload,
-        });
-        setForm(applied);
-        if (appSettings) {
-          await handleSettingsChange({ ...appSettings, sync: applied });
+      await enqueueSave(async () => {
+        setPairState('applying');
+        setPairMessage('Finishing sign-in…');
+        try {
+          const outcome = await invoke<{ sync: SyncSettings; reconfigureError?: string | null }>(
+            Invokes.SyncPairComplete,
+            {
+              callbackUrl: event.payload,
+            },
+          );
+          updateForm(outcome.sync);
+          publishReconciledSync(outcome.sync);
+          await refreshStatus();
+          if (outcome.reconfigureError) {
+            setPairState('error');
+            setPairMessage(`Paired and saved settings, but engine reconfiguration failed: ${outcome.reconfigureError}`);
+          } else {
+            setReconfigError('');
+            setPairState('done');
+            setPairMessage('Paired! Cloud sync is configured.');
+          }
+        } catch (err) {
+          setPairState('error');
+          setPairMessage(String(err));
         }
-        setPairState('done');
-        setPairMessage('Paired! Cloud sync is configured.');
-        await refreshStatus();
-      } catch (err) {
-        setPairState('error');
-        setPairMessage(String(err));
-      }
+      });
     });
     return () => {
       void un.then((f) => f());
     };
-  }, [appSettings, handleSettingsChange, refreshStatus]);
+  }, [refreshStatus]);
 
   const beginPair = async () => {
     setPairState('waiting');
@@ -97,17 +160,66 @@ export default function SyncSettingsSection() {
   };
 
   useEffect(() => {
-    if (appSettings?.sync) setForm(appSettings.sync);
+    if (appSettings?.sync) {
+      if (ignoreSyncRef.current === appSettings.sync) {
+        ignoreSyncRef.current = null;
+        return;
+      }
+      updateForm(appSettings.sync);
+    }
   }, [appSettings?.sync]);
 
-  const patch = (next: Partial<SyncSettings>) => setForm((f) => ({ ...f, ...next }));
+  const patch = (next: Partial<SyncSettings>) => updateForm((f) => ({ ...f, ...next }));
 
-  const persist = async () => {
-    if (appSettings) {
-      await handleSettingsChange({ ...appSettings, sync: form });
-    }
-    await configure(form);
-    await refreshStatus();
+  const sameSyncConfigIgnoringLowMem = (a: SyncSettings, b: SyncSettings): boolean =>
+    a.enabled === b.enabled &&
+    a.endpoint === b.endpoint &&
+    a.bucket === b.bucket &&
+    a.region === b.region &&
+    a.forcePathStyle === b.forcePathStyle &&
+    a.uploadRequiresUnmetered === b.uploadRequiresUnmetered &&
+    a.uploadRequiresCharging === b.uploadRequiresCharging &&
+    a.cacheSizeGb === b.cacheSizeGb &&
+    a.previewBudgetGb === b.previewBudgetGb &&
+    a.previewPrefetchMonths === b.previewPrefetchMonths &&
+    a.autoWatchDcim === b.autoWatchDcim &&
+    a.workerBackfill === b.workerBackfill &&
+    a.watchedMediaBuckets.length === b.watchedMediaBuckets.length &&
+    a.watchedMediaBuckets.every((bucket, idx) => bucket === b.watchedMediaBuckets[idx]);
+
+  const persist = () => {
+    const submitted = { ...formRef.current };
+    const submittedBase = (getCommittedAppSettings() ?? useSettingsStore.getState().appSettings)?.sync ?? DEFAULT_SYNC;
+    return enqueueSave(async () => {
+      setReconfigError('');
+      const committedSync = (getCommittedAppSettings() ?? useSettingsStore.getState().appSettings)?.sync;
+      const latestBase = committedSync ?? DEFAULT_SYNC;
+      if (!sameSyncConfigIgnoringLowMem(submittedBase, latestBase)) {
+        updateForm(latestBase);
+        setReconfigError(
+          'Sync settings changed while this save was queued (for example from pairing); review the updated values before saving again.',
+        );
+        return;
+      }
+      const snapshot: SyncSettings =
+        committedSync && 'lowMemoryMode' in committedSync
+          ? { ...submitted, lowMemoryMode: committedSync.lowMemoryMode }
+          : submitted;
+      try {
+        await persistSyncSettings(snapshot);
+      } catch (err) {
+        setReconfigError(`Failed to save sync settings: ${String(err)}`);
+        return;
+      }
+      try {
+        await configure(snapshot);
+      } catch (err) {
+        await refreshStatus();
+        setReconfigError(`Settings saved, but engine reconfiguration failed: ${String(err)}`);
+        return;
+      }
+      await refreshStatus();
+    });
   };
 
   const saveCreds = async () => {
@@ -139,7 +251,7 @@ export default function SyncSettingsSection() {
   const addWatched = (name: string) => {
     const n = name.trim();
     if (!n) return;
-    setForm((f) =>
+    updateForm((f) =>
       f.watchedMediaBuckets.includes(n) ? f : { ...f, watchedMediaBuckets: [...f.watchedMediaBuckets, n] },
     );
     setPickerOpen(false);
@@ -147,7 +259,7 @@ export default function SyncSettingsSection() {
   };
 
   const removeWatched = (name: string) => {
-    setForm((f) => ({
+    updateForm((f) => ({
       ...f,
       watchedMediaBuckets: f.watchedMediaBuckets.filter((b) => b !== name),
     }));
@@ -155,9 +267,56 @@ export default function SyncSettingsSection() {
 
   const credsConfigured = status?.credentialsConfigured ?? false;
   const isAndroid = useIsAndroid();
+  const autoDetectedLabel = status?.lowMemoryAutoDetected
+    ? 'Auto (Active on this device)'
+    : 'Auto (Off on this device)';
+  const lowMemSelectValue = form.lowMemoryMode === true ? 'on' : form.lowMemoryMode === false ? 'off' : 'auto';
+
+  const onLowMemoryChange = (raw: string) => {
+    const lowMemoryMode = raw === 'on' ? true : raw === 'off' ? false : null;
+    setLowMemError('');
+    return enqueueSave(async () => {
+      const latest = getCommittedAppSettings() ?? useSettingsStore.getState().appSettings;
+      if (!latest) {
+        updateForm((f) => ({ ...f, lowMemoryMode }));
+        return;
+      }
+      const nextSavedSync: SyncSettings = { ...(latest.sync ?? DEFAULT_SYNC), lowMemoryMode };
+      try {
+        await persistSyncSettings(nextSavedSync);
+        updateForm((f) => ({ ...f, lowMemoryMode }));
+        await refreshStatus();
+      } catch (err) {
+        setLowMemError(String(err));
+      }
+    });
+  };
 
   return (
     <div className="flex flex-col gap-6">
+      <section className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-text-primary font-medium">Low-memory / Chromebook mode</h3>
+          <select
+            aria-label="Low-memory / Chromebook mode"
+            value={lowMemSelectValue}
+            disabled={savingSettings}
+            onChange={(e) => void onLowMemoryChange(e.target.value)}
+            className="px-2 py-1 rounded-md bg-bg-primary border border-border-color/40 text-text-primary text-sm disabled:opacity-50"
+          >
+            <option value="auto">{autoDetectedLabel}</option>
+            <option value="on">On</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        {lowMemError && <p className="text-red-400 text-xs">Failed to save Low-RAM setting: {lowMemError}</p>}
+        <p className="text-text-secondary text-sm">
+          Edits 2560 px smart previews instead of full RAWs, disables background neighbor preloading, caps
+          CPU/GPU/WebKit caches, and releases editor memory when returning to the library. Exports still render from
+          full originals.
+        </p>
+      </section>
+
       <section className="flex flex-col gap-3">
         <h3 className="text-text-primary font-medium">Pair with cloud</h3>
         <p className="text-text-secondary text-sm">
@@ -294,9 +453,14 @@ export default function SyncSettingsSection() {
             onChange={(e) => patch({ workerBackfill: e.target.checked })}
           />
         </label>
-        <button className="self-start px-3 py-1.5 rounded-md bg-accent text-button-text" onClick={() => void persist()}>
+        <button
+          className="self-start px-3 py-1.5 rounded-md bg-accent text-button-text disabled:opacity-50"
+          disabled={savingSettings}
+          onClick={() => void persist()}
+        >
           Save & reconfigure
         </button>
+        {reconfigError && <p className="text-red-400 text-xs">{reconfigError}</p>}
       </section>
 
       <section className="flex flex-col gap-3">

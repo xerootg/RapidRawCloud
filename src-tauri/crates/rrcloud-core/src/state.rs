@@ -410,6 +410,18 @@ const T_DELETED: TableDefinition<&str, &[u8]> = TableDefinition::new("deleted_se
 /// an original. Local bookkeeping only (never published). Losing a row costs
 /// one redundant attempt, never correctness; a success removes its rows.
 const T_DERIVATION: TableDefinition<&str, &[u8]> = TableDefinition::new("derivation_outcomes");
+/// `preview_dims`: `content_id` -> `(orig_width, orig_height)` (§4.3/§4.4).
+/// Persists measured original dimensions advertised by `Kind::Preview`
+/// entries so a preview polled before its matching `Kind::Original` still
+/// populates `(w, h)` when the original arrives, and lets the worker remember
+/// which existing bucket previews already have dimensions advertised.
+const T_PREVIEW_DIMS: TableDefinition<&str, (u32, u32)> = TableDefinition::new("preview_dims");
+/// `content_originals`: `(content_id, relkey)` -> `()` secondary index over
+/// `T_ITEMS` (`Kind::Original` rows), so `Kind::Preview` dimension backfill
+/// looks up matching originals in `O(log N)` instead of scanning and
+/// JSON-decoding the whole item table on every preview entry.
+const T_CONTENT_ORIGINALS: TableDefinition<(&str, &str), ()> =
+    TableDefinition::new("content_originals");
 /// `meta`: string key -> JSON value (device id, schema version, cursors,
 /// counters).
 const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -452,6 +464,8 @@ const K_META_PENDING_PREFIX: &str = "meta_pending:";
 /// Set once the one-time §2.2 earliest-mtime backfill
 /// ([`crate::mtime::backfill_earliest_mtimes`]) has completed on this db.
 const K_MTIME_BACKFILL_DONE: &str = "mtime_backfill_v1";
+/// Set once `T_CONTENT_ORIGINALS` has been populated from `T_ITEMS`.
+const K_CONTENT_ORIGINALS_IDX_V1: &str = "content_originals_idx_v1";
 
 /// The meta key holding the server-time publish stamp of the own-prefix
 /// segment starting at `first_seq` (zero-padded hex, so keys sort in seq
@@ -1009,6 +1023,41 @@ fn read_item(
     }
 }
 
+/// Effective content identity of an `ItemRecord` for `T_CONTENT_ORIGINALS`
+/// indexing (`Kind::Original` rows only).
+fn indexed_original_content_id(record: &ItemRecord) -> Option<ContentId> {
+    if record.kind != Kind::Original {
+        return None;
+    }
+    record
+        .content_id
+        .clone()
+        .or_else(|| record.blake3.as_ref().map(ContentId::from_blake3))
+}
+
+/// Keeps `T_CONTENT_ORIGINALS` synchronized with `T_ITEMS` whenever an item
+/// row is inserted, updated, transitioned, or deleted.
+fn sync_content_originals_index(
+    txn: &redb::WriteTransaction,
+    raw_relkey: &str,
+    old: Option<&ItemRecord>,
+    new: Option<&ItemRecord>,
+) -> Result<(), StateError> {
+    let old_cid = old.and_then(indexed_original_content_id);
+    let new_cid = new.and_then(indexed_original_content_id);
+    if old_cid == new_cid {
+        return Ok(());
+    }
+    let mut idx = txn.open_table(T_CONTENT_ORIGINALS).map_err(db_err)?;
+    if let Some(cid) = old_cid {
+        idx.remove((cid.as_str(), raw_relkey)).map_err(db_err)?;
+    }
+    if let Some(cid) = new_cid {
+        idx.insert((cid.as_str(), raw_relkey), ()).map_err(db_err)?;
+    }
+    Ok(())
+}
+
 /// Reads the multipart state from any readable `uploads` table.
 fn read_upload(
     uploads: &impl ReadableTable<&'static str, &'static [u8]>,
@@ -1246,6 +1295,41 @@ impl SyncDb {
         txn.open_table(T_OUTBOUND).map_err(db_err)?;
         txn.open_table(T_DELETED).map_err(db_err)?;
         txn.open_table(T_DERIVATION).map_err(db_err)?;
+        txn.open_table(T_PREVIEW_DIMS).map_err(db_err)?;
+        txn.open_table(T_CONTENT_ORIGINALS).map_err(db_err)?;
+        {
+            let needs_idx = {
+                let meta = txn.open_table(T_META).map_err(db_err)?;
+                !meta_get::<bool>(&meta, K_CONTENT_ORIGINALS_IDX_V1)?.unwrap_or(false)
+            };
+            if needs_idx {
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                {
+                    let items = txn.open_table(T_ITEMS).map_err(db_err)?;
+                    for entry in items.iter().map_err(db_err)? {
+                        let (k, v) = entry.map_err(db_err)?;
+                        let raw_k = k.value();
+                        if RelKey::new(raw_k).is_ok() {
+                            if let Ok(rec) = serde_json::from_slice::<ItemRecord>(v.value()) {
+                                if let Some(cid) = indexed_original_content_id(&rec) {
+                                    pairs.push((cid.as_str().to_owned(), raw_k.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !pairs.is_empty() {
+                    let mut idx = txn.open_table(T_CONTENT_ORIGINALS).map_err(db_err)?;
+                    for (cid, rk) in &pairs {
+                        idx.insert((cid.as_str(), rk.as_str()), ())
+                            .map_err(db_err)?;
+                    }
+                }
+                let mut meta = txn.open_table(T_META).map_err(db_err)?;
+                meta.insert(K_CONTENT_ORIGINALS_IDX_V1, to_json(&true)?.as_slice())
+                    .map_err(db_err)?;
+            }
+        }
         txn.commit().map_err(db_err)?;
 
         // First creation: make the new file's directory entry itself
@@ -1447,9 +1531,16 @@ impl SyncDb {
     /// rows.
     pub fn delete_item_raw(&self, raw: &str) -> Result<bool, StateError> {
         self.with_txn(|t| {
-            let mut items = t.txn.open_table(T_ITEMS).map_err(db_err)?;
-            let previous = items.remove(raw).map_err(db_err)?;
-            Ok(previous.is_some())
+            let previous_rec = {
+                let mut items = t.txn.open_table(T_ITEMS).map_err(db_err)?;
+                let previous = items.remove(raw).map_err(db_err)?;
+                previous.map(|g| serde_json::from_slice::<ItemRecord>(g.value()).ok())
+            };
+            let Some(old_opt) = previous_rec else {
+                return Ok(false);
+            };
+            sync_content_originals_index(t.txn, raw, old_opt.as_ref(), None)?;
+            Ok(true)
         })
     }
 
@@ -1917,14 +2008,7 @@ impl SyncDb {
         key: &DerivationKey,
         outcome: &DerivationOutcome,
     ) -> Result<(), StateError> {
-        self.with_txn(|t| {
-            let mut table = t.txn.open_table(T_DERIVATION).map_err(db_err)?;
-            let value = to_json(outcome)?;
-            table
-                .insert(key.table_key().as_str(), value.as_slice())
-                .map_err(db_err)?;
-            Ok(())
-        })
+        self.with_txn(|t| t.put_derivation_outcome(key, outcome))
     }
 
     /// Removes the derivation-ledger row for `key` (the attempt it records
@@ -1938,6 +2022,30 @@ impl SyncDb {
                 .is_some();
             Ok(removed)
         })
+    }
+
+    /// Reads the persisted measured original dimensions `(w, h)` advertised for
+    /// `content_id` via `Kind::Preview` journal entries (§4.3/§4.4).
+    pub fn get_preview_dims(
+        &self,
+        content_id: &ContentId,
+    ) -> Result<Option<(u32, u32)>, StateError> {
+        let txn = self.begin_read()?;
+        let table = txn.open_table(T_PREVIEW_DIMS).map_err(db_err)?;
+        let dims = table
+            .get(content_id.as_str())
+            .map_err(db_err)?
+            .map(|g| g.value());
+        Ok(dims)
+    }
+
+    /// Persists measured original dimensions `(w, h)` for `content_id`.
+    pub fn set_preview_dims(
+        &self,
+        content_id: &ContentId,
+        dims: (u32, u32),
+    ) -> Result<(), StateError> {
+        self.with_txn(|t| t.set_preview_dims(content_id, dims))
     }
 
     /// Every deleted-set record, ascending by relkey (the manifest
@@ -2711,6 +2819,22 @@ impl StateTxn<'_> {
         read_item(&items, relkey)
     }
 
+    /// [`SyncDb::iter_items`] within this transaction (sees the
+    /// transaction's own uncommitted writes).
+    pub fn iter_items(&self) -> Result<Vec<(RelKey, ItemRecord)>, StateError> {
+        let items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in items.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            let raw = key.value();
+            out.push((
+                from_stored_str_at(raw, raw)?,
+                from_json_at(raw, value.value())?,
+            ));
+        }
+        Ok(out)
+    }
+
     /// [`SyncDb::has_applied`] within this transaction — the §2.2 apply
     /// loop's dedup check, inside the same commit as the apply itself.
     pub fn has_applied(&self, device: &DeviceId, seq: u64) -> Result<bool, StateError> {
@@ -2769,6 +2893,69 @@ impl StateTxn<'_> {
         Ok(meta_get(&meta, K_PUBLISHED_CURSOR)?.unwrap_or(0))
     }
 
+    /// [`SyncDb::put_derivation_outcome`] within this transaction.
+    pub fn put_derivation_outcome(
+        &self,
+        key: &DerivationKey,
+        outcome: &DerivationOutcome,
+    ) -> Result<(), StateError> {
+        let mut table = self.txn.open_table(T_DERIVATION).map_err(db_err)?;
+        let value = to_json(outcome)?;
+        table
+            .insert(key.table_key().as_str(), value.as_slice())
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// [`SyncDb::get_preview_dims`] within this transaction.
+    pub fn get_preview_dims(
+        &self,
+        content_id: &ContentId,
+    ) -> Result<Option<(u32, u32)>, StateError> {
+        let table = self.txn.open_table(T_PREVIEW_DIMS).map_err(db_err)?;
+        let dims = table
+            .get(content_id.as_str())
+            .map_err(db_err)?
+            .map(|g| g.value());
+        Ok(dims)
+    }
+
+    /// [`SyncDb::set_preview_dims`] within this transaction.
+    pub fn set_preview_dims(
+        &self,
+        content_id: &ContentId,
+        dims: (u32, u32),
+    ) -> Result<(), StateError> {
+        if dims.0 == 0 || dims.1 == 0 {
+            return Ok(());
+        }
+        let mut table = self.txn.open_table(T_PREVIEW_DIMS).map_err(db_err)?;
+        table.insert(content_id.as_str(), dims).map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Returns all `Kind::Original` item relkeys currently indexed under
+    /// `content_id` in `O(log N + K)` via `T_CONTENT_ORIGINALS`.
+    pub fn originals_by_content_id(
+        &self,
+        content_id: &ContentId,
+    ) -> Result<Vec<RelKey>, StateError> {
+        let idx = self.txn.open_table(T_CONTENT_ORIGINALS).map_err(db_err)?;
+        let target = content_id.as_str();
+        let mut out = Vec::new();
+        for entry in idx.range((target, "")..).map_err(db_err)? {
+            let (key, _) = entry.map_err(db_err)?;
+            let (cid, raw_rk) = key.value();
+            if cid != target {
+                break;
+            }
+            if let Ok(rk) = RelKey::new(raw_rk) {
+                out.push(rk);
+            }
+        }
+        Ok(out)
+    }
+
     /// [`SyncDb::insert_item`] within this transaction.
     pub fn insert_item(&self, relkey: &RelKey, record: &ItemRecord) -> Result<bool, StateError> {
         if !legal_entry(record.state) {
@@ -2777,24 +2964,35 @@ impl StateTxn<'_> {
                 state: record.state,
             });
         }
-        let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
-        if items.get(relkey.as_str()).map_err(db_err)?.is_some() {
-            return Ok(false);
+        {
+            let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
+            if items.get(relkey.as_str()).map_err(db_err)?.is_some() {
+                return Ok(false);
+            }
+            let value = to_json(record)?;
+            items
+                .insert(relkey.as_str(), value.as_slice())
+                .map_err(db_err)?;
         }
-        let value = to_json(record)?;
-        items
-            .insert(relkey.as_str(), value.as_slice())
-            .map_err(db_err)?;
+        sync_content_originals_index(self.txn, relkey.as_str(), None, Some(record))?;
         Ok(true)
     }
 
     /// [`SyncDb::replay_put_item`] within this transaction.
     pub fn replay_put_item(&self, relkey: &RelKey, record: &ItemRecord) -> Result<(), StateError> {
-        let value = to_json(record)?;
-        let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
-        items
-            .insert(relkey.as_str(), value.as_slice())
-            .map_err(db_err)?;
+        let old = {
+            let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
+            let old = items
+                .get(relkey.as_str())
+                .map_err(db_err)?
+                .and_then(|g| serde_json::from_slice::<ItemRecord>(g.value()).ok());
+            let value = to_json(record)?;
+            items
+                .insert(relkey.as_str(), value.as_slice())
+                .map_err(db_err)?;
+            old
+        };
+        sync_content_originals_index(self.txn, relkey.as_str(), old.as_ref(), Some(record))?;
         Ok(())
     }
 
@@ -2807,28 +3005,32 @@ impl StateTxn<'_> {
         expected_state: ItemState,
         record: &ItemRecord,
     ) -> Result<(), StateError> {
-        let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
-        let stored = match read_item(&items, relkey)? {
-            None => {
+        let stored = {
+            let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
+            let stored = match read_item(&items, relkey)? {
+                None => {
+                    return Err(StateError::StaleState {
+                        relkey: relkey.clone(),
+                        expected: expected_state,
+                        found: None,
+                    });
+                }
+                Some(record) => record,
+            };
+            if stored.state != expected_state {
                 return Err(StateError::StaleState {
                     relkey: relkey.clone(),
                     expected: expected_state,
-                    found: None,
+                    found: Some(stored.state),
                 });
             }
-            Some(record) => record,
+            let value = to_json(record)?;
+            items
+                .insert(relkey.as_str(), value.as_slice())
+                .map_err(db_err)?;
+            stored
         };
-        if stored.state != expected_state {
-            return Err(StateError::StaleState {
-                relkey: relkey.clone(),
-                expected: expected_state,
-                found: Some(stored.state),
-            });
-        }
-        let value = to_json(record)?;
-        items
-            .insert(relkey.as_str(), value.as_slice())
-            .map_err(db_err)?;
+        sync_content_originals_index(self.txn, relkey.as_str(), Some(&stored), Some(record))?;
         Ok(())
     }
 
@@ -2837,9 +3039,16 @@ impl StateTxn<'_> {
     /// [`StateTxn::queue_remove`] (both queues), [`StateTxn::clear_upload`]
     /// and [`StateTxn::remove_xmp_seen`] in the same closure.
     pub fn delete_item(&self, relkey: &RelKey) -> Result<bool, StateError> {
-        let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
-        let previous = items.remove(relkey.as_str()).map_err(db_err)?;
-        Ok(previous.is_some())
+        let previous = {
+            let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
+            let prev = items.remove(relkey.as_str()).map_err(db_err)?;
+            prev.map(|g| serde_json::from_slice::<ItemRecord>(g.value()).ok())
+        };
+        let Some(old_opt) = previous else {
+            return Ok(false);
+        };
+        sync_content_originals_index(self.txn, relkey.as_str(), old_opt.as_ref(), None)?;
+        Ok(true)
     }
 
     /// [`SyncDb::transition`] within this transaction — the composite
@@ -2861,32 +3070,37 @@ impl StateTxn<'_> {
                 to,
             });
         }
-        let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
-        // (2) + (3) Compare-and-set against the stored state.
-        let stored = match read_item(&items, relkey)? {
-            None => {
+        let (old_record, record) = {
+            let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
+            // (2) + (3) Compare-and-set against the stored state.
+            let stored = match read_item(&items, relkey)? {
+                None => {
+                    return Err(StateError::StaleState {
+                        relkey: relkey.clone(),
+                        expected: expected_from,
+                        found: None,
+                    });
+                }
+                Some(record) => record,
+            };
+            if stored.state != expected_from {
                 return Err(StateError::StaleState {
                     relkey: relkey.clone(),
                     expected: expected_from,
-                    found: None,
+                    found: Some(stored.state),
                 });
             }
-            Some(record) => record,
+            let old = stored.clone();
+            let mut record = stored;
+            mutate(&mut record);
+            record.state = to; // the transition owns the state field
+            let value = to_json(&record)?;
+            items
+                .insert(relkey.as_str(), value.as_slice())
+                .map_err(db_err)?;
+            (old, record)
         };
-        if stored.state != expected_from {
-            return Err(StateError::StaleState {
-                relkey: relkey.clone(),
-                expected: expected_from,
-                found: Some(stored.state),
-            });
-        }
-        let mut record = stored;
-        mutate(&mut record);
-        record.state = to; // the transition owns the state field
-        let value = to_json(&record)?;
-        items
-            .insert(relkey.as_str(), value.as_slice())
-            .map_err(db_err)?;
+        sync_content_originals_index(self.txn, relkey.as_str(), Some(&old_record), Some(&record))?;
         Ok(record)
     }
 
@@ -2897,31 +3111,36 @@ impl StateTxn<'_> {
         expected_state: ItemState,
         mutate: impl FnOnce(&mut ItemRecord),
     ) -> Result<ItemRecord, StateError> {
-        let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
-        let stored = match read_item(&items, relkey)? {
-            None => {
+        let (old_record, record) = {
+            let mut items = self.txn.open_table(T_ITEMS).map_err(db_err)?;
+            let stored = match read_item(&items, relkey)? {
+                None => {
+                    return Err(StateError::StaleState {
+                        relkey: relkey.clone(),
+                        expected: expected_state,
+                        found: None,
+                    });
+                }
+                Some(record) => record,
+            };
+            if stored.state != expected_state {
                 return Err(StateError::StaleState {
                     relkey: relkey.clone(),
                     expected: expected_state,
-                    found: None,
+                    found: Some(stored.state),
                 });
             }
-            Some(record) => record,
+            let old = stored.clone();
+            let mut record = stored;
+            mutate(&mut record);
+            record.state = expected_state; // state-preserving by contract
+            let value = to_json(&record)?;
+            items
+                .insert(relkey.as_str(), value.as_slice())
+                .map_err(db_err)?;
+            (old, record)
         };
-        if stored.state != expected_state {
-            return Err(StateError::StaleState {
-                relkey: relkey.clone(),
-                expected: expected_state,
-                found: Some(stored.state),
-            });
-        }
-        let mut record = stored;
-        mutate(&mut record);
-        record.state = expected_state; // state-preserving by contract
-        let value = to_json(&record)?;
-        items
-            .insert(relkey.as_str(), value.as_slice())
-            .map_err(db_err)?;
+        sync_content_originals_index(self.txn, relkey.as_str(), Some(&old_record), Some(&record))?;
         Ok(record)
     }
 

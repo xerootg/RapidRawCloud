@@ -260,6 +260,9 @@ pub struct PreviewJob {
     pub request_analytics: bool,
     pub compute_waveform: bool,
     pub active_waveform_channel: Option<String>,
+    pub load_generation: usize,
+    pub expected_path: Option<String>,
+    pub session_id: Option<u64>,
     pub responder: tokio::sync::oneshot::Sender<Vec<u8>>,
 }
 
@@ -274,6 +277,8 @@ pub struct AnalyticsJob {
     pub frame: AnalyticsFrame,
     pub compute_waveform: bool,
     pub active_waveform_channel: Option<String>,
+    pub expected_generation: Option<usize>,
+    pub session_id: Option<u64>,
 }
 
 pub struct AnalyticsConfig {
@@ -282,6 +287,8 @@ pub struct AnalyticsConfig {
     pub active_waveform_channel: Option<String>,
     pub sender: Sender<AnalyticsJob>,
     pub space: OutputColorSpace,
+    pub expected_generation: Option<usize>,
+    pub session_id: Option<u64>,
 }
 
 pub struct ThumbnailProgressTracker {
@@ -371,7 +378,7 @@ pub struct AppState {
     pub uncropped_source_cache: Mutex<HashMap<u64, Arc<DynamicImage>>>,
     pub thumbnail_source_cache: Mutex<HashMap<String, Arc<ThumbnailSource>>>,
     pub load_image_generation: Arc<AtomicUsize>,
-    pub image_load_epoch: AtomicUsize,
+    pub image_load_epoch: Arc<AtomicUsize>,
     pub wgpu_presented_generation: AtomicUsize,
     pub full_warped_cache: Mutex<Option<(u64, Arc<DynamicImage>)>>,
     pub full_warped_build_lock: Mutex<()>,

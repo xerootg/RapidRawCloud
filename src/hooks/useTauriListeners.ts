@@ -17,6 +17,7 @@ import { getVideo } from '../store/useVideoStore';
 import { photoEditorImage, shownContent } from '../store/videoIntegration';
 import { adjustmentsFromMetadata, fetchImageDefaults } from '../utils/developDefaults';
 import { globalImageCache } from '../utils/ImageLRUCache';
+import { isWireEditorSessionOpen } from '../utils/backendPayload';
 
 const THUMBNAIL_REFRESH_LIMIT = 500;
 
@@ -40,6 +41,9 @@ const parseAnalyticsPacket = async (buffer: ArrayBuffer) => {
   const pathLength = readU32();
   const path = new TextDecoder().decode(new Uint8Array(buffer, offset, pathLength));
   offset += pathLength;
+  const sidLo = readU32();
+  const sidHi = readU32();
+  const wireSessionId = sidHi * 4294967296 + sidLo;
   const sdrWhite = view.getFloat32(offset, true);
   offset += 4;
 
@@ -71,7 +75,7 @@ const parseAnalyticsPacket = async (buffer: ArrayBuffer) => {
     waveform = { width, height, rgb, luma, parade, vectorscope };
   }
 
-  return { path, sdrWhite, histogram, waveform };
+  return { path, wireSessionId, sdrWhite, histogram, waveform };
 };
 
 interface TauriListenerProps {
@@ -119,6 +123,8 @@ export function useTauriListeners({
 
   const thumbnailBuffer = useRef<Record<string, string>>({});
   const mediumThumbnailBuffer = useRef<Record<string, string>>({});
+  const mediumThumbnailGenRef = useRef<Map<string, number>>(new Map());
+  const evictedMediumUrlGenRef = useRef<Map<string, number>>(new Map());
   const ratingBuffer = useRef<Record<string, number>>({});
   const editStatusBuffer = useRef<Record<string, boolean>>({});
   const metadataBuffer = useRef<Record<string, { flag: any; tags: any; needs_ai: boolean }>>({});
@@ -251,13 +257,45 @@ export function useTauriListeners({
       }),
       listen('thumbnail-generated', (event: any) => {
         if (!isEffectActive) return;
-        const { path, thumbnailPath, previewPath, rating, is_edited, data } = event.payload;
+        const { path, thumbnailPath, previewPath, previewGeneration, rating, is_edited, data } = event.payload;
+
+        const recordMediumGen = (imgPath: string, gen: number | undefined) => {
+          const map = mediumThumbnailGenRef.current;
+          map.delete(imgPath);
+          if (gen !== undefined) {
+            map.set(imgPath, gen);
+            while (map.size > 16384) {
+              const oldest = map.keys().next().value;
+              if (oldest === undefined) break;
+              map.delete(oldest);
+            }
+          }
+        };
 
         if (thumbnailPath && previewPath) {
-          thumbnailBuffer.current[path] = convertFileSrc(thumbnailPath.replace(/\\/g, '/'));
-          mediumThumbnailBuffer.current[path] = convertFileSrc(previewPath.replace(/\\/g, '/'));
+          const smallUrl = convertFileSrc(thumbnailPath.replace(/\\/g, '/'));
+          const previewUrl = convertFileSrc(previewPath.replace(/\\/g, '/'));
+          const gen = typeof previewGeneration === 'number' && previewGeneration > 0 ? previewGeneration : undefined;
+          const existingGen = mediumThumbnailGenRef.current.get(path);
+          thumbnailBuffer.current[path] = smallUrl;
+          if (existingGen !== undefined && (gen === undefined || gen < existingGen)) {
+            // Do not let a delayed older thumbnail-generated event overwrite a newer generation.
+          } else {
+            const evictedGen = evictedMediumUrlGenRef.current.get(previewUrl);
+            if (evictedGen !== undefined && (gen === undefined || gen <= evictedGen)) {
+              mediumThumbnailBuffer.current[path] = smallUrl;
+              recordMediumGen(path, gen);
+            } else {
+              if (evictedGen !== undefined && gen !== undefined && gen > evictedGen) {
+                evictedMediumUrlGenRef.current.delete(previewUrl);
+              }
+              recordMediumGen(path, gen);
+              mediumThumbnailBuffer.current[path] = previewUrl;
+            }
+          }
           refs.current.markGenerated(path);
         } else if (data) {
+          mediumThumbnailGenRef.current.delete(path);
           thumbnailBuffer.current[path] = data;
           mediumThumbnailBuffer.current[path] = data;
           refs.current.markGenerated(path);
@@ -579,10 +617,17 @@ export function useTauriListeners({
       }),
       listen('wgpu-frame-ready', (event: any) => {
         const editorState = useEditorStore.getState();
+        const path = event.payload?.path;
+        const wireSessionId =
+          typeof event.payload?.sessionId === 'number' && event.payload.sessionId > 0
+            ? event.payload.sessionId
+            : undefined;
         if (
           isEffectActive &&
           editorState.wgpuPhase === 'hidden' &&
-          event.payload?.path === shownContent(editorState.selectedImage?.path)
+          typeof path === 'string' &&
+          path === shownContent(editorState.selectedImage?.path) &&
+          (wireSessionId === undefined || isWireEditorSessionOpen(wireSessionId, path))
         ) {
           editorState.setEditor({ wgpuPhase: 'arming' });
         }
@@ -632,6 +677,75 @@ export function useTauriListeners({
             : { path: payload?.path ?? null, message: String(payload?.message ?? payload) };
         useSyncStore.getState().setError(error);
       }),
+      listen<{
+        evicted?: Array<{ aliasPath: string; generation?: number }>;
+        aliasPaths?: string[];
+        imagePaths?: string[];
+      }>('sync-medium-thumbnails-evicted', (event) => {
+        if (!isEffectActive) return;
+        const evictedItems = event.payload?.evicted ?? [];
+        const fallbackPaths = event.payload?.aliasPaths ?? [];
+        if (evictedItems.length === 0 && fallbackPaths.length === 0) return;
+
+        const recordEvictedUrlGen = (url: string, gen: number) => {
+          const map = evictedMediumUrlGenRef.current;
+          const prevRecorded = map.get(url);
+          if (prevRecorded === undefined || gen > prevRecorded) {
+            map.delete(url);
+            map.set(url, gen);
+            while (map.size > 4096) {
+              const oldest = map.keys().next().value;
+              if (oldest === undefined) break;
+              map.delete(oldest);
+            }
+          }
+        };
+
+        const evictedGenByUrl = new Map<string, number>();
+        for (const item of evictedItems) {
+          if (!item?.aliasPath) continue;
+          const url = convertFileSrc(item.aliasPath.replace(/\\/g, '/'));
+          const gen = typeof item.generation === 'number' && item.generation > 0 ? item.generation : undefined;
+          const effectiveGen = gen ?? Number.MAX_SAFE_INTEGER;
+          const prev = evictedGenByUrl.get(url);
+          if (prev === undefined || effectiveGen > prev) {
+            evictedGenByUrl.set(url, effectiveGen);
+          }
+          recordEvictedUrlGen(url, effectiveGen);
+        }
+        for (const p of fallbackPaths) {
+          const url = convertFileSrc(p.replace(/\\/g, '/'));
+          if (!evictedGenByUrl.has(url)) {
+            evictedGenByUrl.set(url, Number.MAX_SAFE_INTEGER);
+            recordEvictedUrlGen(url, Number.MAX_SAFE_INTEGER);
+          }
+        }
+
+        const shouldEvict = (imgPath: string, url: string): boolean => {
+          const evictedGen = evictedGenByUrl.get(url);
+          if (evictedGen === undefined) return false;
+          const currentGen = mediumThumbnailGenRef.current.get(imgPath);
+          return currentGen === undefined || currentGen <= evictedGen;
+        };
+
+        for (const [imgPath, url] of Object.entries(mediumThumbnailBuffer.current)) {
+          if (shouldEvict(imgPath, url)) {
+            delete mediumThumbnailBuffer.current[imgPath];
+          }
+        }
+        useProcessStore.getState().setProcess((state) => {
+          let changed = false;
+          const next: Record<string, string> = {};
+          for (const [imgPath, url] of Object.entries(state.mediumThumbnails)) {
+            if (shouldEvict(imgPath, url)) {
+              changed = true;
+            } else {
+              next[imgPath] = url;
+            }
+          }
+          return changed ? { mediumThumbnails: next } : {};
+        });
+      }),
     ];
 
     invoke<AiJobsStatus>(Invokes.GetAiJobsStatus)
@@ -644,8 +758,9 @@ export function useTauriListeners({
     const analyticsChannel = new Channel<ArrayBuffer>();
     analyticsChannel.onmessage = async (buffer) => {
       const sequence = ++analyticsSequence;
-      const { path, sdrWhite, histogram, waveform } = await parseAnalyticsPacket(buffer);
+      const { path, wireSessionId, sdrWhite, histogram, waveform } = await parseAnalyticsPacket(buffer);
       if (!isEffectActive || sequence < latestAppliedAnalytics) return;
+      if (wireSessionId > 0 && !isWireEditorSessionOpen(wireSessionId, path)) return;
       if (path !== useEditorStore.getState().selectedImage?.path && path !== getVideo().session?.path) return;
       latestAppliedAnalytics = sequence;
       const update: { histogram?: any; waveform?: WaveformData; scopeWhite: number } = { scopeWhite: sdrWhite };
@@ -675,6 +790,8 @@ export function useTauriListeners({
       }
       thumbnailBuffer.current = {};
       mediumThumbnailBuffer.current = {};
+      mediumThumbnailGenRef.current.clear();
+      evictedMediumUrlGenRef.current.clear();
       ratingBuffer.current = {};
       editStatusBuffer.current = {};
       metadataBuffer.current = {};

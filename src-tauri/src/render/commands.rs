@@ -252,8 +252,12 @@ pub async fn apply_adjustments(
     request_analytics: bool,
     compute_waveform: bool,
     active_waveform_channel: Option<String>,
+    expected_path: Option<String>,
+    session_id: Option<u64>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Response, String> {
+    let load_generation =
+        crate::sync::hooks::admit_editor_preview_job(&state, expected_path.as_deref(), session_id)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
 
     {
@@ -272,6 +276,9 @@ pub async fn apply_adjustments(
                 request_analytics,
                 compute_waveform,
                 active_waveform_channel,
+                load_generation,
+                expected_path,
+                session_id,
                 responder: tx,
             };
             worker_tx
@@ -335,30 +342,42 @@ pub fn warp_grid(
 pub async fn generate_uncropped_preview(
     js_adjustments: serde_json::Value,
     target_resolution: Option<u32>,
+    expected_path: Option<String>,
+    session_id: Option<u64>,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<Response, String> {
+    let (loaded_image, my_generation) =
+        crate::sync::hooks::snapshot_editor_image(&state, expected_path.as_deref(), session_id)?;
     let context = get_or_init_gpu_context(&state, &app_handle)?;
     let mut adjustments_clone = js_adjustments.clone();
     hydrate_adjustments(&state, &mut adjustments_clone);
-
-    let loaded_image = state
-        .original_image
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or("No original image loaded")?;
     let mut unrotated = crate::masks::anchor::snapshot(&adjustments_clone);
     unrotated["rotation"] = serde_json::json!(0.0);
     crate::masks::anchor::resolve_loaded(&mut adjustments_clone, &loaded_image, Some(&unrotated));
 
     tokio::task::spawn_blocking(move || {
+        use std::sync::atomic::Ordering;
+
+        struct AfterUncroppedSweep<'a>(&'a AppState);
+        impl Drop for AfterUncroppedSweep<'_> {
+            fn drop(&mut self) {
+                crate::sync::hooks::after_preview_job(self.0);
+            }
+        }
+
         let state = app_handle.state::<AppState>();
+        let _sweep = AfterUncroppedSweep(&state);
+        if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+            return Err("Load cancelled".to_string());
+        }
+
         let path = loaded_image.path.clone();
         let is_raw = loaded_image.is_raw;
         let settings = load_settings(app_handle.clone()).unwrap_or_default();
-        let target_dim =
-            target_resolution.unwrap_or_else(|| settings.editor_preview_resolution.unwrap_or(1920));
+        let target_dim = crate::sync::hooks::effective_preview_resolution(
+            target_resolution.unwrap_or_else(|| settings.editor_preview_resolution.unwrap_or(1920)),
+        );
 
         let mut hasher = DefaultHasher::new();
         crate::sync::hooks::proxy_cache_key_for_image(
@@ -379,10 +398,16 @@ pub async fn generate_uncropped_preview(
             Some(cached) => cached,
             None => {
                 let base = base_image(&state, &loaded_image, &adjustments_clone);
+                if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+                    return Err("Load cancelled".to_string());
+                }
                 let downscaled = Arc::new(downscale_f32_image(&base, target_dim, target_dim));
                 drop(base);
 
                 let mut cache = state.uncropped_source_cache.lock().unwrap();
+                if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+                    return Err("Load cancelled".to_string());
+                }
                 if cache.len() > 2 {
                     cache.clear();
                 }
@@ -422,6 +447,10 @@ pub async fn generate_uncropped_preview(
             .and_then(|m| serde_json::from_value(m.clone()).ok())
             .unwrap_or_default();
 
+        if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+            return Err("Load cancelled".to_string());
+        }
+
         let mask_bitmaps = get_cached_or_generate_masks(
             &state,
             &path,
@@ -435,6 +464,10 @@ pub async fn generate_uncropped_preview(
         )
         .bitmaps;
 
+        if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+            return Err("Load cancelled".to_string());
+        }
+
         let render = resolve_render_options_from_handle(&app_handle, is_raw);
         let mut uncropped_adjustments =
             get_all_adjustments_from_json(&adjustments_clone, is_raw, loaded_image.as_shot, render);
@@ -442,6 +475,11 @@ pub async fn generate_uncropped_preview(
         let lut_path = adjustments_clone["lutPath"].as_str();
         let lut = lut_path
             .and_then(|p| crate::adjustments::lut_processing::get_or_load_lut(&state, p).ok());
+        drop(loaded_image);
+
+        if state.load_image_generation.load(Ordering::SeqCst) != my_generation {
+            return Err("Load cancelled".to_string());
+        }
 
         if let Ok(processed_image) = process_and_get_dynamic_image(
             &context,

@@ -18,7 +18,13 @@ import { Invokes } from '../types/invokes';
 import { Panel } from '../types/ui';
 import { debouncedSave, getOriginalAdjustments } from './useEditorActions';
 import { globalImageCache, releasePreviewUrl } from '../utils/ImageLRUCache';
-import { prepareAdjustmentsPayload } from '../utils/backendPayload';
+import {
+  currentEditorSessionId,
+  invokeApplyAdjustments,
+  invokeGenerateUncroppedPreview,
+  isEditorSessionOpen,
+  prepareAdjustmentsPayload,
+} from '../utils/backendPayload';
 import { calculateTargetResolution, getVisibleImageRegion } from '../utils/previewResolution';
 import { getDevicePixelRatio } from '../utils/displayScale';
 
@@ -117,11 +123,15 @@ export function useImageProcessing(
       )
         return;
 
+      const targetPath = image.path;
+      const sessionId = currentEditorSessionId(targetPath);
+      if (sessionId === null) return;
       const originalAdjustments = getOriginalAdjustments(currentAdjustments);
       const { useWgpuRenderer, hdrDisplay, gainMapMode, displayColorMode, displayIccProfile, wideGamutPreview } =
         useSettingsStore.getState().appSettings ?? {};
       const key = JSON.stringify([
-        image.path,
+        targetPath,
+        sessionId,
         targetRes,
         useWgpuRenderer,
         hdrDisplay,
@@ -137,24 +147,42 @@ export function useImageProcessing(
 
       const { payload, markSent } = prepareAdjustmentsPayload(originalAdjustments);
       try {
-        const buffer: ArrayBuffer = await invoke(Invokes.ApplyAdjustments, {
-          jsAdjustments: payload,
-          original: true,
-          isInteractive: false,
-          targetResolution: targetRes || null,
-          roi: null,
-          requestAnalytics: false,
-          computeWaveform: false,
-          activeWaveformChannel: null,
-        });
+        const buffer = await invokeApplyAdjustments<ArrayBuffer>(
+          {
+            jsAdjustments: payload,
+            original: true,
+            isInteractive: false,
+            targetResolution: targetRes || null,
+            roi: null,
+            requestAnalytics: false,
+            computeWaveform: false,
+            activeWaveformChannel: null,
+            expectedPath: targetPath,
+          },
+          sessionId,
+        );
         markSent();
 
-        if (key !== originalRequestKeyRef.current || !buffer || buffer.byteLength === 0) return;
+        const liveEditor = useEditorStore.getState();
+        if (key !== originalRequestKeyRef.current) {
+          return;
+        }
+        if (
+          !buffer ||
+          buffer.byteLength === 0 ||
+          useUIStore.getState().activeView !== 'editor' ||
+          liveEditor.compareView === 'off' ||
+          liveEditor.selectedImage?.path !== targetPath ||
+          (sessionId !== null && !isEditorSessionOpen(sessionId, targetPath))
+        ) {
+          originalRequestKeyRef.current = null;
+          return;
+        }
 
         const url = isWgpuRender(buffer) ? null : URL.createObjectURL(new Blob([buffer], { type: 'image/jpeg' }));
         setEditor((state) => {
           releasePreviewUrl(state.originalPreview?.url);
-          return { originalPreview: { path: image.path, url } };
+          return { originalPreview: { path: targetPath, url } };
         });
       } catch {
         if (key === originalRequestKeyRef.current) originalRequestKeyRef.current = null;
@@ -168,28 +196,39 @@ export function useImageProcessing(
       const currentPath = selectedImage?.path;
       if (!currentPath) return;
 
+      const sessionId = currentEditorSessionId(currentPath);
+      if (sessionId === null) return;
       const { payload, markSent } = prepareAdjustmentsPayload(currentAdjustments);
 
       const jobId = ++previewJobIdRef.current;
       const roi = calculateROI();
 
       try {
-        const request = invoke<ArrayBuffer>(Invokes.ApplyAdjustments, {
-          jsAdjustments: payload,
-          original: false,
-          isInteractive: dragging,
-          targetResolution: targetRes || null,
-          roi: roi || null,
-          requestAnalytics: true,
-          computeWaveform: !!isWaveformVisible,
-          activeWaveformChannel: activeWaveformChannelRef.current || null,
-        });
+        const request = invokeApplyAdjustments<ArrayBuffer>(
+          {
+            jsAdjustments: payload,
+            original: false,
+            isInteractive: dragging,
+            targetResolution: targetRes || null,
+            roi: roi || null,
+            requestAnalytics: true,
+            computeWaveform: !!isWaveformVisible,
+            activeWaveformChannel: activeWaveformChannelRef.current || null,
+            expectedPath: currentPath,
+          },
+          sessionId,
+        );
         if (!dragging) renderOriginal(targetRes);
         const buffer = await request;
 
         markSent();
 
-        if (currentPath !== selectedImagePathRef.current) return;
+        if (
+          currentPath !== selectedImagePathRef.current ||
+          (sessionId !== null && !isEditorSessionOpen(sessionId, currentPath))
+        ) {
+          return;
+        }
 
         if (buffer && buffer.byteLength > 0 && jobId >= latestRenderedJobIdRef.current) {
           latestRenderedJobIdRef.current = jobId;
@@ -233,7 +272,11 @@ export function useImageProcessing(
             const blob = new Blob([buffer], { type: 'image/jpeg' });
             const url = URL.createObjectURL(blob);
 
-            if (currentPath !== selectedImagePathRef.current || jobId < latestRenderedJobIdRef.current) {
+            if (
+              currentPath !== selectedImagePathRef.current ||
+              jobId < latestRenderedJobIdRef.current ||
+              (sessionId !== null && !isEditorSessionOpen(sessionId, currentPath))
+            ) {
               URL.revokeObjectURL(url);
               return;
             }
@@ -310,22 +353,35 @@ export function useImageProcessing(
   const throttledUncroppedPreview = useMemo(
     () =>
       throttle(
-        (adj: Adjustments, targetResolution: number) => {
-          const requestedImage = useEditorStore.getState().selectedImage;
-          if (!requestedImage?.isReady || editorFramePending()) return;
+        (requestedPath: string, sessionId: number, adj: Adjustments, targetResolution: number) => {
+          const currentImage = useEditorStore.getState().selectedImage;
+          if (
+            !currentImage?.isReady ||
+            currentImage.path !== requestedPath ||
+            !isEditorSessionOpen(sessionId, requestedPath) ||
+            editorFramePending()
+          ) {
+            return;
+          }
           const jobId = ++uncroppedJobIdRef.current;
           const { payload, markSent } = prepareAdjustmentsPayload(adj);
-          invoke<ArrayBuffer>(Invokes.GenerateUncroppedPreview, { jsAdjustments: payload, targetResolution })
+          invokeGenerateUncroppedPreview<ArrayBuffer>(
+            { jsAdjustments: payload, targetResolution, expectedPath: requestedPath },
+            sessionId,
+          )
             .then(async (buffer) => {
               markSent();
-              if (!buffer || buffer.byteLength === 0) return;
+              if (!buffer || buffer.byteLength === 0 || !isEditorSessionOpen(sessionId, requestedPath)) {
+                return;
+              }
               const url = URL.createObjectURL(new Blob([buffer], { type: 'image/jpeg' }));
               const image = new Image();
               image.src = url;
               await image.decode().catch(() => {});
               if (
                 jobId < latestUncroppedJobIdRef.current ||
-                useEditorStore.getState().selectedImage?.path !== requestedImage.path
+                useEditorStore.getState().selectedImage?.path !== requestedPath ||
+                !isEditorSessionOpen(sessionId, requestedPath)
               ) {
                 URL.revokeObjectURL(url);
                 return;
@@ -336,7 +392,14 @@ export function useImageProcessing(
                 return { uncroppedAdjustedPreviewUrl: url };
               });
             })
-            .catch(console.error);
+            .catch((err) => {
+              if (lastUncroppedRequestRef.current?.path === requestedPath) {
+                lastUncroppedRequestRef.current = null;
+              }
+              if (err !== 'Load cancelled') {
+                console.error(err);
+              }
+            });
         },
         30,
         { leading: true, trailing: true },
@@ -402,9 +465,12 @@ export function useImageProcessing(
     const path = selectedImage?.path;
     if (activeView !== 'editor' || activePanel !== Panel.Crop || !selectedImage?.isReady || !path) {
       lastUncroppedRequestRef.current = null;
+      throttledUncroppedPreview.cancel();
       return;
     }
     if (editorFramePending()) return;
+    const sessionId = currentEditorSessionId(path);
+    if (sessionId === null) return;
     const last = lastUncroppedRequestRef.current?.path === path ? lastUncroppedRequestRef.current : null;
     const res = Math.max(uncroppedTargetRes, last?.res ?? 0);
     if (
@@ -415,7 +481,7 @@ export function useImageProcessing(
     )
       return;
     lastUncroppedRequestRef.current = { path, adjustments, res, revision: displayRevision };
-    throttledUncroppedPreview(adjustments, res);
+    throttledUncroppedPreview(path, sessionId, adjustments, res);
   }, [
     activeView,
     adjustments,
